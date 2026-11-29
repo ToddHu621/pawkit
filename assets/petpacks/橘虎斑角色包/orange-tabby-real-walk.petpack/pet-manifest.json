@@ -1,0 +1,19 @@
+{
+  "format_version": 1,
+  "id": "orange-tabby-real-walk",
+  "author": "Pawkit original asset kit",
+  "description": "橘虎斑短毛猫，含按实拍参考制作的 12 帧步态和独立贴边素材",
+  "profile": {
+    "name": "橘虎斑",
+    "breed": "实拍步态短毛猫",
+    "birthday": "",
+    "home_date": "",
+    "weight_kg": 0,
+    "personality": "Gentle"
+  },
+  "motion_file": "",
+  "keys_dir": "keys",
+  "props_file": "props.png",
+  "landmarks_file": "landmarks.json",
+  "icon_file": null
+}

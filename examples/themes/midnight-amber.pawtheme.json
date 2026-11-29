@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "midnight-amber",
+  "name": "午夜琥珀",
+  "author": "Pawkit",
+  "version": "1.0.0",
+  "description": "深邃暖曜石底色配柔和暖琥珀强调色，兼顾夜间护眼与高对比度阅读体验",
+  "mode": "dark",
+  "paper": "#161412",
+  "ink": "#F7F2EA",
+  "accent": "#E59843",
+  "primary_button_fill": "#E59843",
+  "glass_alpha": 244,
+  "uses_backdrop_blur": false,
+  "is_borderless_black": false,
+  "overrides": {
+    "sage": "#58C28B",
+    "sapphire": "#6CB4FF"
+  }
+}

@@ -1,0 +1,632 @@
+﻿//! 打工人健康陪伴（猫窝番茄钟、久坐伸懒腰、猫碗饮水打卡、下班盼归）与铲屎官管家（周期护理、口粮余量、双城天气守望）。
+
+pub mod lunar;
+pub mod notify_queue;
+pub mod reminders;
+
+pub use notify_queue::{
+    NotifyAction, NotifyCategory, NotifyItem, NotifyPriority, NotifyQueue,
+};
+pub use pawkit_plugin_weather::{
+    plugin_meta, wmo_desc, CitySearch, CityWeather, DualWeatherService, GeoPosition, SunTimes,
+    WeatherAvailability, WeatherDay, WeatherPairSnapshot,
+};
+pub use reminders::CalendarEventPhase;
+
+use crate::config::{
+    DailyState, PersistedReminder, PersistedReminderKind, PersistedReminderState, Settings,
+};
+use chrono::{DateTime, Local, Timelike};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pomodoro {
+    Idle,
+    Focusing { total_secs: u32, remaining: f64 },
+    Paused { total_secs: u32, remaining: f64 },
+    Break { total_secs: u32, remaining: f64 },
+    BreakPaused { total_secs: u32, remaining: f64 },
+}
+
+impl Pomodoro {
+    pub fn is_focusing(&self) -> bool {
+        matches!(self, Pomodoro::Focusing { .. })
+    }
+
+    pub fn is_paused(&self) -> bool {
+        matches!(self, Pomodoro::Paused { .. } | Pomodoro::BreakPaused { .. })
+    }
+
+    pub fn is_break(&self) -> bool {
+        matches!(self, Pomodoro::Break { .. } | Pomodoro::BreakPaused { .. })
+    }
+
+    pub fn focus_session_active(&self) -> bool {
+        matches!(self, Self::Focusing { .. } | Self::Paused { .. })
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Focusing { .. } | Self::Break { .. })
+    }
+
+    pub fn remaining_seconds(&self) -> Option<u32> {
+        match *self {
+            Self::Idle => None,
+            Self::Focusing { remaining, .. }
+            | Self::Paused { remaining, .. }
+            | Self::Break { remaining, .. }
+            | Self::BreakPaused { remaining, .. } => Some(remaining.max(0.0).ceil() as u32),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum CompanionTrigger {
+    WaterDue,
+    SedentaryDue { minutes: u32 },
+    FocusFinished { minutes: u32 },
+    BreakFinished,
+    OffWorkSoon { mins_left: u32 },
+    OffWorkNow,
+    ScreenUnlockedGreeting,
+    CareDueSummary { text: String, task_id: Option<String> },
+    HomeWeatherAlert { text: String },
+}
+
+const STAND_UNDO_WINDOW: Duration = Duration::from_secs(6);
+
+struct SedentaryStandReceipt {
+    day: String,
+    count: u32,
+    expires: Instant,
+    previous_elapsed: f64,
+    reminders: Vec<PersistedReminder>,
+}
+
+pub struct HealthAndCareRuntime {
+    sedentary_stand_receipt: Option<SedentaryStandReceipt>,
+    pub pomo: Pomodoro,
+    pub sedentary_secs: f64,
+    pub water_elapsed_secs: f64,
+    offwork_soon_fired_day: String,
+    offwork_now_fired_day: String,
+    care_notified_day: String,
+    was_locked: bool,
+    last_weather_alert_key: String,
+}
+
+impl Default for HealthAndCareRuntime {
+    fn default() -> Self {
+        Self {
+            sedentary_stand_receipt: None,
+            pomo: Pomodoro::Idle,
+            sedentary_secs: 0.0,
+            water_elapsed_secs: 0.0,
+            offwork_soon_fired_day: String::new(),
+            offwork_now_fired_day: String::new(),
+            care_notified_day: String::new(),
+            was_locked: false,
+            last_weather_alert_key: String::new(),
+        }
+    }
+}
+
+impl HealthAndCareRuntime {
+    pub fn start_focus(&mut self, mins: u32) {
+        let secs = mins.clamp(1, 180) * 60;
+        self.pomo = Pomodoro::Focusing {
+            total_secs: secs,
+            remaining: secs as f64,
+        };
+    }
+
+    pub fn start_break(&mut self, mins: u32) {
+        let total_secs = mins.clamp(1, 60) * 60;
+        self.pomo = Pomodoro::Break {
+            total_secs,
+            remaining: f64::from(total_secs),
+        };
+    }
+
+    pub fn stop_focus(&mut self) {
+        self.pomo = Pomodoro::Idle;
+    }
+
+    pub fn pause_focus(&mut self) {
+        self.pomo = match self.pomo {
+            Pomodoro::Focusing {
+                total_secs,
+                remaining,
+            } => Pomodoro::Paused {
+                total_secs,
+                remaining,
+            },
+            Pomodoro::Break {
+                total_secs,
+                remaining,
+            } => Pomodoro::BreakPaused {
+                total_secs,
+                remaining,
+            },
+            other => other,
+        };
+    }
+
+    pub fn resume_focus(&mut self) {
+        self.pomo = match self.pomo {
+            Pomodoro::Paused {
+                total_secs,
+                remaining,
+            } => Pomodoro::Focusing {
+                total_secs,
+                remaining,
+            },
+            Pomodoro::BreakPaused {
+                total_secs,
+                remaining,
+            } => Pomodoro::Break {
+                total_secs,
+                remaining,
+            },
+            other => other,
+        };
+    }
+
+    pub fn toggle_focus_pause(&mut self) {
+        if self.pomo.is_paused() {
+            self.resume_focus();
+        } else {
+            self.pause_focus();
+        }
+    }
+
+    pub fn record_drink(&mut self, daily: &mut DailyState, now: DateTime<Local>) {
+        daily.water_cups = daily.water_cups.saturating_add(1);
+        let h = (now.hour() as usize).min(23);
+        daily.water_hours[h] = daily.water_hours[h].saturating_add(1);
+        daily.save();
+        self.water_elapsed_secs = 0.0;
+    }
+
+    pub fn undo_drink(&mut self, daily: &mut DailyState, now: DateTime<Local>) -> bool {
+        if daily.water_cups == 0 {
+            return false;
+        }
+        daily.water_cups = daily.water_cups.saturating_sub(1);
+        let h = (now.hour() as usize).min(23);
+        if daily.water_hours[h] > 0 {
+            daily.water_hours[h] -= 1;
+        } else if daily.water_hours.iter().sum::<u32>() > daily.water_cups {
+            if let Some(prev_h) = (0..=h)
+                .rev()
+                .chain((h + 1..24).rev())
+                .find(|&idx| daily.water_hours[idx] > 0)
+            {
+                daily.water_hours[prev_h] -= 1;
+            }
+        }
+        daily.save();
+        true
+    }
+
+    pub fn record_stretch(&mut self, daily: &mut DailyState) {
+        self.sedentary_stand_receipt = None;
+        daily.stretch_breaks = daily.stretch_breaks.saturating_add(1);
+        daily.save();
+        self.sedentary_secs = 0.0;
+    }
+
+    pub(crate) fn reset_sedentary_timer(&mut self) {
+        self.sedentary_secs = 0.0;
+        if let Some(receipt) = &mut self.sedentary_stand_receipt {
+            receipt.previous_elapsed = 0.0;
+            receipt.reminders.clear();
+        }
+    }
+
+    pub fn sedentary_stand_feedback(&self, daily: &DailyState, now: Instant) -> bool {
+        self.sedentary_stand_receipt.as_ref().is_some_and(|receipt| {
+            now < receipt.expires
+                && daily.today == receipt.day
+                && daily.stretch_breaks == receipt.count
+        })
+    }
+
+    pub fn record_sedentary_stand(
+        &mut self,
+        daily: &mut DailyState,
+        now: Instant,
+    ) -> Result<bool, String> {
+        self.record_stand_with(daily, now, DailyState::save_checked)
+    }
+
+    fn record_stand_with(
+        &mut self,
+        daily: &mut DailyState,
+        now: Instant,
+        save: impl FnOnce(&DailyState) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        if self.sedentary_stand_feedback(daily, now) || daily.stretch_breaks == u32::MAX {
+            return Ok(false);
+        }
+
+        let mut updated = daily.clone();
+        updated.stretch_breaks += 1;
+        let mut reminders = Vec::new();
+        updated.reminders.retain(|reminder| {
+            if reminder.kind == PersistedReminderKind::Sedentary {
+                reminders.push(reminder.clone());
+                false
+            } else {
+                true
+            }
+        });
+        save(&updated)?;
+
+        self.sedentary_stand_receipt = Some(SedentaryStandReceipt {
+            day: updated.today.clone(),
+            count: updated.stretch_breaks,
+            expires: now + STAND_UNDO_WINDOW,
+            previous_elapsed: self.sedentary_secs,
+            reminders,
+        });
+        self.sedentary_secs = 0.0;
+        *daily = updated;
+        Ok(true)
+    }
+
+    pub fn undo_sedentary_stand(
+        &mut self,
+        daily: &mut DailyState,
+        now: Instant,
+        now_unix: i64,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        self.undo_stand_with(daily, now, now_unix, enabled, DailyState::save_checked)
+    }
+
+    fn undo_stand_with(
+        &mut self,
+        daily: &mut DailyState,
+        now: Instant,
+        now_unix: i64,
+        enabled: bool,
+        save: impl FnOnce(&DailyState) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let Some(receipt) = self
+            .sedentary_stand_receipt
+            .as_ref()
+            .filter(|_| self.sedentary_stand_feedback(daily, now))
+        else {
+            return Ok(false);
+        };
+
+        let mut updated = daily.clone();
+        updated.stretch_breaks -= 1;
+        if enabled {
+            for reminder in &receipt.reminders {
+                if reminder.expires_unix <= now_unix
+                    || updated
+                        .reminders
+                        .iter()
+                        .any(|existing| existing.id == reminder.id)
+                {
+                    continue;
+                }
+
+                let mut reminder = reminder.clone();
+                if reminder.state == PersistedReminderState::Presented {
+                    reminder.state = PersistedReminderState::Pending;
+                }
+                updated.reminders.push(reminder);
+            }
+        }
+        save(&updated)?;
+
+        if enabled {
+            self.sedentary_secs += receipt.previous_elapsed;
+        }
+        *daily = updated;
+        self.sedentary_stand_receipt = None;
+        Ok(true)
+    }
+
+    pub fn tick(
+        &mut self,
+        dt: f64,
+        now: DateTime<Local>,
+        screen_locked: bool,
+        settings: &Settings,
+        daily: &mut DailyState,
+        weather: &WeatherPairSnapshot,
+    ) -> Vec<CompanionTrigger> {
+        let mut out = Vec::new();
+        let mut dt = dt.max(0.0);
+        let today_str = now.format("%Y-%m-%d").to_string();
+        daily.rollover_if_needed(&today_str);
+
+        // 1. 锁屏感知与归来迎接
+        if screen_locked {
+            self.was_locked = true;
+            self.reset_sedentary_timer();
+            return out;
+        } else if self.was_locked {
+            self.was_locked = false;
+            self.sedentary_secs = 0.0;
+            // The last sample was locked. Begin counting again from this one.
+            dt = 0.0;
+            if (9..=21).contains(&now.hour()) {
+                out.push(CompanionTrigger::ScreenUnlockedGreeting);
+            }
+        }
+
+        // 2. 猫窝番茄专注钟推进
+        let mut sedentary_dt = dt;
+        match &mut self.pomo {
+            Pomodoro::Focusing {
+                total_secs,
+                remaining,
+            } => {
+                *remaining -= dt;
+                if *remaining <= 0.0 {
+                    sedentary_dt = -*remaining;
+                    let mins = (*total_secs / 60).max(1);
+                    daily.focus_sessions = daily.focus_sessions.saturating_add(1);
+                    daily.focus_minutes = daily.focus_minutes.saturating_add(mins);
+                    daily.save();
+                    self.start_break(settings.focus_break_mins);
+                    if let Pomodoro::Break { remaining, .. } = &mut self.pomo {
+                        *remaining -= sedentary_dt;
+                    }
+                    self.reset_sedentary_timer();
+                    out.push(CompanionTrigger::FocusFinished { minutes: mins });
+                }
+            }
+            Pomodoro::Break { remaining, .. } => {
+                *remaining -= dt;
+            }
+            Pomodoro::Paused { .. } | Pomodoro::BreakPaused { .. } | Pomodoro::Idle => {}
+        }
+        if matches!(self.pomo, Pomodoro::Break { remaining, .. } if remaining <= 0.0) {
+            self.pomo = Pomodoro::Idle;
+            out.push(CompanionTrigger::BreakFinished);
+        }
+
+        let in_lunch = settings.in_quiet_lunch(now.hour(), now.minute());
+        let focusing = self.pomo.focus_session_active();
+
+        // 3. 久坐护腰计时（专注与午休期间暂缓打扰）
+        if settings.sedentary_enabled && !in_lunch {
+            self.sedentary_secs += sedentary_dt;
+            let limit = settings.sedentary_mins as f64 * 60.0;
+            if !focusing && self.sedentary_secs >= limit {
+                self.sedentary_secs = 0.0;
+                out.push(CompanionTrigger::SedentaryDue {
+                    minutes: settings.sedentary_mins,
+                });
+            }
+        }
+
+        // 4. 饮水打卡计时
+        if settings.water_enabled && !in_lunch && daily.water_cups < settings.water_goal_cups {
+            self.water_elapsed_secs += dt;
+            let limit = settings.water_interval_mins as f64 * 60.0;
+            if !focusing && self.water_elapsed_secs >= limit {
+                self.water_elapsed_secs = 0.0;
+                out.push(CompanionTrigger::WaterDue);
+            }
+        }
+
+        // 5. 准点下班盼归提醒
+        if settings.offwork_remind_enabled {
+            if let Some(off_min) = Settings::parse_hhmm(&settings.offwork_time) {
+                let cur_min = (now.hour() * 60 + now.minute()) as i32;
+                let diff = off_min as i32 - cur_min;
+                if (9..=10).contains(&diff) && self.offwork_soon_fired_day != today_str {
+                    self.offwork_soon_fired_day = today_str.clone();
+                    out.push(CompanionTrigger::OffWorkSoon {
+                        mins_left: diff as u32,
+                    });
+                } else if (-2..=0).contains(&diff) && self.offwork_now_fired_day != today_str {
+                    self.offwork_now_fired_day = today_str.clone();
+                    out.push(CompanionTrigger::OffWorkNow);
+                }
+            }
+        }
+
+        // 6. 每日一次铲屎官周期护理 / 猫粮补货主动检查（10:15 后）
+        if !focusing && now.hour() >= 10 && self.care_notified_day != today_str {
+            let today_date = now.date_naive();
+            if let Some(task) = settings.care_tasks.iter().find(|t| t.is_due_soon(today_date)) {
+                self.care_notified_day = today_str.clone();
+                let rem = task.days_remaining(today_date);
+                let msg = if rem <= 0 {
+                    format!("「{}」今天到期", task.title)
+                } else {
+                    format!("「{}」还有 {} 天到期", task.title, rem)
+                };
+                out.push(CompanionTrigger::CareDueSummary {
+                    text: msg,
+                    task_id: Some(task.id.clone()),
+                });
+            } else if settings.food.needs_restock(today_date) {
+                self.care_notified_day = today_str.clone();
+                let (_rem_g, rem_d) = settings.food.remaining_grams_and_days(today_date);
+                out.push(CompanionTrigger::CareDueSummary {
+                    text: format!("余粮约够 {} 天，记得补货", rem_d),
+                    task_id: None,
+                });
+            }
+        }
+
+        // 7. 家里城市异常天气宠物守望提醒
+        if settings.weather_enabled && settings.weather_alerts_enabled && !focusing {
+            if let Some(home) = weather.home.as_ref().or(weather.office.as_ref()) {
+                let alert = if home.temp_c >= 30.0 {
+                    Some((
+                        format!("{today_str}-hot"),
+                        format!("{} {:.0}°C 偏热，注意通风", home.city, home.temp_c),
+                    ))
+                } else if home.temp_c <= 7.0 {
+                    Some((
+                        format!("{today_str}-cold"),
+                        format!("{} {:.0}°C 降温，注意保暖", home.city, home.temp_c),
+                    ))
+                } else if home.wmo_code >= 95 || (65..=67).contains(&home.wmo_code) {
+                    Some((
+                        format!("{today_str}-storm"),
+                        format!("{} {}，留意关窗", home.city, wmo_desc(home.wmo_code)),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((key, text)) = alert {
+                    if self.last_weather_alert_key != key {
+                        self.last_weather_alert_key = key;
+                        out.push(CompanionTrigger::HomeWeatherAlert { text });
+                    }
+                }
+            }
+        }
+
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn focus_and_configured_rest_pause_resume_and_finish() {
+        let now = Local.with_ymd_and_hms(2026, 11, 25, 10, 0, 0).unwrap();
+        let settings = Settings {
+            focus_break_mins: 7,
+            ..Default::default()
+        };
+        let mut daily = DailyState {
+            today: now.date_naive().to_string(),
+            ..Default::default()
+        };
+        let mut health = HealthAndCareRuntime::default();
+        let weather = WeatherPairSnapshot::default();
+        health.start_break(settings.focus_break_mins);
+        health.tick(10.0, now, false, &settings, &mut daily, &weather);
+        health.toggle_focus_pause();
+        let paused = Pomodoro::BreakPaused {
+            total_secs: 420,
+            remaining: 410.0,
+        };
+        assert_eq!(health.pomo, paused);
+        assert!(health.pomo.is_break() && health.pomo.is_paused());
+        health.tick(20.0, now, false, &settings, &mut daily, &weather);
+        assert_eq!(health.pomo, paused);
+        health.toggle_focus_pause();
+        assert_eq!(
+            health.pomo,
+            Pomodoro::Break {
+                total_secs: 420,
+                remaining: 410.0
+            }
+        );
+        health.stop_focus();
+        assert_eq!(health.pomo, Pomodoro::Idle);
+        assert_eq!(daily.focus_sessions, 0);
+
+        health.start_focus(25);
+        let triggers = health.tick(1502.0, now, false, &settings, &mut daily, &weather);
+        assert!(triggers
+            .iter()
+            .any(|t| matches!(t, CompanionTrigger::FocusFinished { minutes: 25 })));
+        assert_eq!(daily.focus_sessions, 1);
+        assert_eq!(daily.focus_minutes, 25);
+        assert_eq!(
+            health.pomo,
+            Pomodoro::Break {
+                total_secs: 420,
+                remaining: 418.0
+            }
+        );
+        let triggers = health.tick(418.0, now, false, &settings, &mut daily, &weather);
+        assert!(triggers
+            .iter()
+            .any(|t| matches!(t, CompanionTrigger::BreakFinished)));
+        assert_eq!(health.pomo, Pomodoro::Idle);
+    }
+
+    #[test]
+    fn sedentary_stand_undo_restores_count_clock_and_pending_reminder() {
+        let now = Instant::now();
+        let reminder = PersistedReminder {
+            id: "sedentary-due".into(),
+            kind: PersistedReminderKind::Sedentary,
+            state: PersistedReminderState::Presented,
+            created_unix: 990,
+            expires_unix: 1500,
+            ..Default::default()
+        };
+        let mut daily = DailyState {
+            today: "2026-11-25".into(),
+            stretch_breaks: 4,
+            reminders: vec![reminder.clone()],
+            ..Default::default()
+        };
+        let mut health = HealthAndCareRuntime::default();
+        health.sedentary_secs = 1500.0;
+
+        assert!(health
+            .record_stand_with(&mut daily, now, |_| Ok(()))
+            .unwrap());
+        assert_eq!(daily.stretch_breaks, 5);
+        assert_eq!(health.sedentary_secs, 0.0);
+        assert!(daily.reminders.is_empty());
+        assert!(health.sedentary_stand_feedback(&daily, now));
+        assert!(!health
+            .record_stand_with(&mut daily, now, |_| Ok(()))
+            .unwrap());
+
+        health.sedentary_secs = 2.0;
+        assert!(health
+            .undo_stand_with(&mut daily, now + Duration::from_secs(2), 1002, true, |_| {
+                Ok(())
+            })
+            .unwrap());
+        assert_eq!(daily.stretch_breaks, 4);
+        assert_eq!(health.sedentary_secs, 1502.0);
+        assert_eq!(
+            daily.reminders,
+            vec![PersistedReminder {
+                state: PersistedReminderState::Pending,
+                ..reminder
+            }]
+        );
+        assert!(!health
+            .undo_stand_with(&mut daily, now, 1002, true, |_| Ok(()))
+            .unwrap());
+
+        assert!(health
+            .record_stand_with(&mut daily, now, |_| Ok(()))
+            .unwrap());
+        let expired = now + STAND_UNDO_WINDOW;
+        assert!(!health.sedentary_stand_feedback(&daily, expired));
+        assert!(!health
+            .undo_stand_with(&mut daily, expired, 1006, true, |_| Ok(()))
+            .unwrap());
+        assert_eq!(daily.stretch_breaks, 5);
+    }
+
+    #[test]
+    fn water_undo_decrements_cups_and_hourly_histogram_cleanly() {
+        let mut rt = HealthAndCareRuntime::default();
+        let mut daily = DailyState::default();
+        let now = Local.with_ymd_and_hms(2026, 11, 24, 14, 10, 0).unwrap();
+        rt.record_drink(&mut daily, now);
+        assert_eq!(daily.water_cups, 1);
+        assert_eq!(daily.water_hours[14], 1);
+        assert!(rt.undo_drink(&mut daily, now));
+        assert_eq!(daily.water_cups, 0);
+        assert_eq!(daily.water_hours[14], 0);
+        assert!(!rt.undo_drink(&mut daily, now));
+    }
+}

@@ -1,0 +1,1086 @@
+//! 设置中心第 12 页「插件与扩展」：
+//! - 卡片 1：内置技能插件启停与实时状态总览（独立无头测试下自动回退至内置清单）
+//! - 卡片 2：外部沙箱插件发现、目录入口、面板跳转、实时声明式组件预览与加载错误提示
+//! - 卡片 3：声明式 `.pawtheme.json` 主题包扫描、示例导出、色点预览与一键切换
+
+use super::*;
+use crate::ui::theme::active_desktop_skin;
+use pawkit_core::{
+    parse_hex_rgba, plugins_dir, themes_dir, PawThemePack, PluginCategory, PluginInfoSnapshot,
+    PluginOrigin, PluginRunState, ThemeMode,
+};
+
+impl SettingsBookUi {
+    pub(super) fn body_plugin_manager(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            self.render_external_plugins_section(ui, pal, settings, flags);
+            card_divider(ui, pal);
+            self.render_theme_packs_section(ui, pal, settings, flags);
+            card_divider(ui, pal);
+            self.render_builtin_plugins_section(ui, pal, settings, flags);
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn card_plugin_manager(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        self.card_external_plugins(ui, pal, settings, flags);
+        ui.add_space(12.0);
+        self.card_theme_packs(ui, pal, settings, flags);
+        ui.add_space(12.0);
+        self.card_builtin_plugins(ui, pal, settings, flags);
+    }
+
+    fn render_builtin_plugins_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        let builtins = self.resolved_builtin_plugins(settings);
+        let total = builtins.len();
+        let enabled_cnt = builtins
+            .iter()
+            .filter(|p| is_builtin_plugin_enabled(settings, p))
+            .count();
+        let badge = format!("{enabled_cnt}/{total} 已启用");
+        let (badge_fg, badge_bg) = if enabled_cnt > 0 {
+            (pal.sage, pal.sage_soft)
+        } else {
+            (pal.muted, pal.control_bg)
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+            ui.label(
+                egui::RichText::new("内置技能插件")
+                    .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                    .color(pal.text),
+            );
+            status_pill(ui, badge.as_str(), badge_fg, badge_bg);
+        });
+        self.render_builtin_plugins_body(ui, pal, settings, &builtins, flags);
+    }
+
+    fn resolved_builtin_plugins(&self, settings: &Settings) -> Vec<PluginInfoSnapshot> {
+        let snap_builtins: Vec<PluginInfoSnapshot> = self
+            .plugins_snap
+            .plugins
+            .iter()
+            .filter(|p| p.meta.origin == PluginOrigin::Builtin)
+            .cloned()
+            .collect();
+        if snap_builtins.is_empty() {
+            fallback_builtin_plugins(settings)
+        } else {
+            snap_builtins
+        }
+    }
+
+    fn render_builtin_plugins_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        builtins: &[PluginInfoSnapshot],
+        flags: &mut SettingsSyncFlags,
+    ) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let has_query = !self.plugin_filter_query.trim().is_empty();
+            let clear_reserve = if has_query { 54.0 } else { 0.0 };
+            let input_w = (ui.available_width() - clear_reserve).clamp(120.0, 260.0);
+            ui.add_sized(
+                [input_w, 25.0],
+                egui::TextEdit::singleline(&mut self.plugin_filter_query)
+                    .font(sfont(TypeRole::Callout))
+                    .hint_text("筛选内置技能名称或分类…"),
+            );
+            if has_query && themed_chip_button(ui, "清空", false, pal).clicked() {
+                self.plugin_filter_query.clear();
+            }
+        });
+
+        let filtered: Vec<&PluginInfoSnapshot> = builtins
+            .iter()
+            .filter(|info| matches_plugin_filter(info, &self.plugin_filter_query))
+            .collect();
+
+        if filtered.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("没有匹配的内置技能插件，可尝试清空筛选关键词。")
+                        .font(sfont(TypeRole::Footnote))
+                        .color(pal.muted),
+                )
+                .wrap(),
+            );
+            return;
+        }
+
+        for (idx, info) in filtered.into_iter().enumerate() {
+            if idx > 0 {
+                card_divider(ui, pal);
+            }
+            let mut is_enabled = is_builtin_plugin_enabled(settings, info);
+            let effective_state = if is_enabled {
+                info.state
+            } else {
+                PluginRunState::Disabled
+            };
+            let row_w = ui.available_width();
+            let left_w = (row_w - 56.0).max(100.0);
+
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    ui.set_max_width(left_w);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&info.meta.name)
+                                    .font(sfont(TypeRole::Headline))
+                                    .color(pal.text),
+                            )
+                            .truncate(),
+                        );
+                        let (cat_fg, cat_bg) = category_badge_colors(info.meta.category, pal);
+                        status_pill(ui, info.meta.category.label(), cat_fg, cat_bg);
+                        let (st_label, st_fg, st_bg) = run_state_badge(effective_state, pal);
+                        status_pill(ui, st_label, st_fg, st_bg);
+                    });
+                    if !info.meta.description.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&info.meta.description)
+                                    .font(sfont(TypeRole::Footnote))
+                                    .color(pal.muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if animated_switch(
+                        ui,
+                        ("plugin_builtin_sw", &info.meta.id),
+                        &mut is_enabled,
+                        pal.caramel,
+                        pal,
+                    ) {
+                        apply_plugin_toggle(settings, flags, &info.meta.id, is_enabled);
+                    }
+                });
+            });
+        }
+    }
+
+    #[allow(dead_code)]
+    fn card_builtin_plugins(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        let builtins = self.resolved_builtin_plugins(settings);
+        let total = builtins.len();
+        let enabled_cnt = builtins
+            .iter()
+            .filter(|p| is_builtin_plugin_enabled(settings, p))
+            .count();
+        let badge = format!("{enabled_cnt}/{total} 已启用");
+        let (badge_fg, badge_bg) = if enabled_cnt > 0 {
+            (pal.sage, pal.sage_soft)
+        } else {
+            (pal.muted, pal.control_bg)
+        };
+
+        settings_card(
+            ui,
+            pal,
+            "内置技能插件",
+            Some((badge.as_str(), badge_fg, badge_bg)),
+            |ui| {
+                self.render_builtin_plugins_body(ui, pal, settings, &builtins, flags);
+            },
+        );
+    }
+
+    fn render_external_plugins_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        let externals: Vec<PluginInfoSnapshot> = self
+            .plugins_snap
+            .plugins
+            .iter()
+            .filter(|p| p.meta.origin == PluginOrigin::External)
+            .cloned()
+            .collect();
+        let ext_badge = if externals.is_empty() {
+            "0 个已安装".to_owned()
+        } else {
+            format!("{} 个已发现", externals.len())
+        };
+        let (badge_fg, badge_bg) = if externals.is_empty() {
+            (pal.muted, pal.control_bg)
+        } else {
+            (pal.sapphire, pal.sapphire_soft)
+        };
+        let mut reload_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+            ui.label(
+                egui::RichText::new("外部沙箱插件")
+                    .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                    .color(pal.text),
+            );
+            status_pill(ui, ext_badge.as_str(), badge_fg, badge_bg);
+            if themed_chip_button(ui, "重新扫描", false, pal).clicked() {
+                reload_clicked = true;
+            }
+        });
+        self.render_external_plugins_body(ui, pal, settings, &externals, flags);
+        if reload_clicked {
+            flags.extra_commands.push(StageCommand::ReloadPlugins);
+            flags.plugins_changed = true;
+        }
+    }
+
+    fn render_external_plugins_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        externals: &[PluginInfoSnapshot],
+        flags: &mut SettingsSyncFlags,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            if themed_chip_button(ui, "打开插件目录", false, pal).clicked() {
+                let dir = plugins_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                open_file_or_reveal(&dir, false);
+            }
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("协议：plugin.json 清单 + 沙箱子进程 JSON 输入输出")
+                        .font(sfont(TypeRole::Footnote))
+                        .color(pal.muted),
+                )
+                .wrap(),
+            );
+        });
+
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "外部插件在独立子进程中按需运行，支持声明式组件卡片、百宝袋状态徽章与交互动作回传。",
+                )
+                .font(sfont(TypeRole::Footnote))
+                .color(pal.muted),
+            )
+            .wrap(),
+        );
+
+        if externals.is_empty() {
+            egui::Frame::NONE
+                .fill(pal.subtle_bg)
+                .corner_radius(9.0)
+                .stroke(Stroke::new(0.8_f32, pal.row_divider))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "暂未安装外部插件。把插件目录（含 plugin.json）放入插件目录后点击「重新扫描」即可接入。",
+                            )
+                            .font(sfont(TypeRole::Footnote))
+                            .color(pal.muted),
+                        )
+                        .wrap(),
+                    );
+                });
+        } else {
+            for (idx, info) in externals.iter().enumerate() {
+                if idx > 0 {
+                    card_divider(ui, pal);
+                }
+                if self.pending_plugin_settings.as_deref() == Some(info.meta.id.as_str()) {
+                    self.pending_plugin_settings = None;
+                    ui.scroll_to_cursor_animation(
+                        Some(egui::Align::TOP),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
+                let mut is_enabled = !settings.disabled_plugins.contains(&info.meta.id);
+                let effective_state = if is_enabled {
+                    info.state
+                } else {
+                    PluginRunState::Disabled
+                };
+                let panel_snap = self
+                    .plugins_snap
+                    .active_panels
+                    .iter()
+                    .find(|p| p.plugin_id == info.meta.id)
+                    .cloned();
+                let preview_open =
+                    self.plugin_preview_id.as_deref() == Some(info.meta.id.as_str());
+
+                let row_w = ui.available_width();
+                let left_w = (row_w - 56.0).max(100.0);
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(left_w);
+                        ui.set_max_width(left_w);
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&info.meta.name)
+                                        .font(sfont(TypeRole::Headline))
+                                        .color(pal.text),
+                                )
+                                .truncate(),
+                            );
+                            if !info.meta.version.trim().is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("v{}", info.meta.version.trim()))
+                                        .font(sfont(TypeRole::Caption))
+                                        .color(pal.muted),
+                                );
+                            }
+                            if !info.meta.author.trim().is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "· {}",
+                                            info.meta.author.trim()
+                                        ))
+                                        .font(sfont(TypeRole::Footnote))
+                                        .color(pal.muted),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                            let (st_label, st_fg, st_bg) = run_state_badge(effective_state, pal);
+                            status_pill(ui, st_label, st_fg, st_bg);
+                        });
+                        if !info.meta.description.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&info.meta.description)
+                                        .font(sfont(TypeRole::Footnote))
+                                        .color(pal.muted),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        if effective_state == PluginRunState::Error
+                            && !info.status_text.trim().is_empty()
+                            && info.status_text.trim() != "异常"
+                        {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(info.status_text.trim())
+                                        .font(sfont(TypeRole::Footnote))
+                                        .color(pal.coral),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if animated_switch(
+                            ui,
+                            ("plugin_ext_sw", &info.meta.id),
+                            &mut is_enabled,
+                            pal.caramel,
+                            pal,
+                        ) {
+                            apply_plugin_toggle(settings, flags, &info.meta.id, is_enabled);
+                        }
+                    });
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    let can_open_panel =
+                        is_enabled && (info.meta.has_panel || panel_snap.is_some());
+                    ui.add_enabled_ui(can_open_panel, |ui| {
+                        if themed_chip_button(ui, "在面板打开", false, pal).clicked() {
+                            flags
+                                .extra_commands
+                                .push(StageCommand::OpenPluginPanel(info.meta.id.clone()));
+                        }
+                    });
+                    let preview_lbl = if preview_open { "收起预览" } else { "预览组件" };
+                    if themed_chip_button(ui, preview_lbl, preview_open, pal).clicked() {
+                        self.plugin_preview_id = if preview_open {
+                            None
+                        } else {
+                            Some(info.meta.id.clone())
+                        };
+                    }
+                });
+
+                if preview_open {
+                    let skin = active_desktop_skin(ui.ctx());
+                    egui::Frame::NONE
+                        .fill(skin.surface)
+                        .corner_radius(10.0)
+                        .stroke(Stroke::new(0.9_f32, skin.stage_border))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width().max(80.0));
+                            if let Some(panel) = &panel_snap {
+                                crate::ui::paw_panel::plugin_tab::render_plugin_widget_tree(
+                                    ui,
+                                    &skin,
+                                    &info.meta.id,
+                                    &panel.tree,
+                                    &panel.status_text,
+                                    1.0,
+                                    &mut flags.extra_commands,
+                                );
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "该插件当前尚未输出组件树，启用或点击「重新扫描」后将在此实时预览。",
+                                        )
+                                        .font(sfont(TypeRole::Footnote))
+                                        .color(skin.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                }
+            }
+        }
+
+        if !self.plugin_load_errors.is_empty() {
+            render_load_error_notice(ui, pal, "外部插件加载异常", &self.plugin_load_errors);
+        }
+    }
+
+    #[allow(dead_code)]
+    fn card_external_plugins(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        let externals: Vec<PluginInfoSnapshot> = self
+            .plugins_snap
+            .plugins
+            .iter()
+            .filter(|p| p.meta.origin == PluginOrigin::External)
+            .cloned()
+            .collect();
+
+        let ext_badge = if externals.is_empty() {
+            "0 个已安装".to_owned()
+        } else {
+            format!("{} 个已发现", externals.len())
+        };
+        let (badge_fg, badge_bg) = if externals.is_empty() {
+            (pal.muted, pal.control_bg)
+        } else {
+            (pal.sapphire, pal.sapphire_soft)
+        };
+        let mut reload_clicked = false;
+
+        settings_card_with_action(
+            ui,
+            pal,
+            "外部沙箱插件",
+            Some((ext_badge.as_str(), badge_fg, badge_bg)),
+            Some(("重新扫描", &mut reload_clicked)),
+            |ui| {
+                self.render_external_plugins_body(ui, pal, settings, &externals, flags);
+            },
+        );
+
+        if reload_clicked {
+            flags.extra_commands.push(StageCommand::ReloadPlugins);
+            flags.plugins_changed = true;
+        }
+    }
+
+    fn render_theme_packs_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        let active_pack = settings
+            .custom_theme_pack_id
+            .as_deref()
+            .and_then(|id| self.theme_packs.iter().find(|p| p.id == id));
+        let badge = if let Some(pack) = active_pack {
+            format!("使用中：{}", pack.name)
+        } else if !self.theme_packs.is_empty() {
+            format!("{} 款可用", self.theme_packs.len())
+        } else {
+            "使用内置主题".to_owned()
+        };
+        let (badge_fg, badge_bg) = if active_pack.is_some() {
+            (pal.caramel, pal.caramel_soft)
+        } else if !self.theme_packs.is_empty() {
+            (pal.sage, pal.sage_soft)
+        } else {
+            (pal.muted, pal.control_bg)
+        };
+        let mut reload_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+            ui.label(
+                egui::RichText::new("声明式主题包（.pawtheme.json）")
+                    .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                    .color(pal.text),
+            );
+            status_pill(ui, badge.as_str(), badge_fg, badge_bg);
+            if themed_chip_button(ui, "重新扫描", false, pal).clicked() {
+                reload_clicked = true;
+            }
+        });
+        self.render_theme_packs_body(ui, pal, settings, flags);
+        if reload_clicked {
+            flags.extra_commands.push(StageCommand::ReloadThemePacks);
+            flags.theme_pack_changed = true;
+        }
+    }
+
+    fn render_theme_packs_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            if themed_chip_button(ui, "打开主题目录", false, pal).clicked() {
+                let dir = themes_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                open_file_or_reveal(&dir, false);
+            }
+            if themed_chip_button(ui, "生成示例主题", false, pal).clicked() {
+                flags.extra_commands.push(StageCommand::ExportSampleThemePack);
+            }
+            if settings.custom_theme_pack_id.is_some()
+                && themed_chip_button(ui, "切回内置", false, pal).clicked()
+            {
+                settings.custom_theme_pack_id = None;
+                flags.extra_commands.push(StageCommand::SelectThemePack(None));
+                flags.theme_pack_changed = true;
+                flags.settings_changed = true;
+            }
+        });
+
+        if self.theme_packs.is_empty() {
+            egui::Frame::NONE
+                .fill(pal.subtle_bg)
+                .corner_radius(9.0)
+                .stroke(Stroke::new(0.8_f32, pal.row_divider))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "暂未发现外部主题包。点击「生成示例主题」可在主题目录创建 .pawtheme.json 模板，修改色值后点击「重新扫描」即可启用。",
+                            )
+                            .font(sfont(TypeRole::Footnote))
+                            .color(pal.muted),
+                        )
+                        .wrap(),
+                    );
+                });
+        } else {
+            for (idx, pack) in self.theme_packs.iter().enumerate() {
+                if idx > 0 {
+                    card_divider(ui, pal);
+                }
+                let is_active =
+                    settings.custom_theme_pack_id.as_deref() == Some(pack.id.as_str());
+                let subtitle = theme_pack_subtitle(pack);
+                let row_w = ui.available_width();
+
+                let render_info = |ui: &mut egui::Ui| {
+                    ui.spacing_mut().item_spacing.y = 2.5;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                        paint_theme_pack_dots(ui, pack, pal);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&pack.name)
+                                    .font(sfont(TypeRole::Headline))
+                                    .color(if is_active { pal.caramel } else { pal.text }),
+                            )
+                            .truncate(),
+                        );
+                        let mode_lbl = match pack.mode {
+                            ThemeMode::Dark => "深色",
+                            ThemeMode::Light => "浅色",
+                        };
+                        status_pill(ui, mode_lbl, pal.muted, pal.subtle_bg);
+                    });
+                    if !subtitle.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&subtitle)
+                                    .font(sfont(TypeRole::Footnote))
+                                    .color(pal.muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                };
+
+                if row_w < 340.0 {
+                    ui.vertical(|ui| {
+                        render_info(ui);
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                            render_theme_pack_actions(ui, pal, pack, is_active, settings, flags);
+                        });
+                    });
+                } else {
+                    let btn_reserve = if is_active { 150.0 } else { 74.0 };
+                    let info_w = (row_w - btn_reserve).max(120.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(info_w);
+                            ui.set_max_width(info_w);
+                            render_info(ui);
+                        });
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                render_theme_pack_actions(
+                                    ui, pal, pack, is_active, settings, flags,
+                                );
+                            },
+                        );
+                    });
+                }
+            }
+        }
+
+        if !self.theme_load_errors.is_empty() {
+            render_load_error_notice(ui, pal, "主题包加载异常", &self.theme_load_errors);
+        }
+    }
+
+    #[allow(dead_code)]
+    fn card_theme_packs(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        let active_pack = settings
+            .custom_theme_pack_id
+            .as_deref()
+            .and_then(|id| self.theme_packs.iter().find(|p| p.id == id));
+        let badge = if let Some(pack) = active_pack {
+            format!("使用中：{}", pack.name)
+        } else if !self.theme_packs.is_empty() {
+            format!("{} 款可用", self.theme_packs.len())
+        } else {
+            "使用内置主题".to_owned()
+        };
+        let (badge_fg, badge_bg) = if active_pack.is_some() {
+            (pal.caramel, pal.caramel_soft)
+        } else if !self.theme_packs.is_empty() {
+            (pal.sage, pal.sage_soft)
+        } else {
+            (pal.muted, pal.control_bg)
+        };
+        let mut reload_clicked = false;
+
+        settings_card_with_action(
+            ui,
+            pal,
+            "声明式主题包（.pawtheme.json）",
+            Some((badge.as_str(), badge_fg, badge_bg)),
+            Some(("重新扫描", &mut reload_clicked)),
+            |ui| {
+                self.render_theme_packs_body(ui, pal, settings, flags);
+            },
+        );
+
+        if reload_clicked {
+            flags.extra_commands.push(StageCommand::ReloadThemePacks);
+            flags.theme_pack_changed = true;
+        }
+    }
+}
+
+fn apply_plugin_toggle(
+    settings: &mut Settings,
+    flags: &mut SettingsSyncFlags,
+    plugin_id: &str,
+    enabled: bool,
+) {
+    if enabled {
+        settings.disabled_plugins.remove(plugin_id);
+    } else {
+        settings.disabled_plugins.insert(plugin_id.to_owned());
+    }
+    if plugin_id == "ai-sessions" {
+        settings.ai_sessions.enabled = enabled;
+        flags.ai_sessions_changed = true;
+    }
+    flags.extra_commands.push(StageCommand::SetPluginEnabled {
+        plugin_id: plugin_id.to_owned(),
+        enabled,
+    });
+    flags.settings_changed = true;
+    flags.plugins_changed = true;
+}
+
+fn render_theme_pack_actions(
+    ui: &mut egui::Ui,
+    pal: &SettingsPalette,
+    pack: &PawThemePack,
+    is_active: bool,
+    settings: &mut Settings,
+    flags: &mut SettingsSyncFlags,
+) {
+    if is_active {
+        if themed_chip_button(ui, "切回内置", false, pal).clicked() {
+            settings.custom_theme_pack_id = None;
+            flags.extra_commands.push(StageCommand::SelectThemePack(None));
+            flags.theme_pack_changed = true;
+            flags.settings_changed = true;
+        }
+        status_pill(ui, "使用中", pal.caramel, pal.caramel_soft);
+    } else if themed_chip_button(ui, "启用", false, pal).clicked() {
+        settings.custom_theme_pack_id = Some(pack.id.clone());
+        flags
+            .extra_commands
+            .push(StageCommand::SelectThemePack(Some(pack.id.clone())));
+        flags.theme_pack_changed = true;
+        flags.settings_changed = true;
+    }
+}
+
+fn paint_theme_pack_dots(ui: &mut egui::Ui, pack: &PawThemePack, pal: &SettingsPalette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let paper = parse_pack_color(&pack.paper, pal.subtle_bg);
+    let accent = parse_pack_color(&pack.accent, pal.caramel);
+    let ink = parse_pack_color(&pack.ink, pal.text);
+    let centers = [
+        Pos2::new(rect.left() + 6.0, rect.center().y),
+        Pos2::new(rect.left() + 17.0, rect.center().y),
+        Pos2::new(rect.left() + 28.0, rect.center().y),
+    ];
+    for (center, col) in centers.into_iter().zip([paper, accent, ink]) {
+        ui.painter().circle_filled(center, 4.5, col);
+        ui.painter()
+            .circle_stroke(center, 4.5, Stroke::new(0.8_f32, pal.divider));
+    }
+}
+
+fn parse_pack_color(hex: &str, fallback: Color32) -> Color32 {
+    parse_hex_rgba(hex)
+        .map(|[r, g, b, _]| Color32::from_rgb(r, g, b))
+        .unwrap_or(fallback)
+}
+
+fn theme_pack_subtitle(pack: &PawThemePack) -> String {
+    let mut parts = Vec::new();
+    if !pack.author.trim().is_empty() {
+        parts.push(pack.author.trim().to_owned());
+    }
+    if !pack.version.trim().is_empty() {
+        parts.push(format!("v{}", pack.version.trim()));
+    }
+    if !pack.description.trim().is_empty() {
+        parts.push(pack.description.trim().to_owned());
+    }
+    if parts.is_empty() {
+        pack.id.clone()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn render_load_error_notice(
+    ui: &mut egui::Ui,
+    pal: &SettingsPalette,
+    heading: &str,
+    errors: &[(String, String)],
+) {
+    egui::Frame::NONE
+        .fill(pal.coral_soft)
+        .corner_radius(9.0)
+        .stroke(Stroke::new(0.9_f32, pal.coral.gamma_multiply(0.45)))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("{heading}（{} 条）", errors.len()))
+                        .font(sfont_w(TypeRole::Footnote, Weight::Medium))
+                        .color(pal.coral),
+                )
+                .wrap(),
+            );
+            for (source, reason) in errors {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("• {source}：{reason}"))
+                            .font(sfont(TypeRole::Footnote))
+                            .color(pal.coral),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+}
+
+fn category_badge_colors(category: PluginCategory, pal: &SettingsPalette) -> (Color32, Color32) {
+    match category {
+        PluginCategory::Health => (pal.sage, pal.sage_soft),
+        PluginCategory::Efficiency => (pal.sapphire, pal.sapphire_soft),
+        PluginCategory::Info => (pal.caramel, pal.caramel_soft),
+        PluginCategory::PetCare => (pal.coral, pal.coral_soft),
+        PluginCategory::SystemGuard => (pal.muted, pal.subtle_bg),
+        PluginCategory::External => (pal.sapphire, pal.sapphire_soft),
+    }
+}
+
+fn run_state_badge(state: PluginRunState, pal: &SettingsPalette) -> (&'static str, Color32, Color32) {
+    match state {
+        PluginRunState::Active => ("运行中", pal.sage, pal.sage_soft),
+        PluginRunState::Disabled => ("已停用", pal.muted, pal.control_bg),
+        PluginRunState::NeedsConfig => ("待配置", pal.caramel, pal.caramel_soft),
+        PluginRunState::Error => ("异常", pal.coral, pal.coral_soft),
+    }
+}
+
+fn matches_plugin_filter(info: &PluginInfoSnapshot, raw_query: &str) -> bool {
+    let terms: Vec<String> = raw_query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return true;
+    }
+    let id = info.meta.id.to_lowercase();
+    let name = info.meta.name.to_lowercase();
+    let desc = info.meta.description.to_lowercase();
+    let cat = info.meta.category.label().to_lowercase();
+    let keywords: Vec<String> = info
+        .meta
+        .keywords
+        .iter()
+        .map(|k| k.to_lowercase())
+        .collect();
+
+    terms.iter().all(|term| {
+        id.contains(term)
+            || name.contains(term)
+            || desc.contains(term)
+            || cat.contains(term)
+            || keywords.iter().any(|k| k.contains(term))
+    })
+}
+
+fn builtin_plugin_effectively_enabled(settings: &Settings, plugin_id: &str) -> bool {
+    if settings.disabled_plugins.contains(plugin_id) {
+        return false;
+    }
+    match plugin_id {
+        "music" => settings.lyrics_enabled,
+        "water" => settings.water_enabled,
+        "sedentary" => settings.sedentary_enabled,
+        "weather" => settings.weather_enabled,
+        "calendar" => settings.calendar_enabled,
+        "clipboard" => settings.safe_clipboard_enabled,
+        "mail-otp" => settings.mail_otp.enabled,
+        "ai-quota" => settings.ai_quota.enabled,
+        "ai-sessions" => settings.ai_sessions.enabled,
+        "stock-watch" => settings.stock_watch.enabled,
+        "messenger" => settings.wechat_flash_enabled,
+        "device-hud" => {
+            settings.bluetooth_battery_remind
+                || settings.bluetooth_connection_remind
+                || settings.system_status_remind
+                || settings.ime_switch_remind
+                || settings.privacy_device_remind
+                || settings.network_status_remind
+                || settings.power_status_remind
+                || settings.audio_output_remind
+                || settings.usb_device_remind
+                || settings.display_change_remind
+        }
+        "offwork" => settings.offwork_remind_enabled,
+        _ => true,
+    }
+}
+
+fn is_builtin_plugin_enabled(settings: &Settings, info: &PluginInfoSnapshot) -> bool {
+    info.state != PluginRunState::Disabled
+        && builtin_plugin_effectively_enabled(settings, &info.meta.id)
+}
+
+fn fallback_builtin_plugins(settings: &Settings) -> Vec<PluginInfoSnapshot> {
+    crate::app::plugins::builtin_plugin_metas()
+        .into_iter()
+        .map(|meta| {
+            let enabled = builtin_plugin_effectively_enabled(settings, &meta.id);
+            PluginInfoSnapshot {
+                meta,
+                enabled,
+                state: if enabled {
+                    PluginRunState::Active
+                } else {
+                    PluginRunState::Disabled
+                },
+                status_text: if enabled {
+                    "运行中".into()
+                } else {
+                    "已停用".into()
+                },
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::settings_view::navigation::{category_for, CATEGORIES, PAGES};
+
+    #[test]
+    fn page_12_navigation_index_and_keywords_are_clean() {
+        assert_eq!(PAGES.len(), 14);
+        assert_eq!(page_for(SettingGroup::PluginManager), 12);
+        assert_eq!(PAGES[12].title, "插件与扩展");
+        let category = category_for(12, Some(SettingGroup::PluginManager));
+        assert_eq!(CATEGORIES[category].title, "通用与扩展");
+
+        let entry = &PAGES[12].groups[0];
+        for hit in ["插件", "扩展", "plugin", "pawtheme", "主题包", "插件目录"] {
+            assert!(
+                entry.matches(&hit.to_lowercase(), PAGES[12].title),
+                "Page 12 should match query {hit:?}"
+            );
+        }
+        for miss in ["天气", "歌词", "待办", "昵称"] {
+            assert!(
+                !entry.matches(miss, PAGES[12].title),
+                "Page 12 should not match unrelated query {miss:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_builtins_reflect_disabled_plugins_and_filter() {
+        let mut settings = Settings::default();
+        settings.disabled_plugins.insert("weather".into());
+        let list = fallback_builtin_plugins(&settings);
+        assert_eq!(list.len(), 17);
+        let weather = list.iter().find(|p| p.meta.id == "weather").unwrap();
+        assert!(!weather.enabled);
+        assert_eq!(weather.state, PluginRunState::Disabled);
+        assert!(matches_plugin_filter(weather, "天气"));
+        assert!(!matches_plugin_filter(weather, "剪贴板"));
+        for default_off in ["stock-watch", "calendar", "mail-otp", "ai-sessions"] {
+            let plugin = list.iter().find(|p| p.meta.id == default_off).unwrap();
+            assert!(!plugin.enabled, "{default_off} should default to disabled");
+            assert_eq!(plugin.state, PluginRunState::Disabled);
+            assert!(!is_builtin_plugin_enabled(&settings, plugin));
+        }
+    }
+
+    #[test]
+    fn apply_plugin_toggle_updates_settings_and_emits_command() {
+        let mut settings = Settings::default();
+        let mut flags = SettingsSyncFlags::default();
+
+        apply_plugin_toggle(&mut settings, &mut flags, "weather", false);
+        assert!(settings.disabled_plugins.contains("weather"));
+        assert!(flags.settings_changed);
+        assert!(flags.plugins_changed);
+        assert!(matches!(
+            flags.extra_commands.last(),
+            Some(StageCommand::SetPluginEnabled { plugin_id, enabled: false }) if plugin_id == "weather"
+        ));
+
+        apply_plugin_toggle(&mut settings, &mut flags, "weather", true);
+        assert!(!settings.disabled_plugins.contains("weather"));
+        assert!(matches!(
+            flags.extra_commands.last(),
+            Some(StageCommand::SetPluginEnabled { plugin_id, enabled: true }) if plugin_id == "weather"
+        ));
+    }
+
+    #[test]
+    fn theme_pack_helpers_parse_colors_and_format_subtitle() {
+        let pack = PawThemePack {
+            schema_version: 1,
+            id: "sakura-cream".into(),
+            name: "樱花奶油".into(),
+            author: "Pawkit".into(),
+            version: "1.0.0".into(),
+            description: "柔和浅色主题".into(),
+            mode: ThemeMode::Light,
+            paper: "#FFF9FA".into(),
+            ink: "#231B1E".into(),
+            accent: "#E26D8A".into(),
+            primary_button_fill: None,
+            glass_alpha: 235,
+            uses_backdrop_blur: false,
+            is_borderless_black: false,
+            overrides: Default::default(),
+        };
+        assert_eq!(
+            parse_pack_color(&pack.accent, Color32::BLACK),
+            Color32::from_rgb(0xE2, 0x6D, 0x8A)
+        );
+        assert_eq!(
+            parse_pack_color("invalid", Color32::BLACK),
+            Color32::BLACK
+        );
+        assert_eq!(theme_pack_subtitle(&pack), "Pawkit · v1.0.0 · 柔和浅色主题");
+    }
+}

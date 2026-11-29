@@ -1,0 +1,20 @@
+[package]
+name = "pawkit-plugin-mail-otp"
+version = "0.1.1"
+edition = "2021"
+license = "MIT"
+description = "Pawkit 邮箱验证码插件：IMAP over TLS 只读监听与加权验证码提取"
+
+[dependencies]
+pawkit-core = { path = "../../crates/pawkit-core" }
+base64 = "0.22"
+chrono = "0.4"
+mailparse = "0.18"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+imap = "2.4"
+imap-proto = "0.10.2"
+keyring = { version = "3", features = ["windows-native"] }
+native-tls = "0.2"

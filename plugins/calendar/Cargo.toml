@@ -1,0 +1,21 @@
+[package]
+name = "pawkit-plugin-calendar"
+version = "0.1.1"
+edition = "2021"
+license = "MIT"
+description = "Pawkit 日历与会议插件：本机日程、本地 .ics、只读日历订阅与 CalDAV 同步"
+
+[dependencies]
+pawkit-core = { path = "../../crates/pawkit-core" }
+base64 = "0.22"
+chrono = "0.4"
+chrono-tz = "0.10"
+regex = "1"
+roxmltree = "0.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }

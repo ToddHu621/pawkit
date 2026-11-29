@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "hello-status",
+  "name": "工位状态示例",
+  "version": "0.1.0",
+  "description": "演示外部插件通过 JSON 协议输出声明式百宝袋卡片、顶部摘要与交互按钮",
+  "author": "Pawkit",
+  "category": "external",
+  "entry": "powershell.exe",
+  "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "run.ps1"],
+  "poll_secs": 30,
+  "timeout_ms": 4000,
+  "has_panel": true,
+  "has_capsule": true,
+  "keywords": ["示例", "状态", "工位", "外部插件"],
+  "permissions": ["notify"]
+}

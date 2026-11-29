@@ -1,0 +1,20 @@
+{
+  "format_version": 1,
+  "id": "shiba-light-tan",
+  "author": "Pawkit original asset kit",
+  "description": "浅茶棕柴犬。含日常动作、专属办公素材与贴边探头。",
+  "profile": {
+    "name": "柴犬",
+    "breed": "浅茶棕柴犬",
+    "birthday": "",
+    "home_date": "",
+    "weight_kg": 0,
+    "personality": "Gentle"
+  },
+  "motion_file": "",
+  "keys_dir": "keys",
+  "props_file": "props.png",
+  "landmarks_file": "landmarks.json",
+  "icon_file": null,
+  "office_file": "office/office.json"
+}

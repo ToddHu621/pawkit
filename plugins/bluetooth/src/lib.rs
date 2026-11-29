@@ -1,0 +1,1343 @@
+//! 蓝牙外设与 2.4GHz 接收器连接守望、BLE GATT 实时电量与充电状态监控：
+//! - 通过 `Windows.Devices.Bluetooth` 查询已连接经典蓝牙与 BLE 外设，并按规范化 MAC 或 `ContainerId` 合并双模端点；
+//! - 通过独立非阻塞工作线程 `pawkit-bt-gatt` 读取 BLE GATT Battery Service（BAS 1.0 `0x2A19` + BAS 1.1 `0x2BED`）实时电量与充电状态；
+//! - 通过 `SetupDiGetDevicePropertyW` 读取 `DEVPKEY_Bluetooth_Battery`（60 秒硬件扫描限频，多节点取最低值 `.min()`）；
+//! - 通过 `CM_Get_Device_ID_ListW` 轻量检测主流 2.4GHz USB 无线接收器；
+//! - 支持无线外设低电量（<= 20% 且未在充电）一次贴心提醒，充回 > 25% 或断开后自动重新武装。
+
+mod classify;
+mod gatt;
+mod pnp;
+mod usb;
+
+pub use classify::classify_device_kind;
+pub use gatt::parse_bas_status_2bed;
+pub use pnp::{extract_bt_address, parse_pnp_remote_mac};
+pub use usb::{lookup_usb_receiver, parse_usb_root_vid_pid};
+
+use gatt::GattReading;
+#[cfg(windows)]
+use pawkit_core::runtime::{BLUETOOTH, GUARD};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub fn plugin_meta() -> pawkit_core::PluginMeta {
+    pawkit_core::PluginMeta {
+        id: "device-hud".into(),
+        name: "设备与按键守护".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        description: "蓝牙外设与 2.4G 接收器连接守望、BLE GATT 实时电量与充电状态监控".into(),
+        author: "Pawkit".into(),
+        category: pawkit_core::PluginCategory::SystemGuard,
+        origin: pawkit_core::PluginOrigin::Builtin,
+        default_enabled: true,
+        has_panel: true,
+        has_capsule: true,
+        has_settings: true,
+        keywords: vec![
+            "bluetooth".into(),
+            "device".into(),
+            "battery".into(),
+            "2.4g".into(),
+            "gatt".into(),
+            "蓝牙".into(),
+            "耳机".into(),
+            "外设".into(),
+            "电量".into(),
+            "接收器".into(),
+            "充电".into(),
+        ],
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BatterySource {
+    #[default]
+    Unknown,
+    Windows,
+    Gatt,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BtDeviceKind {
+    Bone,
+    Earbuds,
+    EarbudsStem,
+    EarbudsStemTips,
+    OpenEar,
+    Headphones,
+    HearingAid,
+    Speaker,
+    Mic,
+    Keyboard,
+    Mouse,
+    Trackpad,
+    Pen,
+    Presenter,
+    Remote,
+    Gamepad,
+    JoyCon,
+    Phone,
+    Tablet,
+    Watch,
+    Band,
+    Health,
+    Receiver24G,
+    #[default]
+    Other,
+}
+
+impl BtDeviceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bone => "骨传导耳机",
+            Self::Earbuds | Self::EarbudsStem | Self::EarbudsStemTips => "蓝牙耳机",
+            Self::OpenEar => "开放式耳机",
+            Self::Headphones => "头戴耳机",
+            Self::HearingAid => "助听器",
+            Self::Speaker => "蓝牙音箱",
+            Self::Mic => "无线麦克风",
+            Self::Keyboard => "无线键盘",
+            Self::Mouse => "无线鼠标",
+            Self::Trackpad => "触控板",
+            Self::Pen => "手写笔",
+            Self::Presenter => "翻页笔",
+            Self::Remote => "遥控器",
+            Self::Gamepad => "无线手柄",
+            Self::JoyCon => "Joy-Con",
+            Self::Phone => "手机",
+            Self::Tablet => "平板",
+            Self::Watch => "智能手表",
+            Self::Band => "运动手环",
+            Self::Health => "健康设备",
+            Self::Receiver24G => "2.4G 接收器",
+            Self::Other => "蓝牙设备",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BtDevice {
+    pub id: String,
+    pub name: String,
+    pub battery: Option<u8>,
+    pub kind: BtDeviceKind,
+    pub charging: Option<bool>,
+    pub connected: bool,
+    pub source: BatterySource,
+    pub is_receiver_24g: bool,
+    pub updated_unix: i64,
+}
+
+impl BtDevice {
+    pub fn summary(&self) -> String {
+        if self.is_receiver_24g {
+            return match (self.battery, self.charging) {
+                (Some(b), Some(true)) => format!("{} · {}% · 充电中", self.name, b),
+                (Some(b), _) => format!("{} · {}%", self.name, b),
+                (None, _) => format!("{} · 已连接", self.name),
+            };
+        }
+        match (self.battery, self.charging) {
+            (Some(b), Some(true)) => format!("{} · {}% · 充电中", self.name, b),
+            (Some(b), _) => format!("{} · {}%", self.name, b),
+            (None, Some(true)) => format!("{} · 充电中", self.name),
+            (None, _) => self.name.clone(),
+        }
+    }
+}
+
+pub(crate) fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+#[derive(Default)]
+struct ScanCache {
+    devices: Vec<BtDevice>,
+    battery_at: Option<Instant>,
+    pending_retry_at: Option<Instant>,
+    #[cfg(windows)]
+    probed_class_ids: HashSet<String>,
+    #[cfg(windows)]
+    last_classic: Vec<pnp::DiscoveredBt>,
+    #[cfg(windows)]
+    last_ble: Vec<pnp::DiscoveredBt>,
+}
+
+impl ScanCache {
+    #[allow(dead_code)]
+    fn update(
+        &mut self,
+        devices: Vec<BtDevice>,
+        now: Instant,
+        read: impl FnOnce(&[BtDevice]) -> Result<Vec<(String, u8)>, ()>,
+    ) -> Vec<BtDevice> {
+        let empty = HashMap::new();
+        self.update_with_gatt(devices, now, unix_now(), &empty, read)
+    }
+
+    /// 第一阶段快路径：立即合并新连接/断开设备列表与已有缓存/新鲜 GATT 读数，不阻塞于 PnP 整机扫描。
+    fn apply_topology_fast(
+        &mut self,
+        mut devices: Vec<BtDevice>,
+        now: Instant,
+        now_unix: i64,
+        gatt_readings: &HashMap<String, GattReading>,
+    ) -> (Vec<BtDevice>, bool) {
+        let changed = devices.len() != self.devices.len()
+            || devices
+                .iter()
+                .any(|d| !self.devices.iter().any(|old| old.id == d.id));
+
+        for d in &mut devices {
+            if let Some(old) = self.devices.iter().find(|old| old.id == d.id) {
+                d.battery = old.battery;
+                d.charging = old.charging;
+                d.source = old.source;
+                d.updated_unix = old.updated_unix;
+                if d.kind == BtDeviceKind::Other && old.kind != BtDeviceKind::Other && d.name == old.name {
+                    d.kind = old.kind;
+                }
+            } else if d.updated_unix == 0 {
+                d.updated_unix = now_unix;
+            }
+
+            if d.is_receiver_24g {
+                continue;
+            }
+            if let Some(g) = gatt_readings.get(&d.id).filter(|r| r.is_fresh(now)) {
+                if let Some(lvl) = g.battery {
+                    d.battery = Some(lvl);
+                    d.charging = g.charging;
+                    d.source = BatterySource::Gatt;
+                    d.updated_unix = g.updated_unix;
+                } else if g.charging.is_some() {
+                    d.charging = g.charging;
+                    if d.battery.is_none() {
+                        d.source = BatterySource::Gatt;
+                    }
+                    d.updated_unix = d.updated_unix.max(g.updated_unix);
+                }
+            } else if d.charging.is_some() {
+                d.charging = None;
+            }
+        }
+
+        self.devices = devices.clone();
+        (devices, changed)
+    }
+
+    /// 第二阶段延迟补全：按 60 秒限频与首次连接 6 秒单次补读策略执行 PnP 电量扫描，返回快照是否变化。
+    fn enrich_pnp_if_due(
+        &mut self,
+        topology_changed: bool,
+        now: Instant,
+        now_unix: i64,
+        gatt_readings: &HashMap<String, GattReading>,
+        read_pnp: impl FnOnce(&[BtDevice]) -> Result<Vec<(String, u8)>, ()>,
+    ) -> bool {
+        let has_bt_devices = self.devices.iter().any(|d| !d.is_receiver_24g);
+        let mut fresh_pnp: Vec<(String, u8)> = Vec::new();
+        let mut pnp_scanned = false;
+
+        if !has_bt_devices {
+            self.battery_at = None;
+            self.pending_retry_at = None;
+            return false;
+        }
+
+        let retry_due = self.pending_retry_at.is_some_and(|at| now >= at);
+        let minute_due = self
+            .battery_at
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(60));
+        if topology_changed || retry_due || minute_due {
+            // 成功或失败均进入 60 秒冷却，绝不高频枚举整机设备树；
+            // 仅在蓝牙设备刚连上尚无电量时安排 1 次 6 秒后补读（等待 HFP/GATT 电量就绪）
+            self.battery_at = Some(now);
+            self.pending_retry_at = None;
+            if let Ok(levels) = read_pnp(&self.devices) {
+                fresh_pnp = levels;
+                pnp_scanned = true;
+            }
+        }
+
+        let before = self.devices.clone();
+        for d in &mut self.devices {
+            if d.is_receiver_24g {
+                continue;
+            }
+            let fresh_gatt = gatt_readings.get(&d.id).filter(|r| r.is_fresh(now));
+            let pnp_lvl = fresh_pnp
+                .iter()
+                .find(|(id, _)| id == &d.id)
+                .map(|(_, lvl)| *lvl);
+
+            match (fresh_gatt, pnp_lvl) {
+                // 1) 新鲜 GATT（<= 180s）包含电量：GATT 优先于 Windows PnP
+                (Some(g), _) if g.battery.is_some() => {
+                    d.battery = g.battery;
+                    d.charging = g.charging;
+                    d.source = BatterySource::Gatt;
+                    d.updated_unix = g.updated_unix;
+                }
+                // 2) 新鲜 Windows PnP 读数（同时叠加新鲜 GATT 充电状态）
+                (g_opt, Some(lvl)) => {
+                    d.battery = Some(lvl);
+                    d.charging = g_opt.and_then(|g| g.charging);
+                    d.source = BatterySource::Windows;
+                    d.updated_unix = g_opt.map_or(now_unix, |g| now_unix.max(g.updated_unix));
+                }
+                // 3) 仅新鲜 GATT 充电状态（无电量字节）
+                (Some(g), None) if g.charging.is_some() => {
+                    d.charging = g.charging;
+                    if d.battery.is_none() {
+                        d.source = BatterySource::Gatt;
+                    }
+                    d.updated_unix = d.updated_unix.max(g.updated_unix);
+                }
+                // 4) 刚发生连接变化且本次 PnP 扫描无此设备电量
+                (_, None) if pnp_scanned && topology_changed => {
+                    d.battery = None;
+                    d.charging = None;
+                    d.source = BatterySource::Unknown;
+                }
+                // 5) 既无新鲜 GATT 也无新 PnP：若 GATT 已过期，清除可能过期的充电态标记
+                (None, None) => {
+                    if d.charging.is_some() {
+                        d.charging = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if topology_changed
+            && self
+                .devices
+                .iter()
+                .any(|d| !d.is_receiver_24g && d.battery.is_none())
+        {
+            self.pending_retry_at = Some(now + Duration::from_secs(6));
+        }
+
+        self.devices != before
+    }
+
+    #[allow(dead_code)]
+    fn update_with_gatt(
+        &mut self,
+        devices: Vec<BtDevice>,
+        now: Instant,
+        now_unix: i64,
+        gatt_readings: &HashMap<String, GattReading>,
+        read_pnp: impl FnOnce(&[BtDevice]) -> Result<Vec<(String, u8)>, ()>,
+    ) -> Vec<BtDevice> {
+        let (_, changed) = self.apply_topology_fast(devices, now, now_unix, gatt_readings);
+        let _ = self.enrich_pnp_if_due(changed, now, now_unix, gatt_readings, read_pnp);
+        self.devices.clone()
+    }
+
+    #[cfg(windows)]
+    fn apply_gatt_readings(
+        &mut self,
+        now: Instant,
+        gatt_readings: &HashMap<String, GattReading>,
+    ) -> bool {
+        let mut modified = false;
+        for d in &mut self.devices {
+            if d.is_receiver_24g {
+                continue;
+            }
+            let Some(g) = gatt_readings.get(&d.id).filter(|r| r.is_fresh(now)) else {
+                continue;
+            };
+            if let Some(lvl) = g.battery {
+                if d.battery != Some(lvl)
+                    || d.charging != g.charging
+                    || d.source != BatterySource::Gatt
+                {
+                    d.battery = Some(lvl);
+                    d.charging = g.charging;
+                    d.source = BatterySource::Gatt;
+                    d.updated_unix = g.updated_unix;
+                    modified = true;
+                }
+            } else if g.charging.is_some() && d.charging != g.charging {
+                d.charging = g.charging;
+                if d.battery.is_none() {
+                    d.source = BatterySource::Gatt;
+                }
+                d.updated_unix = d.updated_unix.max(g.updated_unix);
+                modified = true;
+            }
+        }
+        modified
+    }
+}
+
+enum ServiceSignal {
+    #[cfg(windows)]
+    Wake,
+    #[cfg(windows)]
+    DeviceChanged,
+    Stop,
+}
+
+const SUSPEND_GENERATION_GAP: Duration = Duration::from_secs(90);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+static NEXT_BT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn allocate_bt_generation() -> u64 {
+    NEXT_BT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn next_observation_generation(
+    previous: Option<(Instant, u64)>,
+    initial_generation: u64,
+    now: Instant,
+) -> u64 {
+    previous.map_or(initial_generation, |(old, generation)| {
+        if now.saturating_duration_since(old) > SUSPEND_GENERATION_GAP {
+            generation.wrapping_add(1)
+        } else {
+            generation
+        }
+    })
+}
+
+pub struct BluetoothCareService {
+    devices: Arc<Mutex<Vec<BtDevice>>>,
+    observed_at: Arc<Mutex<Option<(Instant, u64)>>>,
+    warned_low_ids: HashSet<String>,
+    stop: Option<mpsc::Sender<ServiceSignal>>,
+}
+
+impl BluetoothCareService {
+    pub fn try_start(on_change: impl Fn() + Send + Sync + 'static) -> Option<Self> {
+        Self::try_start_inner(on_change)
+    }
+
+    pub fn start(on_change: impl Fn() + Send + 'static) -> Self {
+        Self::try_start_inner(on_change).unwrap_or_else(|| Self {
+            devices: Arc::new(Mutex::new(Vec::new())),
+            observed_at: Arc::new(Mutex::new(None)),
+            warned_low_ids: HashSet::new(),
+            stop: None,
+        })
+    }
+
+    fn try_start_inner(on_change: impl Fn() + Send + 'static) -> Option<Self> {
+        let devices = Arc::new(Mutex::new(Vec::new()));
+        let observed_at = Arc::new(Mutex::new(None::<(Instant, u64)>));
+        let (signal_tx, signal_rx) = mpsc::channel::<ServiceSignal>();
+        #[cfg(windows)]
+        {
+            let shared = devices.clone();
+            let sample_time = observed_at.clone();
+            let wake_tx = signal_tx.clone();
+            let dev_tx = signal_tx.clone();
+            BLUETOOTH.spawn(move || {
+                const DEVICE_EVENT_DEBOUNCE: Duration = Duration::from_millis(120);
+                let initial_generation = allocate_bt_generation();
+
+                let Ok(_apartment) = pawkit_core::runtime::Mta::enter() else {
+                    return;
+                };
+                let gatt_worker = gatt::GattWorker::spawn(move || {
+                    let _ = wake_tx.send(ServiceSignal::Wake);
+                });
+                let dev_tx = Mutex::new(dev_tx);
+                let event_watchers = pnp::BluetoothEventWatchers::start(move || {
+                    if let Ok(tx) = dev_tx.lock() {
+                        let _ = tx.send(ServiceSignal::DeviceChanged);
+                    }
+                });
+                let watchers_active = event_watchers.is_active();
+                let mut cache = ScanCache::default();
+                let mut fail_streak = 0u32;
+                let mut pending_device_change = false;
+                loop {
+                    loop {
+                        match signal_rx.try_recv() {
+                            Ok(ServiceSignal::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
+                                return;
+                            }
+                            Ok(ServiceSignal::DeviceChanged) | Ok(ServiceSignal::Wake) => {}
+                            Err(mpsc::TryRecvError::Empty) => break,
+                        }
+                    }
+
+                    if !GUARD.tripped() {
+                        match query_connected_fast(&mut cache, &gatt_worker) {
+                            Ok((fast_devices, merged_bt, topology_changed)) => {
+                                fail_streak = 0;
+                                // 第一阶段：连接/断开变化立即发布给 UI，绝不等待慢速 PnP 电量或 FromIdAsync 分类
+                                if publish_devices(
+                                    &shared,
+                                    &sample_time,
+                                    initial_generation,
+                                    fast_devices,
+                                    true,
+                                ) {
+                                    on_change();
+                                }
+                                loop {
+                                    match signal_rx.try_recv() {
+                                        Ok(ServiceSignal::Stop)
+                                        | Err(mpsc::TryRecvError::Disconnected) => return,
+                                        Ok(ServiceSignal::DeviceChanged) => {
+                                            pending_device_change = true;
+                                        }
+                                        Ok(ServiceSignal::Wake) => {}
+                                        Err(mpsc::TryRecvError::Empty) => break,
+                                    }
+                                }
+                                // 第二阶段：后台补全设备形态与 PnP 电量，静默刷新快照且不递增连接代际
+                                if enrich_connected(
+                                    &mut cache,
+                                    &gatt_worker,
+                                    &merged_bt,
+                                    topology_changed,
+                                ) && publish_devices(
+                                    &shared,
+                                    &sample_time,
+                                    initial_generation,
+                                    cache.devices.clone(),
+                                    false,
+                                ) {
+                                    on_change();
+                                }
+                            }
+                            Err(()) => {
+                                fail_streak = fail_streak.saturating_add(1);
+                            }
+                        }
+                    }
+
+                    if pending_device_change {
+                        pending_device_change = false;
+                        continue;
+                    }
+
+                    // 事件驱动监听就绪时每 12 秒兜底对账；若系统注册失败则退回 2 秒快速兜底；
+                    // 若存在刚连上的 6 秒电量补读窗口，提前唤醒确保电量及时补齐。
+                    let wait_secs = match fail_streak {
+                        0 if watchers_active => 12,
+                        0 => 2,
+                        1 => 8,
+                        2 => 16,
+                        _ => 24,
+                    };
+                    let mut deadline = Instant::now() + Duration::from_secs(wait_secs);
+                    if let Some(retry_at) = cache.pending_retry_at {
+                        deadline = deadline.min(retry_at);
+                    }
+                    loop {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        match signal_rx.recv_timeout(rem) {
+                            Ok(ServiceSignal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                return;
+                            }
+                            Ok(ServiceSignal::DeviceChanged) => {
+                                // 120ms 去抖合并同一物理插拔/连接触发的一连串 PnP/WinRT 突发事件
+                                let debounce_end = Instant::now() + DEVICE_EVENT_DEBOUNCE;
+                                loop {
+                                    let Some(drem) =
+                                        debounce_end.checked_duration_since(Instant::now())
+                                    else {
+                                        break;
+                                    };
+                                    match signal_rx.recv_timeout(drem) {
+                                        Ok(ServiceSignal::Stop)
+                                        | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                                        Ok(ServiceSignal::DeviceChanged) => {}
+                                        Ok(ServiceSignal::Wake) => {
+                                            let gatt_snap = gatt_worker.snapshot_readings();
+                                            if cache.apply_gatt_readings(Instant::now(), &gatt_snap)
+                                                && publish_devices(
+                                                    &shared,
+                                                    &sample_time,
+                                                    initial_generation,
+                                                    cache.devices.clone(),
+                                                    false,
+                                                )
+                                            {
+                                                on_change();
+                                            }
+                                        }
+                                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                                    }
+                                }
+                                break;
+                            }
+                            Ok(ServiceSignal::Wake) => {
+                                let gatt_snap = gatt_worker.snapshot_readings();
+                                if cache.apply_gatt_readings(Instant::now(), &gatt_snap)
+                                    && publish_devices(
+                                        &shared,
+                                        &sample_time,
+                                        initial_generation,
+                                        cache.devices.clone(),
+                                        false,
+                                    )
+                                {
+                                    on_change();
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        }
+                    }
+                }
+            })?;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (on_change, signal_rx);
+        }
+
+        Some(Self {
+            devices,
+            observed_at,
+            warned_low_ids: HashSet::new(),
+            stop: Some(signal_tx),
+        })
+    }
+
+    pub fn snapshot(&self) -> Vec<BtDevice> {
+        self.devices
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn connected_observation(
+        &self,
+        after: Option<Instant>,
+    ) -> Option<(Instant, u64, Vec<BtDevice>)> {
+        let devices = self.devices.lock().ok()?;
+        let (at, generation) = (*self.observed_at.lock().ok()?)?;
+        (after != Some(at)).then(|| (at, generation, devices.clone()))
+    }
+
+    pub fn reset_low_battery_alerts(&mut self) {
+        self.warned_low_ids.clear();
+    }
+
+    /// 检查是否有新跌破 20% 电量的蓝牙设备（充电中不打扰；每个低电量周期仅提醒一次，充回 >25% 或断开后恢复）。
+    pub fn poll_low_battery_alert(&mut self) -> Option<BtDevice> {
+        let list = self.snapshot();
+        // 已断开或电量明确回升 > 25% 的设备才解除已提醒标记，瞬态电量缺失不重复打扰
+        self.warned_low_ids.retain(|id| {
+            list.iter()
+                .find(|d| &d.id == id)
+                .is_some_and(|d| d.battery.is_none_or(|b| b <= 25))
+        });
+        for d in list {
+            if d.charging == Some(true) {
+                continue;
+            }
+            if let Some(b) = d.battery {
+                if b <= 20 && self.warned_low_ids.insert(d.id.clone()) {
+                    return Some(d);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Drop for BluetoothCareService {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(ServiceSignal::Stop);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn publish_devices(
+    shared: &Arc<Mutex<Vec<BtDevice>>>,
+    sample_time: &Arc<Mutex<Option<(Instant, u64)>>>,
+    initial_generation: u64,
+    found: Vec<BtDevice>,
+    record_observation: bool,
+) -> bool {
+    let mut changed = false;
+    if let Ok(mut g) = shared.lock() {
+        if record_observation {
+            if let Ok(mut at) = sample_time.lock() {
+                let now = Instant::now();
+                let generation = next_observation_generation(*at, initial_generation, now);
+                NEXT_BT_GENERATION.fetch_max(generation.saturating_add(1), Ordering::Relaxed);
+                changed = at
+                    .replace((now, generation))
+                    .is_none_or(|(_, old)| old != generation);
+            }
+        }
+        if *g != found {
+            *g = found;
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(windows)]
+fn query_connected_fast(
+    cache: &mut ScanCache,
+    gatt_worker: &gatt::GattWorker,
+) -> Result<(Vec<BtDevice>, Vec<pnp::MergedBt>, bool), ()> {
+    let classic_res = pnp::query_transport_fast(true, &cache.devices);
+    let ble_res = pnp::query_transport_fast(false, &cache.devices);
+    let now_unix = unix_now();
+    let usb_receivers = usb::enumerate_usb_receivers(now_unix);
+
+    if classic_res.is_err() && ble_res.is_err() && usb_receivers.is_empty() {
+        return Err(());
+    }
+    if let Ok(c) = classic_res {
+        cache.last_classic = c;
+    }
+    if let Ok(b) = ble_res {
+        cache.last_ble = b;
+    }
+
+    let merged_bt = pnp::merge_bt_endpoints(cache.last_classic.clone(), cache.last_ble.clone());
+
+    // 将具备 BLE WinRT ID 的设备同步给非阻塞 GATT 后台线程
+    let gatt_targets: Vec<gatt::GattTarget> = merged_bt
+        .iter()
+        .filter_map(|m| {
+            m.ble_winrt_id.as_ref().map(|ble_id| gatt::GattTarget {
+                device_id: m.id.clone(),
+                ble_winrt_id: ble_id.clone(),
+            })
+        })
+        .collect();
+    gatt_worker.sync_targets(gatt_targets);
+
+    let mut devices: Vec<BtDevice> = merged_bt
+        .iter()
+        .map(|m| BtDevice {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            battery: None,
+            kind: m.kind,
+            charging: None,
+            connected: true,
+            source: BatterySource::Unknown,
+            is_receiver_24g: false,
+            updated_unix: now_unix,
+        })
+        .collect();
+    devices.extend(usb_receivers);
+    devices.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let gatt_snap = gatt_worker.snapshot_readings();
+    let (fast_devices, topology_changed) =
+        cache.apply_topology_fast(devices, Instant::now(), now_unix, &gatt_snap);
+    cache
+        .probed_class_ids
+        .retain(|id| fast_devices.iter().any(|d| &d.id == id));
+    Ok((fast_devices, merged_bt, topology_changed))
+}
+
+#[cfg(windows)]
+fn enrich_connected(
+    cache: &mut ScanCache,
+    gatt_worker: &gatt::GattWorker,
+    merged_bt: &[pnp::MergedBt],
+    topology_changed: bool,
+) -> bool {
+    let mut modified = false;
+    for m in merged_bt {
+        let Some(dev) = cache.devices.iter_mut().find(|d| d.id == m.id) else {
+            continue;
+        };
+        if !matches!(dev.kind, BtDeviceKind::Other | BtDeviceKind::Headphones)
+            || !cache.probed_class_ids.insert(m.id.clone())
+        {
+            continue;
+        }
+        let refined = m
+            .classic_winrt_id
+            .as_deref()
+            .and_then(|wid| {
+                pnp::probe_device_class(true, wid)
+                    .map(|cls| classify_device_kind(&m.name, true, Some(cls)))
+            })
+            .filter(|&k| k != BtDeviceKind::Other)
+            .or_else(|| {
+                m.ble_winrt_id
+                    .as_deref()
+                    .and_then(|wid| {
+                        pnp::probe_device_class(false, wid)
+                            .map(|cls| classify_device_kind(&m.name, false, Some(cls)))
+                    })
+                    .filter(|&k| k != BtDeviceKind::Other)
+            });
+        if let Some(kind) = refined {
+            if dev.kind != kind {
+                dev.kind = kind;
+                modified = true;
+            }
+        }
+    }
+
+    let gatt_snap = gatt_worker.snapshot_readings();
+    let now_unix = unix_now();
+    modified |= cache.enrich_pnp_if_due(
+        topology_changed,
+        Instant::now(),
+        now_unix,
+        &gatt_snap,
+        |_| {
+            let nodes = pnp::read_pnp_battery_nodes()?;
+            Ok(pnp::aggregate_pnp_batteries(merged_bt, &nodes))
+        },
+    );
+    modified
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_device(id: &str, name: &str, battery: Option<u8>, kind: BtDeviceKind) -> BtDevice {
+        BtDevice {
+            id: id.into(),
+            name: name.into(),
+            battery,
+            kind,
+            charging: None,
+            connected: true,
+            source: BatterySource::Unknown,
+            is_receiver_24g: false,
+            updated_unix: 0,
+        }
+    }
+
+    #[test]
+    fn bluetooth_cache_rate_limits_hardware_battery_scans_to_once_per_minute() {
+        let t0 = Instant::now();
+        let mut cache = ScanCache::default();
+        let mut scans = 0usize;
+        for sec in (0..300).step_by(6) {
+            let out = cache.update(
+                vec![mk_device("AABBCC", "AABBCC", None, BtDeviceKind::Headphones)],
+                t0 + Duration::from_secs(sec),
+                |_| {
+                    scans += 1;
+                    Ok(vec![("AABBCC".into(), 76)])
+                },
+            );
+            assert_eq!(out[0].battery, Some(76));
+            assert_eq!(out[0].source, BatterySource::Windows);
+        }
+        assert_eq!(scans, 5, "5 分钟内同一设备电量枚举不应超过 5 次");
+    }
+
+    #[test]
+    fn device_classification_and_low_battery_hysteresis_work() {
+        assert_eq!(
+            classify_device_kind("AirPods Pro", true, None),
+            BtDeviceKind::EarbudsStemTips
+        );
+        assert_eq!(
+            classify_device_kind("MX Master 3S", false, Some(962)),
+            BtDeviceKind::Mouse
+        );
+
+        let mut svc = BluetoothCareService {
+            devices: Arc::new(Mutex::new(vec![mk_device(
+                "1122",
+                "AirPods",
+                Some(18),
+                BtDeviceKind::EarbudsStem,
+            )])),
+            observed_at: Arc::new(Mutex::new(None)),
+            warned_low_ids: HashSet::new(),
+            stop: None,
+        };
+        assert!(svc.poll_low_battery_alert().is_some());
+        assert!(
+            svc.poll_low_battery_alert().is_none(),
+            "同一低电量周期不重复打扰"
+        );
+        // 充电回升至 30% 后解除标记，再次掉到 15% 时重新提醒
+        svc.devices.lock().unwrap()[0].battery = Some(30);
+        assert!(svc.poll_low_battery_alert().is_none());
+        svc.devices.lock().unwrap()[0].battery = Some(15);
+        assert!(svc.poll_low_battery_alert().is_some());
+    }
+
+    #[test]
+    fn charging_device_suppresses_low_battery_alert_until_unplugged() {
+        let mut dev = mk_device("1122", "AirPods Pro", Some(12), BtDeviceKind::EarbudsStemTips);
+        dev.charging = Some(true);
+        let mut svc = BluetoothCareService {
+            devices: Arc::new(Mutex::new(vec![dev])),
+            observed_at: Arc::new(Mutex::new(None)),
+            warned_low_ids: HashSet::new(),
+            stop: None,
+        };
+        assert!(svc.poll_low_battery_alert().is_none());
+        svc.devices.lock().unwrap()[0].charging = Some(false);
+        assert!(svc.poll_low_battery_alert().is_some());
+    }
+
+    #[test]
+    fn first_connect_missing_battery_retries_once_after_6s_without_breaking_minute_limit() {
+        let t0 = Instant::now();
+        let mut cache = ScanCache::default();
+        let mut scans = 0usize;
+        let mk = || vec![mk_device("AABBCC", "Shokz", None, BtDeviceKind::Bone)];
+        // t=0 刚连上时系统尚未写入电量
+        let out0 = cache.update(mk(), t0, |_| {
+            scans += 1;
+            Ok(vec![])
+        });
+        assert_eq!(out0[0].battery, None);
+        assert_eq!(scans, 1);
+
+        // t=6s 补读一次即拿到电量
+        let out6 = cache.update(mk(), t0 + Duration::from_secs(6), |_| {
+            scans += 1;
+            Ok(vec![("AABBCC".into(), 88)])
+        });
+        assert_eq!(out6[0].battery, Some(88));
+        assert_eq!(scans, 2);
+
+        // 随后 54 秒内不再重复扫描 SetupDi
+        let out40 = cache.update(mk(), t0 + Duration::from_secs(40), |_| {
+            scans += 1;
+            Ok(vec![("AABBCC".into(), 88)])
+        });
+        assert_eq!(out40[0].battery, Some(88));
+        assert_eq!(scans, 2);
+    }
+
+    #[test]
+    fn transient_none_battery_does_not_retrigger_low_battery_alert() {
+        let mut svc = BluetoothCareService {
+            devices: Arc::new(Mutex::new(vec![mk_device(
+                "1122",
+                "MX Master",
+                Some(15),
+                BtDeviceKind::Mouse,
+            )])),
+            observed_at: Arc::new(Mutex::new(None)),
+            warned_low_ids: HashSet::new(),
+            stop: None,
+        };
+        assert!(svc.poll_low_battery_alert().is_some());
+        svc.devices.lock().unwrap()[0].battery = None;
+        assert!(svc.poll_low_battery_alert().is_none());
+        svc.devices.lock().unwrap()[0].battery = Some(15);
+        assert!(
+            svc.poll_low_battery_alert().is_none(),
+            "瞬态电量读取缺失后恢复同一低电量值不得重复打扰"
+        );
+        // 设备断开后再重新连接低电量才重新提醒
+        svc.devices.lock().unwrap().clear();
+        assert!(svc.poll_low_battery_alert().is_none());
+        svc.devices
+            .lock()
+            .unwrap()
+            .push(mk_device("1122", "MX Master", Some(15), BtDeviceKind::Mouse));
+        assert!(svc.poll_low_battery_alert().is_some());
+    }
+
+    #[test]
+    fn extract_bt_address_normalizes_classic_and_ble_ids() {
+        assert_eq!(
+            extract_bt_address("Bluetooth#Bluetooth00:11:22:33:44:55-aa:bb:cc:dd:ee:ff"),
+            "AABBCCDDEEFF"
+        );
+        assert_eq!(
+            extract_bt_address("BluetoothLE#BluetoothLE00:11:22:33:44:55-12:34:56:78:9a:bc#dev"),
+            "123456789ABC"
+        );
+    }
+
+    #[test]
+    fn plugin_meta_matches_device_hud_descriptor() {
+        let meta = plugin_meta();
+        assert_eq!(meta.id, "device-hud");
+        assert_eq!(meta.name, "设备与按键守护");
+        assert_eq!(
+            meta.description,
+            "蓝牙外设与 2.4G 接收器连接守望、BLE GATT 实时电量与充电状态监控"
+        );
+        assert_eq!(meta.category, pawkit_core::PluginCategory::SystemGuard);
+        assert_eq!(meta.origin, pawkit_core::PluginOrigin::Builtin);
+        assert!(meta.has_panel && meta.has_capsule && meta.has_settings);
+    }
+
+    #[test]
+    fn parse_bas_status_2bed_handles_charging_discharging_level_and_short_packets() {
+        // 短包
+        assert_eq!(parse_bas_status_2bed(&[]), (None, None));
+        assert_eq!(parse_bas_status_2bed(&[0x02]), (None, None));
+        assert_eq!(parse_bas_status_2bed(&[0x02, 0x20]), (None, None));
+
+        // 仅 power state：charging = 1 (bit5=1 -> 0x0020)
+        assert_eq!(parse_bas_status_2bed(&[0x00, 0x21, 0x00]), (None, Some(true)));
+
+        // flags = level present (0x02), charging = 1, level = 85
+        assert_eq!(
+            parse_bas_status_2bed(&[0x02, 0x20, 0x00, 85]),
+            (Some(85), Some(true))
+        );
+
+        // flags = identifier + level (0x03), discharging active (2 << 5 = 0x0040), level = 62
+        assert_eq!(
+            parse_bas_status_2bed(&[0x03, 0x40, 0x00, 0x01, 0x00, 62]),
+            (Some(62), Some(false))
+        );
+
+        // discharging inactive (3 << 5 = 0x0060), invalid level > 100 ignored
+        assert_eq!(
+            parse_bas_status_2bed(&[0x02, 0x60, 0x00, 101]),
+            (None, Some(false))
+        );
+
+        // unknown charge state (0 << 5 = 0x0000), level = 100
+        assert_eq!(
+            parse_bas_status_2bed(&[0x02, 0x00, 0x00, 100]),
+            (Some(100), None)
+        );
+    }
+
+    #[test]
+    fn classify_24_device_kinds_and_whole_word_matching() {
+        use BtDeviceKind::*;
+        // 细粒度耳机形态
+        assert_eq!(classify_device_kind("Bose Open Earbuds", true, None), OpenEar);
+        assert_eq!(classify_device_kind("Bose Ultra Open Earbuds", true, None), OpenEar);
+        assert_eq!(classify_device_kind("HUAWEI FreeClip", true, None), OpenEar);
+        assert_eq!(classify_device_kind("Shokz OpenFit", true, None), OpenEar);
+        assert_eq!(classify_device_kind("Shokz OpenDots", true, None), OpenEar);
+        assert_eq!(classify_device_kind("Shokz OpenRun Pro", true, None), Bone);
+        assert_eq!(classify_device_kind("OpenMove by Shokz", true, None), Bone);
+        assert_eq!(classify_device_kind("OpenSwim Pro", true, None), Bone);
+        assert_eq!(classify_device_kind("AirPods Pro", true, None), EarbudsStemTips);
+        assert_eq!(classify_device_kind("HUAWEI FreeBuds Pro 3", true, None), EarbudsStemTips);
+        assert_eq!(classify_device_kind("AirPods", true, None), EarbudsStem);
+        assert_eq!(classify_device_kind("AirPods Max", true, None), Headphones);
+        assert_eq!(classify_device_kind("Sony WH-1000XM5", true, None), Headphones);
+        assert_eq!(classify_device_kind("Sony WF-C700N", true, None), Earbuds);
+        assert_eq!(classify_device_kind("Galaxy Buds2", true, None), Earbuds);
+        assert_eq!(classify_device_kind("Phonak Hearing Aid", false, None), HearingAid);
+        assert_eq!(classify_device_kind("DJI Mic 2", false, None), Mic);
+        assert_eq!(classify_device_kind("JBL Flip 6", true, None), Speaker);
+
+        // 输入与穿戴设备
+        assert_eq!(classify_device_kind("Logitech LIFT Mouse", false, None), Mouse);
+        assert_eq!(classify_device_kind("Keychron K3", false, None), Keyboard);
+        assert_eq!(classify_device_kind("Apple Magic Trackpad", false, None), Trackpad);
+        assert_eq!(classify_device_kind("Surface Pen", false, None), Pen);
+        assert_eq!(classify_device_kind("Logitech Spotlight Presenter", false, None), Presenter);
+        assert_eq!(classify_device_kind("Apple TV Remote", false, None), Remote);
+        assert_eq!(classify_device_kind("Joy-Con (L)", true, None), JoyCon);
+        assert_eq!(classify_device_kind("Xbox Wireless Controller", false, None), Gamepad);
+        assert_eq!(classify_device_kind("iPhone 16 Pro", true, None), Phone);
+        assert_eq!(classify_device_kind("iPad Air", true, None), Tablet);
+        assert_eq!(classify_device_kind("Apple Watch Ultra", false, None), Watch);
+        assert_eq!(classify_device_kind("Mi Band 8", false, None), Band);
+        assert_eq!(classify_device_kind("Polar H10 Heart Rate", false, None), Health);
+        assert_eq!(classify_device_kind("Logi Bolt 接收器", false, None), Receiver24G);
+
+        // 短词整词保护：子串不得误判
+        assert_eq!(classify_device_kind("Dynamic Speaker", true, None), Speaker);
+        assert_eq!(classify_device_kind("Expandable Hub", false, None), Other);
+        assert_eq!(classify_device_kind("OpenHub", false, None), Other);
+
+        // BLE Appearance / Classic CoD 兜底
+        assert_eq!(classify_device_kind("Custom HID", false, Some((15 << 6) | 9)), Trackpad);
+        assert_eq!(classify_device_kind("Custom HID", false, Some((15 << 6) | 10)), Presenter);
+        assert_eq!(classify_device_kind("Custom HID", false, Some((15 << 6) | 5)), Pen);
+        assert_eq!(classify_device_kind("Audio Device", true, Some((4 << 8) | (4 << 2))), Mic);
+        assert_eq!(classify_device_kind("Wearable", true, Some((7 << 8) | (1 << 2))), Watch);
+
+        // 全 24 种标签均非空
+        let all_kinds = [
+            Bone,
+            Earbuds,
+            EarbudsStem,
+            EarbudsStemTips,
+            OpenEar,
+            Headphones,
+            HearingAid,
+            Speaker,
+            Mic,
+            Keyboard,
+            Mouse,
+            Trackpad,
+            Pen,
+            Presenter,
+            Remote,
+            Gamepad,
+            JoyCon,
+            Phone,
+            Tablet,
+            Watch,
+            Band,
+            Health,
+            Receiver24G,
+            Other,
+        ];
+        assert_eq!(all_kinds.len(), 24);
+        for kind in all_kinds {
+            assert!(!kind.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn usb_receiver_table_and_root_instance_parser_work() {
+        assert_eq!(lookup_usb_receiver(0x046D, 0xC548), Some("Logi Bolt 接收器"));
+        assert_eq!(
+            lookup_usb_receiver(0x046D, 0xC52B),
+            Some("Logitech Unifying 接收器")
+        );
+        assert_eq!(
+            lookup_usb_receiver(0x046D, 0xC532),
+            Some("Logitech Unifying 接收器")
+        );
+        assert_eq!(
+            lookup_usb_receiver(0x046D, 0xC547),
+            Some("Logitech LIGHTSPEED 接收器")
+        );
+        assert_eq!(
+            lookup_usb_receiver(0x046D, 0xC53A),
+            Some("Logitech POWERPLAY 接收器")
+        );
+        assert_eq!(
+            lookup_usb_receiver(0x046D, 0xC52F),
+            Some("Logitech Nano 接收器")
+        );
+        assert_eq!(
+            lookup_usb_receiver(0x2717, 0x5055),
+            Some("小米 2.4G 无线接收器")
+        );
+        assert_eq!(
+            lookup_usb_receiver(0x045E, 0x07A5),
+            Some("Microsoft 2.4G 接收器")
+        );
+        assert_eq!(lookup_usb_receiver(0x1234, 0x5678), None);
+
+        // 跳过 MI_* 复合子接口，仅解析 USB 根实例
+        assert_eq!(
+            parse_usb_root_vid_pid("USB\\VID_046D&PID_C548\\6&1A2B3C4D&0&2"),
+            Some((0x046D, 0xC548, "6&1A2B3C4D&0&2".into()))
+        );
+        assert_eq!(
+            parse_usb_root_vid_pid("USB\\VID_046D&PID_C548&MI_00\\7&1A2B3C4D&0&0000"),
+            None
+        );
+
+        let receivers = usb::collect_usb_receivers_from_ids(
+            [
+                "USB\\VID_046D&PID_C548\\6&1A2B&0&1",
+                "USB\\VID_046D&PID_C548&MI_01\\7&1A2B&0&0001",
+                "USB\\VID_2717&PID_5055\\5&9988&0&3",
+            ],
+            1700000000,
+        );
+        assert_eq!(receivers.len(), 2);
+        assert_eq!(receivers[0].id, "usb:6&1A2B&0&1");
+        assert_eq!(receivers[0].kind, BtDeviceKind::Receiver24G);
+        assert!(receivers[0].is_receiver_24g && receivers[0].connected);
+        assert_eq!(receivers[0].summary(), "Logi Bolt 接收器 · 已连接");
+        assert_eq!(receivers[1].id, "usb:5&9988&0&3");
+        assert_eq!(receivers[1].name, "小米 2.4G 无线接收器");
+    }
+
+    #[test]
+    fn parse_pnp_remote_mac_handles_all_four_patterns_strictly() {
+        assert_eq!(
+            parse_pnp_remote_mac("BTHENUM\\DEV_AABBCCDDEEFF\\7&1234&0&BLUETOOTHDEVICE_AABBCCDDEEFF"),
+            Some("AABBCCDDEEFF".into())
+        );
+        assert_eq!(
+            parse_pnp_remote_mac("BTHLE\\DEV_112233445566\\8&5678&0&112233445566"),
+            Some("112233445566".into())
+        );
+        assert_eq!(
+            parse_pnp_remote_mac(
+                "BTHLEDEVICE\\{0000180F-0000-1000-8000-00805F9B34FB}_DEV_VID&02004C_PID&2014_REV&0001_AABBCCDDEEFF\\9&1234&0&0010"
+            ),
+            Some("AABBCCDDEEFF".into())
+        );
+        assert_eq!(
+            parse_pnp_remote_mac(
+                "BTHENUM\\{0000111E-0000-1000-8000-00805F9B34FB}_LOCALMFG&000F\\7&12345678&0&DEADBEEF1234_C00000000"
+            ),
+            Some("DEADBEEF1234".into())
+        );
+        assert_eq!(parse_pnp_remote_mac("USB\\VID_046D&PID_C548\\5&1234&0&1"), None);
+        assert_eq!(
+            parse_pnp_remote_mac("BTHENUM\\DEV_000000000000\\7&1234&0&BLUETOOTHDEVICE_000000000000"),
+            None
+        );
+    }
+
+    #[test]
+    fn dual_mode_identity_merging_and_pnp_min_battery_aggregation_work() {
+        let classic = vec![pnp::DiscoveredBt {
+            mac: "AABBCCDDEEFF".into(),
+            winrt_id: "Bluetooth#00-aa:bb:cc:dd:ee:ff".into(),
+            container_id: Some("11112222333344445555666677778888".into()),
+            name: "AirPods Pro".into(),
+            kind: BtDeviceKind::EarbudsStemTips,
+        }];
+        let ble = vec![pnp::DiscoveredBt {
+            mac: "112233445566".into(),
+            winrt_id: "BluetoothLE#00-11:22:33:44:55:66".into(),
+            container_id: Some("11112222333344445555666677778888".into()),
+            name: "LE-AirPods Pro".into(),
+            kind: BtDeviceKind::Other,
+        }];
+        let merged = pnp::merge_bt_endpoints(classic, ble);
+        assert_eq!(merged.len(), 1, "共享 ContainerId 的双模端点应合并为单条设备");
+        assert_eq!(merged[0].id, "AABBCCDDEEFF");
+        assert_eq!(merged[0].macs, vec!["AABBCCDDEEFF", "112233445566"]);
+        assert_eq!(
+            merged[0].ble_winrt_id.as_deref(),
+            Some("BluetoothLE#00-11:22:33:44:55:66")
+        );
+
+        let nodes = vec![
+            pnp::PnpBatteryNode {
+                mac: Some("AABBCCDDEEFF".into()),
+                container_id: None,
+                battery: 90,
+            },
+            pnp::PnpBatteryNode {
+                mac: Some("112233445566".into()),
+                container_id: None,
+                battery: 65,
+            },
+            pnp::PnpBatteryNode {
+                mac: None,
+                container_id: Some("11112222333344445555666677778888".into()),
+                battery: 58,
+            },
+        ];
+        let agg = pnp::aggregate_pnp_batteries(&merged, &nodes);
+        assert_eq!(agg, vec![("AABBCCDDEEFF".into(), 58)]);
+    }
+
+    #[test]
+    fn gatt_precedence_wins_when_fresh_and_yields_to_pnp_when_stale() {
+        let t0 = Instant::now();
+        let mut cache = ScanCache::default();
+        let mut gatt = HashMap::new();
+        gatt.insert(
+            "AABBCC".into(),
+            GattReading {
+                battery: Some(72),
+                charging: Some(true),
+                read_at: t0,
+                updated_unix: 1000,
+            },
+        );
+        // 新鲜 GATT（<= 180s）优先于 Windows PnP
+        let out_fresh = cache.update_with_gatt(
+            vec![mk_device("AABBCC", "MX Master", None, BtDeviceKind::Mouse)],
+            t0 + Duration::from_secs(60),
+            1060,
+            &gatt,
+            |_| Ok(vec![("AABBCC".into(), 80)]),
+        );
+        assert_eq!(out_fresh[0].battery, Some(72));
+        assert_eq!(out_fresh[0].charging, Some(true));
+        assert_eq!(out_fresh[0].source, BatterySource::Gatt);
+        assert_eq!(out_fresh[0].summary(), "MX Master · 72% · 充电中");
+
+        // 超过 180s 后 GATT 过期，退回新鲜 Windows PnP
+        let out_stale = cache.update_with_gatt(
+            vec![mk_device("AABBCC", "MX Master", None, BtDeviceKind::Mouse)],
+            t0 + Duration::from_secs(200),
+            1200,
+            &gatt,
+            |_| Ok(vec![("AABBCC".into(), 68)]),
+        );
+        assert_eq!(out_stale[0].battery, Some(68));
+        assert_eq!(out_stale[0].charging, None);
+        assert_eq!(out_stale[0].source, BatterySource::Windows);
+    }
+
+    #[test]
+    fn fast_topology_publish_precedes_pnp_enrichment_and_generation_tolerates_brief_gaps() {
+        let t0 = Instant::now();
+        let mut cache = ScanCache::default();
+        let empty = HashMap::new();
+
+        // 第一阶段：刚连接设备立即可见，不必等待 PnP 扫描
+        let (fast, changed) = cache.apply_topology_fast(
+            vec![mk_device("AABBCC", "AirPods Pro", None, BtDeviceKind::EarbudsStemTips)],
+            t0,
+            1000,
+            &empty,
+        );
+        assert!(changed);
+        assert_eq!(fast.len(), 1);
+        assert_eq!(fast[0].battery, None);
+
+        // 第二阶段：静默补全 PnP 电量
+        let enriched = cache.enrich_pnp_if_due(changed, t0, 1000, &empty, |_| {
+            Ok(vec![("AABBCC".into(), 84)])
+        });
+        assert!(enriched);
+        assert_eq!(cache.devices[0].battery, Some(84));
+
+        // 短暂抖动/退避（例如 35 秒）不得递增连接代际，只有超过 90 秒的长休眠间隔才递增；
+        // 且每次重启服务都必须通过全局递增计数器获取严格新鲜的初始代际，避免与旧 previous_generation 碰撞。
+        let g1 = allocate_bt_generation();
+        let g2 = allocate_bt_generation();
+        assert!(g2 > g1, "重启蓝牙服务必须分配严格递增的新代际");
+        assert_eq!(next_observation_generation(None, g1, t0), g1);
+        assert_eq!(next_observation_generation(None, g2, t0), g2);
+        assert_ne!(
+            next_observation_generation(None, g2, t0),
+            next_observation_generation(None, g1, t0)
+        );
+        assert_eq!(
+            next_observation_generation(Some((t0, g1)), g1, t0 + Duration::from_secs(35)),
+            g1
+        );
+        assert_eq!(
+            next_observation_generation(Some((t0, g1)), g1, t0 + Duration::from_secs(91)),
+            g1.wrapping_add(1)
+        );
+
+        // CM 符号链接过滤精准匹配蓝牙与 USB 接口
+        let to_u16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert!(pnp::is_relevant_cm_symbolic_link(&to_u16(
+            "\\\\?\\BTHENUM#Dev_AABBCCDDEEFF#7&1234"
+        )));
+        assert!(pnp::is_relevant_cm_symbolic_link(&to_u16(
+            "\\\\?\\USB#VID_046D&PID_C548#6&1A2B"
+        )));
+        assert!(!pnp::is_relevant_cm_symbolic_link(&to_u16(
+            "\\\\?\\PCI#VEN_8086&DEV_1234#3&11583659"
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn try_start_returns_none_when_bluetooth_lane_is_busy() {
+        let _lease = BLUETOOTH.acquire().expect("bluetooth lane should be free");
+        assert!(BluetoothCareService::try_start(|| {}).is_none());
+    }
+}

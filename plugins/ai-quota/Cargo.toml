@@ -1,0 +1,19 @@
+[package]
+name = "pawkit-plugin-ai-quota"
+version = "0.1.1"
+edition = "2021"
+license = "MIT"
+description = "Pawkit builtin plugin: multi-provider AI quota and local token monitor"
+
+[dependencies]
+pawkit-core = { path = "../../crates/pawkit-core" }
+base64 = "0.22"
+chrono = "0.4"
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
