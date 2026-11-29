@@ -13,11 +13,7 @@
 [![Release](https://img.shields.io/github/v/release/ToddHu621/pawkit?style=flat-square&color=E3203A&label=Release)](https://github.com/ToddHu621/pawkit/releases/latest)
 [![Zero Telemetry](https://img.shields.io/badge/Telemetry-Zero-2E8B57?style=flat-square)](#-隐私优先与网络边界)
 
-[⬇️ 立即下载安装包](#-10-秒上手立即下载) · [✨ 核心亮点](#-核心亮点) · [🖼️ 实机界面](#️-实机界面一览) · [🎒 14 项百宝袋工具](#-14-项百宝袋工具一览) · [🔒 隐私边界](#-隐私优先与网络边界) · [🛠️ 源码构建](#️-从源码构建与扩展)
-
-<br />
-
-<img src="docs/assets/pawkit-banner.jpg" alt="小兜 Pawkit 桌面预览：收起态灵动岛、今日行情与三态真宠陪伴" width="100%" />
+[⬇️ 立即下载安装包](#-10-秒上手立即下载) · [🖼️ 实机功能一览](#️-实机功能一览) · [✨ 核心亮点](#-核心亮点) · [🎒 14 项百宝袋工具](#-14-项百宝袋工具一览) · [🔒 隐私边界](#-隐私优先与网络边界) · [🛠️ 源码构建](#️-从源码构建与扩展)
 
 </div>
 
@@ -34,6 +30,35 @@
 
 > **系统要求**：Windows 10 / 11（64 位），静态链接零外部 C/C++ 运行库依赖。  
 > **关于 Windows SmartScreen 提示**：本项目为个人开源免费软件，暂未购买商业代码签名证书。首次运行若弹出「Windows 已保护你的电脑」，点击 **「更多信息」→「仍要运行」** 即可；所有代码 100% 开源，也可直接拉取源码本地编译验证。
+
+---
+
+## 🖼️ 实机功能一览
+
+### 🐾 桌宠多形态陪伴
+<div align="center">
+<img src="docs/assets/grid-1-pet-modes.jpg" alt="小兜 Pawkit 桌宠多形态：办公敲键盘、停手趴键秒睡、屏幕自由漫步、贴边探头" width="100%" />
+</div>
+
+### 📈 行情盯盘、AI 监控与灵动岛
+<div align="center">
+<img src="docs/assets/grid-2-market-ai.jpg" alt="小兜 Pawkit 行情与 AI 监控：大盘与自选列表、个股 K 线与分时图、AI 额度与会话监控、收起态灵动岛与桌面歌词" width="100%" />
+</div>
+
+### 🗓️ 日程、待办、专注与剪贴板
+<div align="center">
+<img src="docs/assets/grid-3-productivity.jpg" alt="小兜 Pawkit 效率工具：日程安排、待办清单、番茄专注、分类剪贴板" width="100%" />
+</div>
+
+### 🎧 文件中转、邮箱与影音外设
+<div align="center">
+<img src="docs/assets/grid-4-desk-media.jpg" alt="小兜 Pawkit 工位与影音工具：临时置物架、邮箱验证码、音乐控制、无线设备电量" width="100%" />
+</div>
+
+### 🌤️ 天气、健康提醒与真宠养护
+<div align="center">
+<img src="docs/assets/grid-5-life-care.jpg" alt="小兜 Pawkit 生活与养护工具：双城天气、喝水提醒、久坐提醒、真宠养护" width="100%" />
+</div>
 
 ---
 
@@ -56,14 +81,6 @@
 
 ### 🧩 4. 独立模块化插件，按需开关绝不臃肿
 - **14 个独立功能页签 + 系统守护模块**全部做成独立插件；在「设置 → 常用工具 / 插件管理」中关闭不需要的功能后，**对应后台任务立即停刷，绝不偷跑资源**。
-
----
-
-## 🖼️ 实机界面一览
-
-<div align="center">
-<img src="docs/assets/pawkit-gallery.jpg" alt="小兜 Pawkit 实机界面：今日行情、AI 额度监控、日程安排、真宠养护" width="100%" />
-</div>
 
 ---
 
