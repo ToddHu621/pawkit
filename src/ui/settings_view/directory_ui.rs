@@ -1124,7 +1124,7 @@ mod tests {
         let mut bottom_shapes = Vec::new();
         for frame in 0..3 {
             if frame == 1 {
-                book.restore_scroll = Some(800.0);
+                book.restore_scroll = Some(1150.0);
             }
             let out = ctx.run(
                 egui::RawInput {

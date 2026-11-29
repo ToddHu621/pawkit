@@ -848,6 +848,7 @@ pub enum PawBagIcon {
     Usb,
     Display,
     Focus,
+    Ai,
     Weather,
     OffWork,
     Water,
@@ -880,6 +881,7 @@ impl PawBagIcon {
             Self::Usb => "外部存储设备",
             Self::Display => "外接显示器状态",
             Self::Focus => "专注计时提醒",
+            Self::Ai => "AI 任务与额度提醒",
             Self::Weather => "天气关怀",
             Self::OffWork => "下班提醒",
             Self::Water => "饮水提醒",
@@ -1043,6 +1045,7 @@ pub fn paint_treasure_bag_cushion_rotated(
         | PawBagIcon::Usb
         | PawBagIcon::Display
         | PawBagIcon::Focus
+        | PawBagIcon::Ai
         | PawBagIcon::Weather
         | PawBagIcon::OffWork
         | PawBagIcon::Message => {
@@ -1210,6 +1213,7 @@ pub fn event_icon_colors(icon: PawBagIcon) -> (Color32, Color32) {
         PawBagIcon::Usb => (CARAMEL, CARAMEL_LIGHT),
         PawBagIcon::Display => (SAPPHIRE, SAPPHIRE_LIGHT),
         PawBagIcon::Focus => (Color32::from_rgb(138, 91, 181), Color32::from_rgb(246, 237, 255)),
+        PawBagIcon::Ai => (Color32::from_rgb(112, 92, 240), Color32::from_rgb(240, 237, 255)),
         PawBagIcon::Weather => (SAPPHIRE, SAPPHIRE_LIGHT),
         PawBagIcon::OffWork => (SAGE, SAGE_LIGHT),
         PawBagIcon::Paw => (CARAMEL, CARAMEL_LIGHT),
@@ -1235,11 +1239,11 @@ fn semantic_glyph_palette(icon: PawBagIcon, is_dark: bool) -> (Color32, Color32)
             Color32::from_rgb(2, 132, 199),
             Color32::from_rgb(255, 255, 255),
         ),
-        (PawBagIcon::Focus, true) => (
+        (PawBagIcon::Focus, true) | (PawBagIcon::Ai, true) => (
             Color32::from_rgb(192, 132, 252),
             Color32::from_rgb(233, 213, 255),
         ),
-        (PawBagIcon::Focus, false) => (
+        (PawBagIcon::Focus, false) | (PawBagIcon::Ai, false) => (
             Color32::from_rgb(126, 34, 206),
             Color32::from_rgb(192, 132, 252),
         ),
@@ -1939,6 +1943,22 @@ fn paint_reminder_glyph(
             line(at(0.0, 0.05), at(0.24, 0.16));
             line(at(-0.14, -0.57), at(0.14, -0.57));
         }
+        PawBagIcon::Ai => {
+            // 精致四芒星 AI 符号 + 右上星点
+            let pts = vec![
+                at(0.0, -0.56),
+                at(0.15, -0.15),
+                at(0.56, 0.0),
+                at(0.15, 0.15),
+                at(0.0, 0.56),
+                at(-0.15, 0.15),
+                at(-0.56, 0.0),
+                at(-0.15, -0.15),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+            painter.circle_filled(at(0.0, 0.0), (radius * 0.14).max(1.0), ink);
+            painter.circle_filled(at(0.42, -0.42), (radius * 0.11).max(0.9), ink);
+        }
         PawBagIcon::Weather => {
             painter.circle_stroke(at(0.25, -0.27), radius * 0.29, stroke);
             painter.circle_filled(at(-0.32, 0.08), radius * 0.24, ink);
@@ -2141,6 +2161,24 @@ pub fn paint_semantic_event_badge(
             painter.line_segment([dial_c, dial_c + Vec2::new(0.0, -3.8 * s)], sw);
             painter.line_segment([dial_c, dial_c + Vec2::new(3.1 * s, 1.7 * s)], sw);
             painter.circle_filled(dial_c, (1.05 * s).max(0.8), primary);
+        }
+        PawBagIcon::Ai => {
+            let sw = Stroke::new((1.65 * s).max(1.1), primary);
+            let r = (7.2 * s).max(3.8);
+            let inner = r * 0.30;
+            let star = vec![
+                center + Vec2::new(0.0, -r),
+                center + Vec2::new(inner, -inner),
+                center + Vec2::new(r, 0.0),
+                center + Vec2::new(inner, inner),
+                center + Vec2::new(0.0, r),
+                center + Vec2::new(-inner, inner),
+                center + Vec2::new(-r, 0.0),
+                center + Vec2::new(-inner, -inner),
+            ];
+            painter.add(egui::Shape::closed_line(star, sw));
+            painter.circle_filled(center, (1.8 * s).max(1.1), with_alpha_scaled(raw_primary, 0.32 * alpha));
+            painter.circle_filled(center + Vec2::new(5.2 * s, -5.2 * s), (1.35 * s).max(0.9), primary);
         }
         PawBagIcon::Bluetooth => {
             paint_reminder_glyph(painter, center, radius * 1.24, icon, primary, 0.0);

@@ -102,6 +102,29 @@ pub fn codex_root_dir() -> Option<PathBuf> {
     resolve_codex_root_from(env_val.as_deref(), home_dir.as_deref())
 }
 
+/// 解析 `CLAUDE_CONFIG_DIR` 环境变量或用户主目录下的 `.claude/projects` 会话目录（纯函数，便于单测）。
+pub fn resolve_claude_projects_dir_from(
+    env_val: Option<&str>,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(trimmed) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(trimmed).join("projects"));
+    }
+    home_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(".claude").join("projects"))
+}
+
+/// 解析本机 Claude Code 会话目录：优先读取非空 `CLAUDE_CONFIG_DIR/projects`，否则回退到 `USERPROFILE` / `HOME` 下的 `.claude/projects`。
+pub fn claude_projects_dir() -> Option<PathBuf> {
+    let env_val = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let home_dir = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    resolve_claude_projects_dir_from(env_val.as_deref(), home_dir.as_deref())
+}
+
 /// 解析 `HH:MM` 格式为当天分钟偏移（`0..=1439`）。
 pub fn parse_hhmm(s: &str) -> Option<u16> {
     let mut parts = s.trim().split(':');
@@ -248,5 +271,14 @@ mod tests {
         );
         assert_eq!(resolve_codex_root_from(Some(""), Some(Path::new(""))), None);
         assert_eq!(resolve_codex_root_from(None, None), None);
+
+        assert_eq!(
+            resolve_claude_projects_dir_from(Some(" D:/custom-claude "), Some(&home)),
+            Some(PathBuf::from("D:/custom-claude").join("projects"))
+        );
+        assert_eq!(
+            resolve_claude_projects_dir_from(None, Some(&home)),
+            Some(home.join(".claude").join("projects"))
+        );
     }
 }

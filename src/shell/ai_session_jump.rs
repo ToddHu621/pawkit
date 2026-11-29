@@ -58,9 +58,44 @@ pub fn is_codex_desktop_process_path(exe_path: &str) -> bool {
     stem == "codex"
 }
 
-/// 检测当前系统前台窗口是否属于 Codex 桌面端进程，用于避免用户已在目标窗口时重复打扰。
+/// 判断给定可执行文件路径是否属于 Claude Code / Claude 桌面客户端进程（纯函数，便于跨平台单测）。
+pub fn is_claude_process_path(exe_path: &str) -> bool {
+    let trimmed = exe_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let file_name = lower.rsplit(['\\', '/']).next().unwrap_or("");
+    let stem = match file_name.rsplit_once('.') {
+        Some((base, "exe")) => base,
+        None => file_name,
+        Some(_) => return false,
+    };
+    matches!(stem, "claude" | "claude-code")
+}
+
+/// 按具体 AI 提供方判断当前系统前台窗口是否正好是该工具，避免 A 工具在前台时误抑制 B 工具的完成提醒。
+pub fn is_ai_provider_foreground(provider_id: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let Some(exe_path) = foreground_process_image_path() else {
+            return false;
+        };
+        match provider_id.trim().to_ascii_lowercase().as_str() {
+            "codex" => is_codex_desktop_process_path(&exe_path),
+            "claude_code" | "claude-code" | "claude" => is_claude_process_path(&exe_path),
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = provider_id;
+        false
+    }
+}
+
 #[cfg(windows)]
-pub fn is_codex_desktop_foreground() -> bool {
+fn foreground_process_image_path() -> Option<String> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
@@ -74,27 +109,36 @@ pub fn is_codex_desktop_foreground() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
-            return false;
+            return None;
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 || pid == std::process::id() {
-            return false;
+            return None;
         }
-        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
-        let query_res =
-            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let query_res = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
         let _ = CloseHandle(process);
         if query_res.is_err() || len == 0 {
-            return false;
+            return None;
         }
-        let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
-        is_codex_desktop_process_path(&exe_path)
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
+}
+
+/// 检测当前系统前台窗口是否属于 Codex 桌面端进程，用于避免用户已在目标窗口时重复打扰。
+#[cfg(windows)]
+pub fn is_codex_desktop_foreground() -> bool {
+    foreground_process_image_path()
+        .as_deref()
+        .is_some_and(is_codex_desktop_process_path)
 }
 
 /// 非 Windows 平台默认不触发桌面端前台抑制。

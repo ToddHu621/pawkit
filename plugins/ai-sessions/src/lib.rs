@@ -4,11 +4,13 @@
 //! - 基于原生 Win32 `ReadDirectoryChangesW` 实现事件驱动监听与零泄漏关停；
 //! - 通过严格白名单 `codex://threads/{thread_id}` 安全构造回到原会话的深度链接。
 
+pub mod claude_code;
 pub mod codex;
 pub mod model;
 pub mod service;
 pub mod watcher_win;
 
+pub use claude_code::ClaudeCodeSessionEngine;
 pub use codex::{
     classify_origin, CodexSessionEngine, PersistedEngineCache, ScanOutcome, COMPLETED_RECENT_SECS,
     STALE_RUNNING_SECS,

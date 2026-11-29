@@ -122,6 +122,7 @@ pub enum NotifyAction {
         provider: String,
         thread_id: String,
     },
+    OpenAiQuota,
 }
 
 /// 入队提醒条目。

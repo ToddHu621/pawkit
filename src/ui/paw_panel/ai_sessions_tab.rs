@@ -377,13 +377,13 @@ impl PawPanelState {
         }
 
         let snap = self.ai_sessions_snapshot.clone();
-        let Some(snap) = snap.filter(|sn| sn.codex_root_present) else {
+        let Some(snap) = snap.filter(|sn| sn.codex_root_present || sn.claude_root_present) else {
             self.render_ai_sessions_empty_card(
                 ui,
                 &skin,
                 s,
-                "未检测到本机 Codex 会话目录",
-                "启动 Codex 桌面端后将自动追踪活跃任务",
+                "未检测到本机 AI 会话目录",
+                "启动 Codex 或 Claude Code 后将自动追踪活跃任务与完成提醒",
                 ("刷新", EmptyAction::Refresh),
                 Some(("去设置", EmptyAction::OpenSettings)),
                 close_now,
@@ -1051,6 +1051,7 @@ mod tests {
             filtered_subagent_count: 0,
             unknown_origin_count: 0,
             codex_root_present: true,
+            claude_root_present: false,
             last_scan_ts: Some(ts),
             last_error: None,
             generation: 1,
@@ -1163,6 +1164,7 @@ mod tests {
             filtered_subagent_count: 0,
             unknown_origin_count: 0,
             codex_root_present: true,
+            claude_root_present: false,
             last_scan_ts: Some(ts),
             last_error: None,
             generation: 2,

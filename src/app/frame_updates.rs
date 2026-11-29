@@ -904,14 +904,16 @@ impl CompanionApp {
 
         let transitions = self.ai_sessions_svc.drain_transitions();
         if !transitions.is_empty() {
-            let codex_in_foreground = if effective_cfg.suppress_when_foreground {
-                crate::shell::ai_session_jump::is_codex_desktop_foreground()
-            } else {
-                false
-            };
             for tr in &transitions {
+                let provider_in_foreground = if effective_cfg.suppress_when_foreground {
+                    crate::shell::ai_session_jump::is_ai_provider_foreground(
+                        tr.key.provider.id_str(),
+                    )
+                } else {
+                    false
+                };
                 if let Some(item) =
-                    build_ai_session_notify_item(tr, &effective_cfg, codex_in_foreground)
+                    build_ai_session_notify_item(tr, &effective_cfg, provider_in_foreground)
                 {
                     self.push_notify_item(item);
                 }
@@ -924,22 +926,36 @@ impl CompanionApp {
 pub(crate) fn build_ai_session_notify_item(
     tr: &crate::assist::ai_sessions::SessionTransition,
     cfg: &crate::assist::ai_sessions::AiSessionsConfig,
-    codex_in_foreground: bool,
+    provider_in_foreground: bool,
 ) -> Option<NotifyItem> {
-    use crate::assist::ai_sessions::SessionPhase;
+    use crate::assist::ai_sessions::{build_deep_link_uri, SessionPhase};
 
     if !cfg.enabled {
         return None;
     }
-    if cfg.suppress_when_foreground && codex_in_foreground {
+    if cfg.suppress_when_foreground && provider_in_foreground {
         return None;
     }
 
     let provider = tr.key.provider.id_str();
+    let provider_label = tr.key.provider.label();
     let thread_id = tr.key.thread_id.as_str();
     let bucket = tr.timestamp_ts / 5;
     let title_part = tr.title.trim();
     let project_part = tr.project_name.trim();
+    let can_deep_link = build_deep_link_uri(&tr.key).is_some();
+
+    let (action_label, action) = if can_deep_link {
+        (
+            Some("回到会话".into()),
+            NotifyAction::OpenAiSession {
+                provider: provider.to_string(),
+                thread_id: tr.key.thread_id.clone(),
+            },
+        )
+    } else {
+        (Some("查看会话".into()), NotifyAction::OpenAiQuota)
+    };
 
     match tr.to {
         SessionPhase::Blocked if cfg.notify_on_blocked => {
@@ -960,17 +976,14 @@ pub(crate) fn build_ai_session_notify_item(
                 format!("ai-session:blocked:{provider}:{thread_id}:{bucket}"),
                 NotifyCategory::AiSession,
                 NotifyPriority::High,
-                "AI 会话等待操作",
+                format!("{provider_label} 等待操作"),
                 body,
                 14.0,
             );
             item.cooldown_secs = 3.0;
             item.can_snooze = false;
-            item.action_label = Some("回到会话".into());
-            item.action = NotifyAction::OpenAiSession {
-                provider: provider.to_string(),
-                thread_id: tr.key.thread_id.clone(),
-            };
+            item.action_label = action_label;
+            item.action = action;
             Some(item)
         }
         SessionPhase::Completed if cfg.notify_on_complete => {
@@ -985,17 +998,14 @@ pub(crate) fn build_ai_session_notify_item(
                 format!("ai-session:done:{provider}:{thread_id}:{bucket}"),
                 NotifyCategory::AiSession,
                 NotifyPriority::Normal,
-                "AI 任务已完成",
+                format!("{provider_label} 任务已完成"),
                 body,
                 12.0,
             );
             item.cooldown_secs = 3.0;
             item.can_snooze = false;
-            item.action_label = Some("回到会话".into());
-            item.action = NotifyAction::OpenAiSession {
-                provider: provider.to_string(),
-                thread_id: tr.key.thread_id.clone(),
-            };
+            item.action_label = action_label;
+            item.action = action;
             Some(item)
         }
         _ => None,
@@ -1037,7 +1047,7 @@ mod ai_session_notify_tests {
             .expect("completed transition should emit notification when not in foreground");
         assert_eq!(done.category, NotifyCategory::AiSession);
         assert_eq!(done.priority, NotifyPriority::Normal);
-        assert_eq!(done.title, "AI 任务已完成");
+        assert_eq!(done.title, "Codex 任务已完成");
         assert_eq!(done.body, "重构提醒路由 · pawkit");
         assert_eq!(done.action_label.as_deref(), Some("回到会话"));
         assert_eq!(
@@ -1056,11 +1066,27 @@ mod ai_session_notify_tests {
             .expect("blocked transition should emit high-priority notification");
         assert_eq!(blocked.category, NotifyCategory::AiSession);
         assert_eq!(blocked.priority, NotifyPriority::High);
-        assert_eq!(blocked.title, "AI 会话等待操作");
+        assert_eq!(blocked.title, "Codex 等待操作");
         assert_eq!(blocked.body, "重构提醒路由 · 等待审批执行命令");
         assert_eq!(blocked.action_label.as_deref(), Some("回到会话"));
         assert_eq!(blocked.duration_secs, 14.0);
         assert_eq!(blocked.cooldown_secs, 3.0);
+
+        // 2b. Claude Code without deep link uses "查看会话" -> OpenAiQuota
+        let claude_tr = SessionTransition {
+            key: SessionKey::new(AgentProvider::ClaudeCode, "sess-claude-99"),
+            title: "实现自定义透明度".into(),
+            project_name: "pawkit".into(),
+            from: SessionPhase::Running,
+            to: SessionPhase::Completed,
+            reason: None,
+            timestamp_ts: 1_700_000_020,
+        };
+        let claude_done = build_ai_session_notify_item(&claude_tr, &cfg, false)
+            .expect("claude completion should notify");
+        assert_eq!(claude_done.title, "Claude Code 任务已完成");
+        assert_eq!(claude_done.action_label.as_deref(), Some("查看会话"));
+        assert_eq!(claude_done.action, NotifyAction::OpenAiQuota);
 
         // 3. suppress_when_foreground = true + codex_in_foreground = true -> suppressed
         assert!(build_ai_session_notify_item(&done_tr, &cfg, true).is_none());

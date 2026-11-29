@@ -51,16 +51,16 @@ Pawkit includes local patches under `vendor/` (wired via `[patch.crates-io]` in 
 
 ---
 
-## 3. Embedded & Optional Font Notices
+## 3. Fonts Notice
+
+### Native Windows System Fonts (Loaded Dynamically at Runtime)
+Pawkit does **not** bundle any proprietary CJK font files. At runtime, it loads standard fonts already installed on the host Windows operating system (`%WINDIR%\Fonts`), including **Segoe UI**, **Microsoft YaHei UI** (fallback: **DengXian**), **Cascadia Mono / Consolas**, **Malgun Gothic**, and **Segoe UI Symbol**.
 
 ### `epaint_default_fonts` (0.31.1)
-Bundled via `eframe` (`default_fonts` feature), containing:
+Bundled via `eframe` (`default_fonts` feature) as fallback glyphs/emoji:
 - **Hack** — MIT License / Bitstream Vera License
 - **NotoEmoji-Regular** & **emoji-icon-font** — SIL Open Font License 1.1 (`OFL-1.1`)
 - **Ubuntu-Light** — Ubuntu Font Licence 1.0 (`Ubuntu-font-1.0`)
-
-### HarmonyOS Sans SC (`assets/fonts/HarmonyOS_Sans_SC_*.ttf`)
-Binary releases may include **HarmonyOS Sans SC** font files (Light, Regular, Medium, Bold), copyrighted by Huawei Technologies Co., Ltd. and distributed under the **HarmonyOS Sans Font License Agreement**. These font files are **not** covered by Pawkit's MIT License; if you redistribute modified builds or prefer system-only fonts, you may remove `assets/fonts/` and Pawkit will automatically fall back to Windows system fonts (`Segoe UI` / `Microsoft YaHei UI`).
 
 ---
 

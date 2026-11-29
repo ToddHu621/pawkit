@@ -128,27 +128,10 @@ if ($SourceAssetsDir -and (Test-Path -LiteralPath $SourceAssetsDir)) {
     }
 }
 
-$srcFonts = $null
-if ($SourceAssetsDir) {
-    $candidateFonts = Join-Path ([System.IO.Path]::GetFullPath($SourceAssetsDir)) 'fonts'
-    if (Test-Path -LiteralPath $candidateFonts) {
-        $srcFonts = $candidateFonts
-    }
-}
-if (-not $srcFonts) {
-    $fallbackFonts = Join-Path $localProjectAssets 'fonts'
-    if (Test-Path -LiteralPath $fallbackFonts) {
-        $srcFonts = $fallbackFonts
-    }
-}
-if ($srcFonts) {
-    $destFonts = Join-Path $destAssets 'fonts'
-    if (Test-Path -LiteralPath $destFonts) {
-        Remove-Item -Path (Join-Path $destFonts '*.ttf') -Force -ErrorAction SilentlyContinue
-    } else {
-        New-Item -ItemType Directory -Path $destFonts -Force | Out-Null
-    }
-    Copy-Item -Path (Join-Path $srcFonts '*.ttf') -Destination $destFonts -Force
+# 纯 Windows 原生系统字体方案：升级时清理历史随包字体目录，统一走系统自带字体
+$legacyDestFonts = Join-Path $destAssets 'fonts'
+if (Test-Path -LiteralPath $legacyDestFonts) {
+    Remove-Item -LiteralPath $legacyDestFonts -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 $shell = New-Object -ComObject WScript.Shell

@@ -1075,6 +1075,11 @@ impl StageRenderer {
                             thread_id,
                         });
                     }
+                    BubbleAction::OpenAiQuota => {
+                        commands.push(StageCommand::OpenPawPanel(Some(
+                            crate::config::PawTab::AiQuota,
+                        )));
+                    }
                     BubbleAction::UndockFromEdge => {
                         commands.push(StageCommand::SetEdgeDock(None));
                     }

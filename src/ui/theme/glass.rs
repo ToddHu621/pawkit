@@ -759,7 +759,9 @@ fn resolve_shell_base_color(
     } else {
         248.0
     };
-    let base_a = if let (true, Some(bg)) = (skin.uses_backdrop_blur, backdrop_luma) {
+    let base_a = if skin.custom_opacity {
+        f32::from(skin.surface_glass.a())
+    } else if let (true, Some(bg)) = (skin.uses_backdrop_blur, backdrop_luma) {
         let solved = if skin.is_dark {
             crate::shell::backdrop_luma::solve_dark_glass_tint(Some(bg), live_blur)
         } else {

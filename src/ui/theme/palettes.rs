@@ -423,6 +423,7 @@ pub struct DesktopSkinPalette {
     pub is_fluid_cloud: bool,
     pub is_liquid_glass: bool,
     pub uses_backdrop_blur: bool,
+    pub custom_opacity: bool,
     pub surface: Color32,
     pub surface_glass: Color32,
     pub bubble_surface: Color32,
@@ -526,6 +527,7 @@ impl DesktopSkinPalette {
             is_fluid_cloud: false,
             is_liquid_glass: false,
             uses_backdrop_blur: false,
+            custom_opacity: false,
             surface,
             surface_glass: Color32::BLACK,
             bubble_surface,
@@ -771,6 +773,7 @@ impl DesktopSkinPalette {
             is_fluid_cloud: false,
             is_liquid_glass: false,
             uses_backdrop_blur: false,
+            custom_opacity: false,
             surface: paper,
             surface_glass: Self::tint(paper, spec.glass_alpha),
             bubble_surface,
@@ -882,6 +885,7 @@ impl DesktopSkinPalette {
             is_fluid_cloud: false,
             is_liquid_glass: false,
             uses_backdrop_blur: false,
+            custom_opacity: false,
             surface,
             surface_glass: Self::tint(surface, glass_alpha),
             bubble_surface,
@@ -1221,6 +1225,25 @@ impl DesktopSkinPalette {
         skin
     }
 
+    pub fn apply_user_surface_overrides(
+        &mut self,
+        opacity_pct: Option<u8>,
+        blur_override: Option<bool>,
+    ) {
+        if let Some(blur) = blur_override {
+            self.uses_backdrop_blur = blur;
+        }
+        if let Some(pct) = opacity_pct {
+            let clamped = pct.clamp(45, 100);
+            let alpha = ((f32::from(clamped) / 100.0) * 255.0)
+                .round()
+                .clamp(115.0, 255.0) as u8;
+            let [r, g, b, _] = self.surface_glass.to_srgba_unmultiplied();
+            self.surface_glass = Color32::from_rgba_unmultiplied(r, g, b, alpha);
+            self.custom_opacity = true;
+        }
+    }
+
     pub fn resolve(preset: DesktopSkinPreset, minute_of_day: u16, system_dark: bool) -> Self {
         match preset {
             DesktopSkinPreset::ClassicBlack => Self::classic_black(),
@@ -1294,16 +1317,25 @@ pub fn resolve_effective_desktop_skin(
     minute_of_day: u16,
     system_dark: bool,
 ) -> DesktopSkinPalette {
-    if settings.custom_theme_pack_id.is_some() {
+    let mut skin = if settings.custom_theme_pack_id.is_some() {
         if let Some(pal) = ctx.data(|d| {
             d.get_temp::<DesktopSkinPalette>(egui::Id::new(CUSTOM_THEME_OVERRIDE_KEY))
         }) {
             ctx.data_mut(|d| d.insert_temp(egui::Id::new(CUSTOM_THEME_ACTIVE_KEY), true));
-            return pal;
+            pal
+        } else {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(CUSTOM_THEME_ACTIVE_KEY), false));
+            DesktopSkinPalette::resolve(settings.desktop_skin, minute_of_day, system_dark)
         }
-    }
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(CUSTOM_THEME_ACTIVE_KEY), false));
-    DesktopSkinPalette::resolve(settings.desktop_skin, minute_of_day, system_dark)
+    } else {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(CUSTOM_THEME_ACTIVE_KEY), false));
+        DesktopSkinPalette::resolve(settings.desktop_skin, minute_of_day, system_dark)
+    };
+    skin.apply_user_surface_overrides(
+        settings.desktop_skin_opacity_pct,
+        settings.desktop_skin_blur_override,
+    );
+    skin
 }
 
 #[inline]

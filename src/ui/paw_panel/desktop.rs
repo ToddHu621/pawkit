@@ -1230,6 +1230,10 @@ impl PawPanelState {
                     if clear_seek {
                         fc.set_seek(None, 0.0);
                     }
+                    fc.set_opacity_override(
+                        skin.custom_opacity
+                            .then(|| f32::from(skin.surface_glass.a()) / 255.0),
+                    );
                     fc.advance(now_time, dt);
                     let anim = fc.animating();
                     let shape = if let Some(nr) = notch_reveal {

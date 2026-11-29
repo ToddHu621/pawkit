@@ -263,6 +263,9 @@ impl SettingsBookUi {
                         data.flags,
                     );
                 }
+                ui.add_space(10.0);
+                v2_row_divider(ui, pal);
+                self.render_overview_theme_surface_controls(ui, pal, data);
             })
             .response
             .rect;
@@ -472,6 +475,123 @@ impl SettingsBookUi {
             self.open_setting_detail(group, None);
             ui.ctx().request_repaint();
         }
+    }
+
+    fn render_overview_theme_surface_controls(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        data: &mut SettingsContent<'_>,
+    ) {
+        use chrono::Timelike;
+        let minute = (data.now.hour() * 60 + data.now.minute()) as u16;
+        let sys_dark = crate::ui::theme::system_prefers_dark(ui.ctx());
+        let base_skin = data
+            .settings
+            .custom_theme_pack_id
+            .as_deref()
+            .and_then(|id| self.theme_packs.iter().find(|p| p.id == id))
+            .map(crate::ui::theme::DesktopSkinPalette::from_theme_pack)
+            .unwrap_or_else(|| {
+                crate::ui::theme::DesktopSkinPalette::resolve(
+                    data.settings.desktop_skin,
+                    minute,
+                    sys_dark,
+                )
+            });
+        let base_pct = ((f32::from(base_skin.surface_glass.a()) / 255.0) * 100.0)
+            .round()
+            .clamp(45.0, 100.0) as i32;
+        let has_custom_opacity = data.settings.desktop_skin_opacity_pct.is_some();
+        let mut opacity_val = data
+            .settings
+            .desktop_skin_opacity_pct
+            .map_or(base_pct, i32::from);
+        let opacity_sub = if let Some(pct) = data.settings.desktop_skin_opacity_pct {
+            format!("已自定义 {pct}% · 覆盖主题默认底色透明度")
+        } else {
+            format!("跟随主题默认（{base_pct}%）· 拖动可自由调节")
+        };
+
+        render_compact_card_row(ui, pal, "背景不透明度", &opacity_sub, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if has_custom_opacity && themed_chip_button(ui, "默认", false, pal).clicked() {
+                data.settings.desktop_skin_opacity_pct = None;
+                data.flags.settings_changed = true;
+            }
+            ui.label(
+                egui::RichText::new(format!("{opacity_val}%"))
+                    .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                    .color(if has_custom_opacity {
+                        pal.caramel
+                    } else {
+                        pal.muted
+                    }),
+            );
+            let slider_w = if has_custom_opacity { 96.0 } else { 116.0 };
+            let (changed, committed) = overview_pine_slider(
+                ui,
+                "ov_desktop_skin_opacity_slider",
+                &mut opacity_val,
+                45..=100,
+                1,
+                slider_w,
+                pal,
+            );
+            if changed || committed {
+                data.settings.desktop_skin_opacity_pct =
+                    Some(opacity_val.clamp(45, 100) as u8);
+                data.flags.settings_changed = true;
+            }
+        });
+
+        v2_row_divider(ui, pal);
+        let blur_sub = match data.settings.desktop_skin_blur_override {
+            None => format!(
+                "跟随主题（当前{}）· Win11 实时毛玻璃",
+                if base_skin.uses_backdrop_blur {
+                    "已开启模糊"
+                } else {
+                    "无背景模糊"
+                }
+            ),
+            Some(true) => "已为当前主题强制开启 Win11 实时背景模糊".to_owned(),
+            Some(false) => "已关闭 Win11 实时背景模糊，呈现纯净半透或实底".to_owned(),
+        };
+        render_compact_card_row(ui, pal, "背景模糊", &blur_sub, |ui| {
+            let opts = [
+                (None, "跟随"),
+                (Some(true), "开启"),
+                (Some(false), "关闭"),
+            ];
+            if segmented_control(
+                ui,
+                &mut data.settings.desktop_skin_blur_override,
+                &opts,
+                46.0,
+                pal,
+            ) {
+                data.flags.settings_changed = true;
+            }
+        });
+
+        v2_row_divider(ui, pal);
+        let luma_sub = if has_custom_opacity {
+            "已锁定自定义不透明度，点「默认」后自动恢复明暗自适应"
+        } else {
+            "开启模糊时采样周围明暗，动态增减玻璃浓度保文字清晰"
+        };
+        render_compact_card_row(ui, pal, "毛玻璃亮度自适应", luma_sub, |ui| {
+            if animated_switch(
+                ui,
+                "ov_backdrop_luma_adapt_sw",
+                &mut data.settings.backdrop_luma_adapt,
+                pal.caramel,
+                pal,
+            ) {
+                data.flags.settings_changed = true;
+            }
+        });
     }
 
     fn render_overview_status_strip(
@@ -2836,12 +2956,14 @@ pub(super) fn live_topic_summary(group: SettingGroup, data: &SettingsContent<'_>
         }
         About => format!("v{} · 快捷操作与恢复默认", env!("CARGO_PKG_VERSION")),
         PluginManager => {
-            let disabled = s.disabled_plugins.len();
-            if disabled == 0 {
-                "全部内置能力已启用 · 可管理外部插件与主题包".into()
-            } else {
-                format!("已停用 {disabled} 项内置能力 · 可管理外部插件与主题包")
-            }
+            let metas = crate::app::plugins::builtin_plugin_metas();
+            let total = metas.len();
+            let effective_disabled = crate::app::plugins::effective_disabled_plugins(s);
+            let enabled_cnt = metas
+                .iter()
+                .filter(|m| !effective_disabled.contains(&m.id))
+                .count();
+            format!("内置能力 {enabled_cnt}/{total} 已启用 · 可管理外部插件与主题包")
         }
     }
 }

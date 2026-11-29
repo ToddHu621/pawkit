@@ -8,7 +8,7 @@ pub fn plugin_meta() -> PluginMeta {
         id: "ai-sessions".into(),
         name: "AI 会话".into(),
         version: env!("CARGO_PKG_VERSION").into(),
-        description: "只读感知本机 AI 编程会话的运行、等待审批与本轮完成状态，支持完成提醒与安全一键回到原会话。".into(),
+        description: "只读感知本机 Codex / Claude Code 会话的运行、等待操作与完成状态，支持任务完成提醒与安全一键回到原会话。".into(),
         author: "Pawkit".into(),
         category: PluginCategory::Efficiency,
         origin: PluginOrigin::Builtin,
@@ -20,6 +20,7 @@ pub fn plugin_meta() -> PluginMeta {
             "ai".into(),
             "session".into(),
             "codex".into(),
+            "claude".into(),
             "会话".into(),
             "任务".into(),
             "完成提醒".into(),
@@ -213,6 +214,7 @@ pub struct AgentSessionSnapshot {
     pub filtered_subagent_count: usize,
     pub unknown_origin_count: usize,
     pub codex_root_present: bool,
+    pub claude_root_present: bool,
     pub last_scan_ts: Option<i64>,
     pub last_error: Option<String>,
     pub generation: u64,
@@ -235,9 +237,9 @@ impl Default for AiSessionsConfig {
             enabled: false,
             notify_on_complete: true,
             notify_on_blocked: true,
-            suppress_when_foreground: true,
+            suppress_when_foreground: false,
             show_capsule_indicator: true,
-            show_non_desktop_sessions: false,
+            show_non_desktop_sessions: true,
         }
     }
 }
@@ -329,9 +331,9 @@ mod tests {
         assert!(!cfg.enabled);
         assert!(cfg.notify_on_complete);
         assert!(cfg.notify_on_blocked);
-        assert!(cfg.suppress_when_foreground);
+        assert!(!cfg.suppress_when_foreground);
         assert!(cfg.show_capsule_indicator);
-        assert!(!cfg.show_non_desktop_sessions);
+        assert!(cfg.show_non_desktop_sessions);
     }
 
     #[test]

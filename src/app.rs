@@ -1452,6 +1452,7 @@ impl CompanionApp {
                 provider: provider.clone(),
                 thread_id: thread_id.clone(),
             }),
+            NotifyAction::OpenAiQuota => Some(BubbleAction::OpenAiQuota),
         }
     }
 
@@ -1494,6 +1495,7 @@ impl CompanionApp {
                 provider,
                 thread_id,
             },
+            Some(BubbleAction::OpenAiQuota) => NotifyAction::OpenAiQuota,
         }
     }
 
@@ -2123,14 +2125,16 @@ impl CompanionApp {
             };
             let mut item = NotifyItem::simple(
                 format!("ai-quota-low-{id}"),
-                NotifyCategory::System,
+                NotifyCategory::AiSession,
                 NotifyPriority::Normal,
                 title,
                 body,
-                8.0,
+                10.0,
             );
             item.cooldown_secs = 1800.0;
             item.can_snooze = false;
+            item.action_label = Some("查看额度".into());
+            item.action = NotifyAction::OpenAiQuota;
             self.push_notify_item(item);
         }
     }
@@ -3660,20 +3664,42 @@ impl CompanionApp {
                     self.egui_ctx.request_repaint();
                 }
             }
+            StageCommand::SendTestAiReminder => {
+                let mut item = NotifyItem::simple(
+                    format!("ai-session:test:{}", now.timestamp_millis()),
+                    NotifyCategory::AiSession,
+                    NotifyPriority::High,
+                    "AI 任务已完成（测试提醒）",
+                    "顶部胶囊与桌宠提醒链路工作正常 · 点击查看 AI 面板",
+                    10.0,
+                );
+                item.cooldown_secs = 0.0;
+                item.can_snooze = false;
+                item.action_label = Some("查看 AI".into());
+                item.action = NotifyAction::OpenAiQuota;
+                self.push_notify_item(item);
+                self.nudge_sit_up_alert(6);
+                self.egui_ctx.request_repaint();
+            }
         }
     }
 }
 
 impl CompanionApp {
     fn sync_backdrop_luma_sampler(&mut self, ctx: &egui::Context) {
-        let glass_skin = matches!(
-            self.settings.desktop_skin,
-            crate::config::DesktopSkinPreset::MistMica
-                | crate::config::DesktopSkinPreset::MochaNight
-                | crate::config::DesktopSkinPreset::FluidCloud
-                | crate::config::DesktopSkinPreset::LiquidGlass
+        let now = Local::now();
+        let minute = (now.hour() * 60 + now.minute()) as u16;
+        let skin = crate::ui::theme::resolve_effective_desktop_skin(
+            ctx,
+            &self.settings,
+            minute,
+            crate::ui::theme::system_prefers_dark(ctx),
         );
-        if glass_skin && self.settings.backdrop_luma_adapt && !cfg!(test) {
+        if skin.uses_backdrop_blur
+            && !skin.custom_opacity
+            && self.settings.backdrop_luma_adapt
+            && !cfg!(test)
+        {
             let sampler = self
                 .backdrop_luma_sampler
                 .get_or_insert_with(crate::shell::backdrop_luma::BackdropLumaSampler::start);

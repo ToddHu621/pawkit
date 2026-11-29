@@ -1155,11 +1155,15 @@ pub struct Settings {
     )]
     pub custom_theme_pack_id: Option<String>,
 
-    // 平台化外壳扩展（OLED 像素偏移 / 玻璃背景亮度自适应 / 本地通知接口）
+    // 平台化外壳扩展（OLED 像素偏移 / 玻璃背景亮度自适应 / 主题自定义透明度与模糊 / 本地通知接口）
     #[serde(default)]
     pub oled_pixel_shift: bool,
     #[serde(default = "default_true_flag")]
     pub backdrop_luma_adapt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_skin_opacity_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_skin_blur_override: Option<bool>,
     #[serde(default)]
     pub notice_api_enabled: bool,
     #[serde(default = "default_notice_api_port")]
@@ -1296,6 +1300,8 @@ impl Default for Settings {
             custom_theme_pack_id: None,
             oled_pixel_shift: false,
             backdrop_luma_adapt: true,
+            desktop_skin_opacity_pct: None,
+            desktop_skin_blur_override: None,
             notice_api_enabled: false,
             notice_api_port: default_notice_api_port(),
         }
@@ -1557,6 +1563,7 @@ impl Settings {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        self.desktop_skin_opacity_pct = self.desktop_skin_opacity_pct.map(|v| v.clamp(45, 100));
     }
 
     pub fn effective_paw_color(&self) -> PawColor {

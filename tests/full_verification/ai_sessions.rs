@@ -220,6 +220,7 @@ fn ai_sessions_v2_ui_independent_mode_14_tabs_178pt_height_and_jump_routing() {
         filtered_subagent_count: 12,
         unknown_origin_count: 0,
         codex_root_present: true,
+        claude_root_present: false,
         last_scan_ts: Some(now.timestamp()),
         last_error: None,
         generation: 1,

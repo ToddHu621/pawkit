@@ -4,13 +4,14 @@
 //! - 低写放大缓存落盘（`ai-sessions-v1.json`）：仅在阶段跃迁、30 秒脏节流到期或优雅停机时原子写入；
 //! - `Drop` 立即置位并触发 Win32 `stop_event`，取消挂起 I/O、刷盘脏缓存并干净 `join` 退出（0 泄漏线程 / 0 泄漏句柄）。
 
+use crate::claude_code::{count_completed_recent, ClaudeCodeSessionEngine};
 use crate::codex::{CodexSessionEngine, PersistedEngineCache};
 use crate::model::{
     AgentSessionSnapshot, AiSessionsConfig, SessionHookEvent, SessionPhase, SessionTransition,
 };
-use crate::watcher_win::{create_watcher_pair, DirWatcher, WatchEvent, WatcherControl};
+use crate::watcher_win::{create_multi_watcher_pair, DirWatcher, WatchEvent, WatcherControl};
 use chrono::Utc;
-use pawkit_core::fs_util::{atomic_write, codex_root_dir, config_dir};
+use pawkit_core::fs_util::{atomic_write, claude_projects_dir, codex_root_dir, config_dir};
 use pawkit_core::runtime::AI_SESSIONS;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -46,25 +47,44 @@ pub struct AiSessionService {
 }
 
 impl AiSessionService {
-    /// 启动默认路径下的 AI 会话后台服务；若 `AI_SESSIONS` 通道正忙则返回 `None`。
+    /// 启动默认路径下的 AI 会话后台服务（同时监听 Codex 与 Claude Code）；若 `AI_SESSIONS` 通道正忙则返回 `None`。
     pub fn try_start(
         config: AiSessionsConfig,
         on_change: impl Fn() + Send + Sync + 'static,
     ) -> Option<Self> {
         let codex_root = codex_root_dir();
+        let claude_root = claude_projects_dir();
         let cache_path = config_dir().join(CACHE_FILE_NAME);
-        Self::try_start_with_paths(config, codex_root, cache_path, on_change)
+        Self::try_start_with_roots(config, codex_root, claude_root, cache_path, on_change)
     }
 
-    /// 使用显式目录与缓存路径启动 AI 会话后台服务（支持完全隔离测试）。
+    /// 使用显式 Codex 目录与缓存路径启动 AI 会话后台服务（支持完全隔离测试）。
     pub fn try_start_with_paths(
         config: AiSessionsConfig,
         codex_root: Option<PathBuf>,
         cache_path: PathBuf,
         on_change: impl Fn() + Send + Sync + 'static,
     ) -> Option<Self> {
+        Self::try_start_with_roots(config, codex_root, None, cache_path, on_change)
+    }
+
+    /// 使用显式 Codex 与 Claude Code 目录启动 AI 会话后台服务（支持多 Agent 隔离测试）。
+    pub fn try_start_with_roots(
+        config: AiSessionsConfig,
+        codex_root: Option<PathBuf>,
+        claude_root: Option<PathBuf>,
+        cache_path: PathBuf,
+        on_change: impl Fn() + Send + Sync + 'static,
+    ) -> Option<Self> {
         let generation = NEXT_AI_SESSIONS_GEN.fetch_add(1, Ordering::Relaxed);
-        let (control, watcher) = create_watcher_pair(codex_root.clone())?;
+        let mut watch_dirs = Vec::new();
+        if let Some(ref p) = codex_root {
+            watch_dirs.push(p.clone());
+        }
+        if let Some(ref p) = claude_root {
+            watch_dirs.push(p.clone());
+        }
+        let (control, watcher) = create_multi_watcher_pair(watch_dirs)?;
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let initial_snap = Arc::new(AgentSessionSnapshot {
             enabled: config.enabled,
@@ -84,6 +104,7 @@ impl AiSessionService {
             worker_main(
                 config,
                 codex_root,
+                claude_root,
                 cache_path,
                 generation,
                 watcher,
@@ -160,6 +181,7 @@ impl Drop for AiSessionService {
 fn worker_main(
     mut config: AiSessionsConfig,
     codex_root: Option<PathBuf>,
+    claude_root: Option<PathBuf>,
     cache_path: PathBuf,
     generation: u64,
     mut watcher: DirWatcher,
@@ -170,6 +192,7 @@ fn worker_main(
     cache_writes: Arc<AtomicU64>,
 ) {
     let mut engine = CodexSessionEngine::new();
+    let mut claude_engine = ClaudeCodeSessionEngine::new();
     let mut cold_scanned = false;
     let mut cache_dirty = false;
     let mut last_cache_write: Option<Instant> = None;
@@ -182,22 +205,33 @@ fn worker_main(
     // 2. 若初始配置已启用，立即执行一次冷启动有界扫描（绝不产生 SessionTransition 提醒）
     if config.enabled {
         let now_ts = Utc::now().timestamp();
+        let mut codex_changed = false;
         if let Some(ref root) = codex_root {
             let outcome = engine.scan_codex_root(root, now_ts, true);
-            if outcome.state_changed || outcome.phase_changed {
-                save_cache_file(&cache_path, &engine, &cache_writes);
-                last_cache_write = Some(Instant::now());
-            } else {
-                last_cache_write = Some(Instant::now());
-            }
+            codex_changed = outcome.state_changed || outcome.phase_changed;
         }
+        if let Some(ref croot) = claude_root {
+            let _ = claude_engine.scan_projects_dir(croot, now_ts, true);
+        }
+        if codex_changed {
+            save_cache_file(&cache_path, &engine, &cache_writes);
+        }
+        last_cache_write = Some(Instant::now());
         cold_scanned = true;
-        publish_snapshot(&snapshot_slot, &engine, &config, now_ts, generation);
+        publish_snapshot(
+            &snapshot_slot,
+            &engine,
+            &claude_engine,
+            &config,
+            now_ts,
+            generation,
+        );
         on_change();
     } else {
         publish_snapshot(
             &snapshot_slot,
             &engine,
+            &claude_engine,
             &config,
             Utc::now().timestamp(),
             generation,
@@ -293,6 +327,15 @@ fn worker_main(
                     snap_dirty = true;
                 }
             }
+            if let Some(ref croot) = claude_root {
+                let outcome = claude_engine.scan_projects_dir(croot, now_ts, scan_is_cold);
+                for tr in outcome.transitions {
+                    enqueue_transition_if_allowed(&transitions_slot, &config, tr);
+                }
+                if outcome.phase_changed || outcome.state_changed {
+                    snap_dirty = true;
+                }
+            }
             cold_scanned = true;
             last_reconcile = Instant::now();
             last_stale_check = last_reconcile;
@@ -300,7 +343,7 @@ fn worker_main(
                 snap_dirty = true;
             }
         } else if config.enabled
-            && engine.has_running_sessions()
+            && (engine.has_running_sessions() || claude_engine.has_running_sessions())
             && now_inst.saturating_duration_since(last_stale_check) >= STALE_TICK_INTERVAL
         {
             let now_ts = Utc::now().timestamp();
@@ -309,22 +352,32 @@ fn worker_main(
                 cache_dirty = true;
                 snap_dirty = true;
             }
+            if claude_engine.tick_stale(now_ts) {
+                snap_dirty = true;
+            }
             last_stale_check = Instant::now();
         }
 
-        if snap_dirty {
-            let now_ts = Utc::now().timestamp();
-            publish_snapshot(&snapshot_slot, &engine, &config, now_ts, generation);
-            on_change();
-        }
-
-        // 低写放大落盘策略：仅在阶段跃迁，或脏数据且距上次落盘已满 30 秒时写入
+        // 低写放大落盘策略：仅在阶段跃迁，或脏数据且距上次落盘已满 30 秒时写入（先落盘再发布快照，消除竞态）
         let throttle_elapsed = last_cache_write
             .is_none_or(|prev| Instant::now().saturating_duration_since(prev) >= CACHE_DIRTY_THROTTLE);
         if phase_transitioned || (cache_dirty && throttle_elapsed) {
             save_cache_file(&cache_path, &engine, &cache_writes);
             cache_dirty = false;
             last_cache_write = Some(Instant::now());
+        }
+
+        if snap_dirty {
+            let now_ts = Utc::now().timestamp();
+            publish_snapshot(
+                &snapshot_slot,
+                &engine,
+                &claude_engine,
+                &config,
+                now_ts,
+                generation,
+            );
+            on_change();
         }
 
         if watcher.is_stopped() {
@@ -336,7 +389,7 @@ fn worker_main(
             fs_dirty_since,
             last_reconcile,
             last_stale_check,
-            engine.has_running_sessions(),
+            engine.has_running_sessions() || claude_engine.has_running_sessions(),
             cache_dirty,
             last_cache_write,
         );
@@ -351,7 +404,9 @@ fn worker_main(
             }
             WatchEvent::DirectoryRetry => {
                 if config.enabled {
-                    if codex_root.as_ref().is_some_and(|p| p.is_dir()) {
+                    if codex_root.as_ref().is_some_and(|p| p.is_dir())
+                        || claude_root.as_ref().is_some_and(|p| p.is_dir())
+                    {
                         fs_dirty_since.get_or_insert_with(Instant::now);
                     }
                 }
@@ -403,13 +458,37 @@ fn compute_next_wait(
 fn publish_snapshot(
     slot: &RwLock<Arc<AgentSessionSnapshot>>,
     engine: &CodexSessionEngine,
+    claude_engine: &ClaudeCodeSessionEngine,
     config: &AiSessionsConfig,
     now_ts: i64,
     generation: u64,
 ) {
-    let snap = Arc::new(engine.snapshot(config, now_ts, generation));
+    let mut snap = engine.snapshot(config, now_ts, generation);
+    let claude_sessions = claude_engine.sessions_vec();
+    snap.claude_root_present = claude_engine.root_present();
+    snap.filtered_subagent_count += claude_engine.filtered_subagent_count();
+    if !claude_sessions.is_empty() {
+        snap.sessions.extend(claude_sessions);
+        snap.sessions.sort_by(|a, b| {
+            a.phase
+                .cmp(&b.phase)
+                .then_with(|| b.updated_at_ts.cmp(&a.updated_at_ts))
+                .then_with(|| a.key.thread_id.cmp(&b.key.thread_id))
+        });
+        snap.active_count = snap
+            .sessions
+            .iter()
+            .filter(|s| s.phase == SessionPhase::Running)
+            .count();
+        snap.blocked_count = snap
+            .sessions
+            .iter()
+            .filter(|s| s.phase == SessionPhase::Blocked)
+            .count();
+        snap.completed_recent_count = count_completed_recent(&snap.sessions, now_ts);
+    }
     let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
-    *guard = snap;
+    *guard = Arc::new(snap);
 }
 
 fn enqueue_transition_if_allowed(

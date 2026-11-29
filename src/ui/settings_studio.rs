@@ -717,7 +717,14 @@ fn render_desktop_preview(
         .custom_theme_pack_id
         .as_deref()
         .and_then(|id| theme_packs.iter().find(|p| p.id == id))
-        .map(DesktopSkinPalette::from_theme_pack)
+        .map(|pack| {
+            let mut pal = DesktopSkinPalette::from_theme_pack(pack);
+            pal.apply_user_surface_overrides(
+                settings.desktop_skin_opacity_pct,
+                settings.desktop_skin_blur_override,
+            );
+            pal
+        })
         .unwrap_or_else(|| resolve_effective_desktop_skin(ui.ctx(), settings, minute, system_dark));
     let paw = PawCushionStyle::from_paw_color(settings.effective_paw_color());
     let mut panel = PawPanelState::default();
@@ -757,8 +764,13 @@ fn render_desktop_preview(
             ui.ctx().pixels_per_point(),
         );
     } else if skin.is_fluid_cloud {
-        painter.add(crate::ui::island_paint::FluidCloud::new()
-            .build_shaded_shell_mesh(cap, 12.0, 0.0, 1.0, ui.ctx().pixels_per_point()));
+        let mut fc = crate::ui::island_paint::FluidCloud::new();
+        fc.set_opacity_override(
+            preview_skin
+                .custom_opacity
+                .then(|| f32::from(preview_skin.surface_glass.a()) / 255.0),
+        );
+        painter.add(fc.build_shaded_shell_mesh(cap, 12.0, 0.0, 1.0, ui.ctx().pixels_per_point()));
     } else {
         paint_top_island_shell(&painter, cap, 12.0, &preview_skin, 1.0, 1.0);
     }
@@ -894,7 +906,9 @@ pub(crate) fn paint_preview_notch_shell(
         .clamp(4.0, (rect.width() * 0.4).min(rect.height() * 0.65).max(4.0));
     let br_u8 = br.round().clamp(1.0, 255.0) as u8;
 
-    let fill = if skin.is_borderless_black {
+    let fill = if skin.custom_opacity {
+        skin.surface_glass
+    } else if skin.is_borderless_black {
         Color32::BLACK
     } else if skin.is_liquid_glass {
         Color32::from_rgba_unmultiplied(

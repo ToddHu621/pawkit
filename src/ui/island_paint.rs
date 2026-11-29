@@ -3906,6 +3906,7 @@ pub struct FluidCloud {
     seek_xy: (f32, f32),
     seek_a: f32,
     seek_hot: f32,
+    opacity_override: Option<f32>,
 }
 
 impl Default for FluidCloud {
@@ -3923,6 +3924,7 @@ impl Default for FluidCloud {
             seek_xy: (0.0, 0.0),
             seek_a: 0.0,
             seek_hot: 0.0,
+            opacity_override: None,
         }
     }
 }
@@ -3930,6 +3932,10 @@ impl Default for FluidCloud {
 impl FluidCloud {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_opacity_override(&mut self, opacity: Option<f32>) {
+        self.opacity_override = opacity.map(|v| v.clamp(0.45, 1.0));
     }
 
     pub fn neutral() -> [f32; 3] {
@@ -4154,8 +4160,12 @@ impl FluidCloud {
         let (u, v) = ((x / w).clamp(0.0, 1.0), (y / h).clamp(0.0, 1.0));
         let expand = expand.clamp(0.0, 1.0);
 
-        let (at, ab) = Self::glass_alpha_ex(expand, live_blur);
-        let a0 = at + (ab - at) * v.powf(1.3);
+        let a0 = if let Some(ov) = self.opacity_override {
+            ov.clamp(0.45, 1.0)
+        } else {
+            let (at, ab) = Self::glass_alpha_ex(expand, live_blur);
+            at + (ab - at) * v.powf(1.3)
+        };
         let g = Self::gray_at(expand, v) / 255.0;
         let mut a = a0;
         let mut c = [g * a0; 3];

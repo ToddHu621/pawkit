@@ -128,9 +128,8 @@ mod imp {
         }
     }
 
-    pub struct DirWatcher {
-        watch_dir: Option<PathBuf>,
-        events: Arc<WinSignalEvents>,
+    struct WatchSlot {
+        watch_dir: PathBuf,
         io_event: OwnedHandle,
         dir_handle: Option<OwnedHandle>,
         io_pending: bool,
@@ -138,53 +137,19 @@ mod imp {
         buf: Box<[u8; NOTIFY_BUF_BYTES]>,
     }
 
-    // DirWatcher 创建时尚未发起任何重叠 I/O，整体移交至单个后台工作线程独占驱动。
-    unsafe impl Send for DirWatcher {}
+    unsafe impl Send for WatchSlot {}
 
-    pub fn create_watcher_pair(watch_dir: Option<PathBuf>) -> Option<(WatcherControl, DirWatcher)> {
-        let events = Arc::new(WinSignalEvents::new()?);
-        let io_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok()? };
-        let control = WatcherControl {
-            events: Arc::clone(&events),
-        };
-        let watcher = DirWatcher {
-            watch_dir,
-            events,
-            io_event: OwnedHandle(io_event),
-            dir_handle: None,
-            io_pending: false,
-            overlapped: Box::new(OVERLAPPED::default()),
-            buf: Box::new([0u8; NOTIFY_BUF_BYTES]),
-        };
-        Some((control, watcher))
-    }
-
-    fn open_watch_dir(dir: &Path) -> Option<OwnedHandle> {
-        if !dir.is_dir() {
-            return None;
-        }
-        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                FILE_LIST_DIRECTORY.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-                None,
-            )
-            .ok()?
-        };
-        if handle.is_invalid() {
-            return None;
-        }
-        Some(OwnedHandle(handle))
-    }
-
-    impl DirWatcher {
-        pub fn is_stopped(&self) -> bool {
-            self.events.stopped.load(Ordering::Acquire)
+    impl WatchSlot {
+        fn new(watch_dir: PathBuf) -> Option<Self> {
+            let io_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok()? };
+            Some(Self {
+                watch_dir,
+                io_event: OwnedHandle(io_event),
+                dir_handle: None,
+                io_pending: false,
+                overlapped: Box::new(OVERLAPPED::default()),
+                buf: Box::new([0u8; NOTIFY_BUF_BYTES]),
+            })
         }
 
         fn cancel_and_drain(&mut self) {
@@ -206,12 +171,9 @@ mod imp {
         }
 
         fn ensure_armed(&mut self) -> bool {
-            let Some(ref path) = self.watch_dir else {
-                return false;
-            };
             let mut newly_opened = false;
             if self.dir_handle.is_none() {
-                if let Some(h) = open_watch_dir(path) {
+                if let Some(h) = open_watch_dir(&self.watch_dir) {
                     self.dir_handle = Some(h);
                     newly_opened = true;
                 } else {
@@ -248,8 +210,76 @@ mod imp {
             }
             newly_opened
         }
+    }
 
-        /// 等待目录变更、控制命令或超时；若目标目录尚不存在则以 2 秒步进在 `stop_event` 上休眠。
+    impl Drop for WatchSlot {
+        fn drop(&mut self) {
+            self.cancel_and_drain();
+        }
+    }
+
+    pub struct DirWatcher {
+        events: Arc<WinSignalEvents>,
+        slots: Vec<WatchSlot>,
+    }
+
+    // DirWatcher 创建时尚未发起任何重叠 I/O，整体移交至单个后台工作线程独占驱动。
+    unsafe impl Send for DirWatcher {}
+
+    pub fn create_watcher_pair(watch_dir: Option<PathBuf>) -> Option<(WatcherControl, DirWatcher)> {
+        create_multi_watcher_pair(watch_dir.into_iter().collect())
+    }
+
+    pub fn create_multi_watcher_pair(
+        watch_dirs: Vec<PathBuf>,
+    ) -> Option<(WatcherControl, DirWatcher)> {
+        let events = Arc::new(WinSignalEvents::new()?);
+        let mut slots = Vec::with_capacity(watch_dirs.len());
+        for dir in watch_dirs {
+            slots.push(WatchSlot::new(dir)?);
+        }
+        let control = WatcherControl {
+            events: Arc::clone(&events),
+        };
+        let watcher = DirWatcher { events, slots };
+        Some((control, watcher))
+    }
+
+    fn open_watch_dir(dir: &Path) -> Option<OwnedHandle> {
+        if !dir.is_dir() {
+            return None;
+        }
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                None,
+            )
+            .ok()?
+        };
+        if handle.is_invalid() {
+            return None;
+        }
+        Some(OwnedHandle(handle))
+    }
+
+    impl DirWatcher {
+        pub fn is_stopped(&self) -> bool {
+            self.events.stopped.load(Ordering::Acquire)
+        }
+
+        fn cancel_and_drain(&mut self) {
+            for slot in &mut self.slots {
+                slot.cancel_and_drain();
+            }
+        }
+
+        /// 等待目录变更、控制命令或超时；若有缺失目录则以 2 秒步进在 `stop_event` 上休眠重试。
         pub fn wait(&mut self, timeout: Duration, watch_enabled: bool) -> WatchEvent {
             if self.is_stopped() {
                 return WatchEvent::Stopped;
@@ -257,16 +287,39 @@ mod imp {
 
             if !watch_enabled {
                 self.cancel_and_drain();
-                self.dir_handle = None;
+                for slot in &mut self.slots {
+                    slot.dir_handle = None;
+                }
                 return self.wait_control_only(timeout);
             }
 
-            if self.ensure_armed() {
+            let mut any_newly_opened = false;
+            let mut any_missing = false;
+            for slot in &mut self.slots {
+                if slot.ensure_armed() {
+                    any_newly_opened = true;
+                }
+                if !slot.io_pending {
+                    any_missing = true;
+                }
+            }
+            if any_newly_opened {
                 // 目录刚出现并成功挂载监控，立刻通知上层扫描一次
                 return WatchEvent::FsChanged;
             }
 
-            if !self.io_pending {
+            let mut handles: Vec<HANDLE> = Vec::with_capacity(2 + self.slots.len());
+            let mut slot_indices: Vec<usize> = Vec::with_capacity(self.slots.len());
+            handles.push(self.events.stop_event);
+            handles.push(self.events.wake_event);
+            for (idx, slot) in self.slots.iter().enumerate() {
+                if slot.io_pending {
+                    handles.push(slot.io_event.raw());
+                    slot_indices.push(idx);
+                }
+            }
+
+            if slot_indices.is_empty() {
                 let capped = timeout.min(MISSING_DIR_RETRY);
                 return match self.wait_control_only(capped) {
                     WatchEvent::Timeout => WatchEvent::DirectoryRetry,
@@ -274,37 +327,47 @@ mod imp {
                 };
             }
 
-            let handles = [
-                self.events.stop_event,
-                self.events.wake_event,
-                self.io_event.raw(),
-            ];
-            let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+            let effective_timeout = if any_missing {
+                timeout.min(MISSING_DIR_RETRY)
+            } else {
+                timeout
+            };
+            let ms = effective_timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
             let wait_res = unsafe { WaitForMultipleObjects(&handles, false, ms) };
 
             if wait_res == WAIT_OBJECT_0 || self.is_stopped() {
                 WatchEvent::Stopped
             } else if wait_res == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
                 WatchEvent::Command
-            } else if wait_res == WAIT_EVENT(WAIT_OBJECT_0.0 + 2) {
-                self.io_pending = false;
-                if let Some(ref dir) = self.dir_handle {
+            } else if wait_res.0 >= WAIT_OBJECT_0.0 + 2
+                && (wait_res.0 - WAIT_OBJECT_0.0 - 2) < slot_indices.len() as u32
+            {
+                let slot_idx = slot_indices[(wait_res.0 - WAIT_OBJECT_0.0 - 2) as usize];
+                let slot = &mut self.slots[slot_idx];
+                slot.io_pending = false;
+                if let Some(ref dir) = slot.dir_handle {
                     let mut transferred = 0u32;
                     let ok = unsafe {
-                        GetOverlappedResult(dir.raw(), &*self.overlapped, &mut transferred, false)
+                        GetOverlappedResult(dir.raw(), &*slot.overlapped, &mut transferred, false)
                     };
                     if ok.is_err() {
                         // 目录可能被删除或句柄失效：清理句柄，下次迭代自动重试
-                        self.dir_handle = None;
+                        slot.dir_handle = None;
                     }
                 }
                 WatchEvent::FsChanged
             } else if wait_res == WAIT_TIMEOUT {
-                WatchEvent::Timeout
+                if any_missing {
+                    WatchEvent::DirectoryRetry
+                } else {
+                    WatchEvent::Timeout
+                }
             } else {
                 // 异常返回时重置目录监控句柄并回退
                 self.cancel_and_drain();
-                self.dir_handle = None;
+                for slot in &mut self.slots {
+                    slot.dir_handle = None;
+                }
                 WatchEvent::Timeout
             }
         }
@@ -380,6 +443,12 @@ mod imp {
     }
 
     pub fn create_watcher_pair(watch_dir: Option<PathBuf>) -> Option<(WatcherControl, DirWatcher)> {
+        create_multi_watcher_pair(watch_dir.into_iter().collect())
+    }
+
+    pub fn create_multi_watcher_pair(
+        watch_dirs: Vec<PathBuf>,
+    ) -> Option<(WatcherControl, DirWatcher)> {
         let inner = Arc::new((
             Mutex::new(FallbackState {
                 stopped: false,
@@ -392,7 +461,7 @@ mod imp {
                 inner: Arc::clone(&inner),
             },
             DirWatcher {
-                _watch_dir: watch_dir,
+                _watch_dir: watch_dirs.into_iter().next(),
                 inner,
             },
         ))
@@ -446,7 +515,7 @@ mod imp {
     }
 }
 
-pub use imp::{create_watcher_pair, DirWatcher, WatcherControl};
+pub use imp::{create_multi_watcher_pair, create_watcher_pair, DirWatcher, WatcherControl};
 
 #[cfg(test)]
 mod tests {

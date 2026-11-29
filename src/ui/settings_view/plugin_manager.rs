@@ -56,22 +56,28 @@ impl SettingsBookUi {
             .iter()
             .filter(|p| is_builtin_plugin_enabled(settings, p))
             .count();
-        let badge = format!("{enabled_cnt}/{total} 已启用");
-        let (badge_fg, badge_bg) = if enabled_cnt > 0 {
-            (pal.sage, pal.sage_soft)
-        } else {
-            (pal.muted, pal.control_bg)
-        };
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-            ui.label(
-                egui::RichText::new("内置技能插件")
-                    .font(sfont_w(TypeRole::Callout, Weight::Medium))
-                    .color(pal.text),
+        let header_text = format!("内置能力总开关（{enabled_cnt}/{total} 已启用 · 默认收起）");
+        egui::CollapsingHeader::new(
+            egui::RichText::new(header_text)
+                .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                .color(pal.text),
+        )
+        .id_salt("plugin_manager_builtin_collapse")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "日常可在「常用工具 / 提醒与专注 / 消息与设备」分页直接启停对应功能；此处仅供集中查看或批量停用。",
+                    )
+                    .font(sfont(TypeRole::Footnote))
+                    .color(pal.muted),
+                )
+                .wrap(),
             );
-            status_pill(ui, badge.as_str(), badge_fg, badge_bg);
+            ui.add_space(4.0);
+            self.render_builtin_plugins_body(ui, pal, settings, &builtins, flags);
         });
-        self.render_builtin_plugins_body(ui, pal, settings, &builtins, flags);
     }
 
     fn resolved_builtin_plugins(&self, settings: &Settings) -> Vec<PluginInfoSnapshot> {

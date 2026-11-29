@@ -16,7 +16,7 @@ pub enum Weight {
 }
 
 impl Weight {
-    /// 历史名称别名，底层严格映射到 HarmonyOS Sans SC Medium (500)。
+    /// 历史名称别名，底层映射到 Medium (Semibold) 系统字重。
     #[allow(non_upper_case_globals)]
     pub const Semibold: Self = Self::Medium;
 }
@@ -218,14 +218,7 @@ pub fn soft_card_shadow(painter: &egui::Painter, rect: Rect, radius: f32) {
     painter.extend(build_card_shadow_shapes(rect, radius));
 }
 
-// ==================== 零拷贝内置与系统字体装载 ====================
-
-const HARMONY_KEYS: [&str; 4] = [
-    "harmony-light",
-    "harmony-regular",
-    "harmony-medium",
-    "harmony-bold",
-];
+// ==================== 零拷贝纯系统字体装载 ====================
 
 struct Face {
     path: PathBuf,
@@ -245,35 +238,6 @@ fn find_face(cands: &[(&str, u32)], dirs: &[PathBuf]) -> Option<Face> {
         }
     }
     None
-}
-
-fn harmony_font_dirs(windir: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            dirs.push(exe_dir.join("assets").join("fonts"));
-            dirs.push(exe_dir.join("fonts"));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("assets").join("fonts"));
-    }
-    #[cfg(any(debug_assertions, test))]
-    dirs.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join("fonts"),
-    );
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        dirs.push(
-            PathBuf::from(local_app_data)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Fonts"),
-        );
-    }
-    dirs.push(windir.join("Fonts"));
-    dirs
 }
 
 #[cfg(windows)]
@@ -303,36 +267,27 @@ fn font_static_bytes(path: &Path) -> Option<&'static [u8]> {
 fn build_fonts() -> FontDefinitions {
     let windir = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()));
     let dirs = vec![windir.join("Fonts")];
-    let harmony_dirs = harmony_font_dirs(&windir);
 
-    // 首选随包分发（或用户系统安装）的 HarmonyOS Sans SC 四档真实字重（Light 300 / Regular 400 / Medium 500 / Bold 700）。
-    let harmony = [
-        find_face(
-            &[
-                ("HarmonyOS_Sans_SC_Light.ttf", 0),
-                ("HarmonyOS_Sans_SC_Regular.ttf", 0),
-            ],
-            &harmony_dirs,
-        ),
-        find_face(&[("HarmonyOS_Sans_SC_Regular.ttf", 0)], &harmony_dirs),
-        find_face(&[("HarmonyOS_Sans_SC_Medium.ttf", 0)], &harmony_dirs),
-        find_face(&[("HarmonyOS_Sans_SC_Bold.ttf", 0)], &harmony_dirs),
-    ];
-    let harmony_tweak = FontTweak {
-        scale: 1.0,
-        y_offset_factor: 0.0,
-        ..FontTweak::default()
-    };
-
+    // 纯 Windows 原生系统字体栈：零第三方闭源字库分发依赖。
+    // 拉丁字符使用 Segoe UI 四档原生字重，中文采用 Microsoft YaHei UI（与 Segoe UI 同基线对齐）+ 等线兜底。
     let latin = [
         find_face(&[("segoeuil.ttf", 0), ("segoeui.ttf", 0)], &dirs),
         find_face(&[("segoeui.ttf", 0), ("SegUIVar.ttf", 0)], &dirs),
         find_face(&[("seguisb.ttf", 0), ("segoeuib.ttf", 0)], &dirs),
         find_face(&[("segoeuib.ttf", 0), ("seguisb.ttf", 0)], &dirs),
     ];
-    // 系统回退中文采用微软雅黑正体/粗体，确保缺失字形或无 assets/fonts 时平滑退化。
     let cjk = [
-        find_face(&[("msyhl.ttc", 1), ("msyhl.ttc", 0), ("msyh.ttc", 1), ("msyh.ttc", 0), ("Deng.ttf", 0)], &dirs),
+        find_face(
+            &[
+                ("msyhl.ttc", 1),
+                ("msyhl.ttc", 0),
+                ("msyh.ttc", 1),
+                ("msyh.ttc", 0),
+                ("Dengl.ttf", 0),
+                ("Deng.ttf", 0),
+            ],
+            &dirs,
+        ),
         find_face(&[("msyh.ttc", 1), ("msyh.ttc", 0), ("Deng.ttf", 0)], &dirs),
         find_face(&[("msyh.ttc", 1), ("msyh.ttc", 0), ("Deng.ttf", 0)], &dirs),
         find_face(&[("msyhbd.ttc", 1), ("msyhbd.ttc", 0), ("Dengb.ttf", 0)], &dirs),
@@ -378,7 +333,7 @@ fn build_fonts() -> FontDefinitions {
         .unwrap_or_default();
 
     // 统一四档字重族（dt-light / dt-regular / dt-medium / dt-bold）：
-    // HarmonyOS Sans SC (300/400/500/700) -> Segoe UI -> 微软雅黑 -> Malgun Gothic -> 符号 -> builtin
+    // Segoe UI -> Microsoft YaHei UI -> Malgun Gothic -> Segoe UI Symbol -> builtin
     let dt_names = [
         DT_LIGHT_FAMILY,
         DT_REGULAR_FAMILY,
@@ -388,9 +343,6 @@ fn build_fonts() -> FontDefinitions {
     let mut dt_lists: [Vec<String>; 4] = Default::default();
     for (idx, fam_name) in dt_names.iter().enumerate() {
         let mut list = Vec::new();
-        if let Some(k) = add(&mut fonts, &harmony[idx], HARMONY_KEYS[idx].to_owned(), harmony_tweak) {
-            list.push(k);
-        }
         if let Some(k) = add(&mut fonts, &latin[idx], format!("dt-lat{idx}"), FontTweak::default()) {
             list.push(k);
         }
@@ -414,7 +366,7 @@ fn build_fonts() -> FontDefinitions {
     // Proportional 统一指向 dt-regular（彻底消除旧 `semibold/bold` 与 `paw-*` 双轨分叉）
     fonts.families.insert(FontFamily::Proportional, dt_lists[1].clone());
 
-    // 升级全局 Code/Monospace 字体栈：优先 Cascadia Mono / Consolas + HarmonyOS Sans SC Regular 中文回退 + 微软雅黑兜底
+    // 全局 Code/Monospace 字体栈：Cascadia Mono / Cascadia Code / Consolas + Microsoft YaHei UI 中文回退 + 符号 + builtin
     let mono_latin = find_face(
         &[("CascadiaMono.ttf", 0), ("CascadiaCode.ttf", 0), ("consola.ttf", 0)],
         &dirs,
@@ -427,9 +379,6 @@ fn build_fonts() -> FontDefinitions {
         .unwrap_or_default();
     let mut mono_list = Vec::new();
     if let Some(k) = add(&mut fonts, &mono_latin, "mono-latin".to_owned(), FontTweak::default()) {
-        mono_list.push(k);
-    }
-    if let Some(k) = add(&mut fonts, &harmony[1], HARMONY_KEYS[1].to_owned(), harmony_tweak) {
         mono_list.push(k);
     }
     if let Some(k) = add(&mut fonts, &mono_cjk, "mono-cjk".to_owned(), FontTweak::default()) {
@@ -468,30 +417,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_fonts_loads_harmony_weights_with_distinct_medium_and_bold() {
-        let fonts_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join("fonts");
-        if !fonts_dir.join("HarmonyOS_Sans_SC_Regular.ttf").is_file() {
-            return;
-        }
-
+    fn build_fonts_uses_pure_system_fonts_without_proprietary_bundle() {
         let defs = build_fonts();
 
-        for key in HARMONY_KEYS {
-            let data = defs
-                .font_data
-                .get(key)
-                .unwrap_or_else(|| panic!("expected font data key `{key}` to be registered"));
-            assert!(
-                (data.tweak.y_offset_factor - 0.0).abs() < f32::EPSILON,
-                "expected neutral baseline y_offset_factor for `{key}`"
-            );
-            assert!(
-                (data.tweak.scale - 1.0).abs() < f32::EPSILON,
-                "expected neutral scale for `{key}`"
-            );
-        }
+        assert!(
+            defs.font_data.keys().all(|k| !k.starts_with("harmony-")),
+            "pure system font mode must never load HarmonyOS font data keys"
+        );
 
         let proportional = defs
             .families
@@ -514,38 +446,30 @@ mod tests {
             .get(&FontFamily::Name(DT_BOLD_FAMILY.into()))
             .expect("dt-bold family");
 
-        assert_eq!(proportional.first().map(String::as_str), Some(HARMONY_KEYS[1]));
-        if fonts_dir.join("HarmonyOS_Sans_SC_Light.ttf").is_file() {
-            assert_eq!(dt_light.first().map(String::as_str), Some(HARMONY_KEYS[0]));
-            assert_ne!(dt_light.first(), dt_regular.first());
+        assert_eq!(proportional, dt_regular);
+        assert!(!dt_light.is_empty());
+        assert!(!dt_regular.is_empty());
+        assert!(!dt_medium.is_empty());
+        assert!(!dt_bold.is_empty());
+
+        #[cfg(windows)]
+        {
+            assert_eq!(dt_regular.first().map(String::as_str), Some("dt-lat1"));
+            assert!(
+                dt_regular.iter().any(|k| k.starts_with("dt-cjk")),
+                "Windows system stack should include CJK fallback face"
+            );
+            assert_ne!(
+                dt_regular.first(),
+                dt_bold.first(),
+                "Regular and Bold should map to distinct Windows Latin font weights"
+            );
         }
-        assert_eq!(dt_regular.first().map(String::as_str), Some(HARMONY_KEYS[1]));
-        assert_eq!(dt_medium.first().map(String::as_str), Some(HARMONY_KEYS[2]));
-        assert_eq!(dt_bold.first().map(String::as_str), Some(HARMONY_KEYS[3]));
-        assert_ne!(dt_medium.first(), dt_bold.first());
 
         let mono = defs
             .families
             .get(&FontFamily::Monospace)
             .expect("Monospace family");
-        let harmony_pos = mono
-            .iter()
-            .position(|k| k == HARMONY_KEYS[1])
-            .expect("Monospace should include HarmonyOS Regular CJK fallback");
-        if defs.font_data.contains_key("mono-latin") {
-            assert!(
-                harmony_pos > 0,
-                "Monospace should keep monospace Latin face before HarmonyOS CJK fallback"
-            );
-        }
-        if let Some(cjk_pos) = mono
-            .iter()
-            .position(|k| k == "mono-cjk" || k == "dt-cjk1")
-        {
-            assert!(
-                harmony_pos < cjk_pos,
-                "HarmonyOS Regular should precede msyh fallback in Monospace"
-            );
-        }
+        assert!(!mono.is_empty());
     }
 }

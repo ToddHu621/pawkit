@@ -18,6 +18,8 @@ use eframe::egui;
 const REPO_HOME_URL: &str = "https://github.com/ToddHu621/pawkit";
 const REPO_ISSUES_URL: &str = "https://github.com/ToddHu621/pawkit/issues";
 const REPO_LICENSE_URL: &str = "https://github.com/ToddHu621/pawkit/blob/main/LICENSE";
+const REPO_NOTICES_URL: &str =
+    "https://github.com/ToddHu621/pawkit/blob/main/THIRD_PARTY_NOTICES.md";
 
 fn mask_token(token: &str) -> String {
     let chars: Vec<char> = token.trim().chars().collect();
@@ -231,6 +233,9 @@ impl SettingsBookUi {
                 if themed_chip_button(ui, "开源协议", false, pal).clicked() {
                     open_file_or_reveal(std::path::Path::new(REPO_LICENSE_URL), false);
                 }
+                if themed_chip_button(ui, "第三方许可", false, pal).clicked() {
+                    open_file_or_reveal(std::path::Path::new(REPO_NOTICES_URL), false);
+                }
             });
             card_divider(ui, pal);
             setting_control_row(
@@ -415,21 +420,10 @@ impl SettingsBookUi {
                 flags.settings_changed = true;
             }
             card_divider(ui, pal);
-            if setting_switch_row(
-                ui,
-                "backdrop_luma_adapt_sw",
-                "毛玻璃背景亮度自适应",
-                "实时采样周围屏幕明暗，动态调整玻璃底色确保文字清晰可读",
-                &mut settings.backdrop_luma_adapt,
-                pal,
-            ) {
-                flags.settings_changed = true;
-            }
-            card_divider(ui, pal);
             setting_control_row(
                 ui,
                 "诊断摘要",
-                "包含版本、显示模式和设置状态。可在本机查看或复制。",
+                "包含版本、显示模式、主题与运行状态，可一键复制用于排查问题。",
                 pal,
                 |ui| {
                     if themed_chip_button(ui, "复制诊断摘要", false, pal).clicked() {
@@ -437,14 +431,34 @@ impl SettingsBookUi {
                         let caption = "Windows";
                         #[cfg(not(windows))]
                         let caption = std::env::consts::OS;
+                        let skin_desc = match settings.custom_theme_pack_id.as_deref() {
+                            Some(pack_id) => format!("自定义主题包（{pack_id}）"),
+                            None => settings.desktop_skin.label().to_owned(),
+                        };
+                        let opacity_desc = match settings.desktop_skin_opacity_pct {
+                            Some(pct) => format!("自定义 {pct}%"),
+                            None => "跟随主题默认".to_owned(),
+                        };
+                        let blur_desc = match settings.desktop_skin_blur_override {
+                            Some(true) => "强制开启",
+                            Some(false) => "强制关闭",
+                            None => "跟随主题默认",
+                        };
                         let info = format!(
-                            "小兜 {}\n系统：{}\n设置外观：{}\n显示兼容模式：{}\n百宝袋位置：{}\n百宝袋已显示 {} 个工具\n天气服务：{}",
+                            "小兜 v{}\n系统：{}\n桌面主题：{}\n背景不透明度：{} · 背景模糊：{} · 亮度自适应：{}\n设置外观：{}\n显示兼容模式：{}\n桌宠形态：{}（{}%）\n百宝袋位置：{}（已启用 {} 个工具）\nAI 会话追踪：{} · 天气服务：{}",
                             env!("CARGO_PKG_VERSION"),
                             caption,
+                            skin_desc,
+                            opacity_desc,
+                            blur_desc,
+                            if settings.backdrop_luma_adapt { "开" } else { "关" },
                             settings.settings_theme.label(),
                             if compat_running { "正在使用" } else { "未使用" },
+                            settings.pet_display_mode().label(),
+                            settings.stage_scale_percent(),
                             settings.paw_anchor_mode.label(),
                             settings.effective_paw_enabled_tabs().len(),
+                            if settings.ai_sessions.enabled { "开启" } else { "关闭" },
                             if settings.weather_enabled { "开启" } else { "关闭" },
                         );
                         ui.ctx().copy_text(info);

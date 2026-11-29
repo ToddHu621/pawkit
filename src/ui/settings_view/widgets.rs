@@ -3558,7 +3558,14 @@ pub(super) fn render_overview_desktop_preview(
         .custom_theme_pack_id
         .as_deref()
         .and_then(|id| data.theme_packs.iter().find(|p| p.id == id))
-        .map(DesktopSkinPalette::from_theme_pack)
+        .map(|pack| {
+            let mut pal = DesktopSkinPalette::from_theme_pack(pack);
+            pal.apply_user_surface_overrides(
+                data.settings.desktop_skin_opacity_pct,
+                data.settings.desktop_skin_blur_override,
+            );
+            pal
+        })
         .unwrap_or_else(|| resolve_effective_desktop_skin(ui.ctx(), data.settings, minute, sys_dark));
     skin.uses_backdrop_blur = false;
 
@@ -3679,10 +3686,12 @@ pub(super) fn render_overview_desktop_preview(
                 ppp,
             );
         } else if skin.is_fluid_cloud {
-            p.add(
-                crate::ui::island_paint::FluidCloud::new()
-                    .build_shaded_shell_mesh(cap, cap_h * 0.5, 0.0, 1.0, ppp),
+            let mut fc = crate::ui::island_paint::FluidCloud::new();
+            fc.set_opacity_override(
+                skin.custom_opacity
+                    .then(|| f32::from(skin.surface_glass.a()) / 255.0),
             );
+            p.add(fc.build_shaded_shell_mesh(cap, cap_h * 0.5, 0.0, 1.0, ppp));
         } else {
             paint_top_island_shell(
                 &p,
@@ -4032,10 +4041,12 @@ pub(super) fn render_overview_desktop_preview(
                 Vec2::new(pill_w, 18.0),
             );
             if skin.is_fluid_cloud {
-                p.add(
-                    crate::ui::island_paint::FluidCloud::new()
-                        .build_shaded_shell_mesh(pill, 9.0, 0.0, 1.0, ppp),
+                let mut fc = crate::ui::island_paint::FluidCloud::new();
+                fc.set_opacity_override(
+                    skin.custom_opacity
+                        .then(|| f32::from(skin.surface_glass.a()) / 255.0),
                 );
+                p.add(fc.build_shaded_shell_mesh(pill, 9.0, 0.0, 1.0, ppp));
             } else {
                 paint_top_island_shell(&p, pill, 9.0, &skin, 0.90, 1.0);
             }

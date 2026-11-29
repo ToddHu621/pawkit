@@ -92,7 +92,7 @@ pub(super) fn device_hud_enabled(settings: &Settings) -> bool {
 }
 
 /// 综合持久化 `disabled_plugins` 与各内置模块的独立开关，推导当前生效的停用插件集合。
-pub(super) fn effective_disabled_plugins(settings: &Settings) -> BTreeSet<String> {
+pub(crate) fn effective_disabled_plugins(settings: &Settings) -> BTreeSet<String> {
     let mut disabled = settings.disabled_plugins.clone();
     let bridged = [
         ("music", settings.lyrics_enabled),

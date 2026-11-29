@@ -3999,6 +3999,10 @@ fn paint_top_island_capsule_with_surface(
                     fc.set_tint(tint_rgb);
                     fc.set_cursor(local_cursor);
                     fc.set_seek(None, 0.0);
+                    fc.set_opacity_override(
+                        skin.custom_opacity
+                            .then(|| f32::from(skin.surface_glass.a()) / 255.0),
+                    );
                     fc.advance(now_time, dt);
                     let anim = fc.animating();
                     let shape = fc.build_shaded_shell_mesh_ex(
@@ -9582,6 +9586,7 @@ mod tests {
             filtered_subagent_count: 0,
             unknown_origin_count: 0,
             codex_root_present: true,
+            claude_root_present: false,
             last_scan_ts: Some(ts),
             last_error: None,
             generation: 1,

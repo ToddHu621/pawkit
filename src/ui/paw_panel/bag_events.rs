@@ -836,7 +836,7 @@ impl PawPanelState {
             BubbleKind::Focus => PawBagIcon::Focus,
             BubbleKind::Weather => PawBagIcon::Weather,
             BubbleKind::OffWork => PawBagIcon::OffWork,
-            BubbleKind::AiSession => PawBagIcon::Focus,
+            BubbleKind::AiSession => PawBagIcon::Ai,
             BubbleKind::Companion => PawBagIcon::Paw,
         };
         let (action_label, action) = match (&b.action_label, &b.action) {
@@ -888,6 +888,10 @@ impl PawPanelState {
                     provider: provider.clone(),
                     thread_id: thread_id.clone(),
                 },
+            ),
+            (lbl, Some(BubbleAction::OpenAiQuota)) => (
+                lbl.clone().unwrap_or_else(|| "查看 AI".to_string()),
+                PawBagAction::OpenTab(PawTab::AiQuota),
             ),
             _ => (String::new(), PawBagAction::DismissOnly),
         };

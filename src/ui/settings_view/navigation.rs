@@ -501,6 +501,10 @@ pub(super) const PAGES: &[SettingPage] = &[
                     "绯樱轻雾",
                     "晨昏随行",
                     "毛玻璃",
+                    "背景模糊",
+                    "透明度",
+                    "不透明度",
+                    "亮度自适应",
                     "桌面主题",
                     "皮肤",
                     "预览",
@@ -729,11 +733,11 @@ pub(super) const CATEGORIES: &[Category] = &[
     },
     Category {
         title: "通用与扩展",
-        description: "开机启动即时切换，版本恢复、插件管理、显示排查与通知接口都在这一页原地展开。",
+        description: "开机启动、显示排查、本机数据与版本恢复归在「通用」；外部插件与本机通知接口归在「扩展与开发者」。",
         legacy_page: 11,
         sections: &[
-            ("常用", &[Startup, About, PluginManager]),
-            ("高级", &[Troubleshooting, NoticeApi]),
+            ("通用", &[Startup, Troubleshooting, About]),
+            ("扩展与开发者", &[PluginManager, NoticeApi]),
         ],
     },
 ];

@@ -308,8 +308,9 @@ Section "安装"
   File "${ASSETS_SRC_DIR}\keys\*"
   SetOutPath "$INSTDIR\assets\actions"
   File "${PROJECT_DIR}\assets\actions\*.gif"
-  SetOutPath "$INSTDIR\assets\fonts"
-  File "${ASSETS_SRC_DIR}\fonts\*.ttf"
+  ; Clean up legacy bundled fonts on upgrade; Pawkit uses pure Windows native system fonts.
+  Delete "$INSTDIR\assets\fonts\*.ttf"
+  RMDir "$INSTDIR\assets\fonts"
 
   SetOutPath "$INSTDIR\petpacks"
   File /r "${PETPACKS_SRC_DIR}\*"

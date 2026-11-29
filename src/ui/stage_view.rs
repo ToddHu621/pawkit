@@ -81,6 +81,7 @@ pub enum BubbleAction {
         provider: String,
         thread_id: String,
     },
+    OpenAiQuota,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +188,10 @@ impl SpeechBubble {
         if matches!(self.action, Some(BubbleAction::OpenCalendar(_))) {
             return BubbleKind::Calendar;
         }
-        if matches!(self.action, Some(BubbleAction::OpenAiSession { .. })) {
+        if matches!(
+            self.action,
+            Some(BubbleAction::OpenAiSession { .. } | BubbleAction::OpenAiQuota)
+        ) {
             return BubbleKind::AiSession;
         }
         let t = self.title.as_str();
@@ -431,6 +435,7 @@ pub enum StageCommand {
     },
     RefreshAiSessions,
     CopyAiSessionId(String),
+    SendTestAiReminder,
 }
 
 pub struct StageRenderer {

@@ -128,7 +128,6 @@ try {
     $stageAssets = Join-Path $stageDir 'assets'
     $stageKeys = Join-Path $stageAssets 'keys'
     $stageActions = Join-Path $stageAssets 'actions'
-    $stageFonts = Join-Path $stageAssets 'fonts'
     New-Item -ItemType Directory -Path $stageKeys -Force | Out-Null
     New-Item -ItemType Directory -Path $stageActions -Force | Out-Null
     foreach ($brandFile in @('pawkit.ico', 'pawkit-logo.png')) {
@@ -145,14 +144,7 @@ try {
     if (Test-Path -LiteralPath $srcActions) {
         Copy-Item -Path (Join-Path $srcActions '*.gif') -Destination $stageActions -Force
     }
-    $srcFonts = Join-Path $assetsSrcFull 'fonts'
-    if (-not (Test-Path -LiteralPath $srcFonts)) {
-        $srcFonts = Join-Path $projectRoot 'assets\fonts'
-    }
-    if (Test-Path -LiteralPath $srcFonts) {
-        New-Item -ItemType Directory -Path $stageFonts -Force | Out-Null
-        Copy-Item -Path (Join-Path $srcFonts '*.ttf') -Destination $stageFonts -Force
-    }
+    # 纯 Windows 原生系统字体方案：不随发行包分发第三方闭源字体文件。
     $stagePetPacks = Join-Path $stageDir 'petpacks'
     Copy-PawkitBundledPetPacks -Packs $petPacks -Destination $stagePetPacks
     $portableZip = Join-Path $outputDirectory "$stageName.zip"

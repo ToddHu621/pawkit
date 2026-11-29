@@ -34,8 +34,9 @@ const CACHE_SCHEMA_VERSION: u32 = 1;
 
 pub const STALE_RUNNING_SECS: i64 = 600;
 pub const COMPLETED_RECENT_SECS: i64 = 900;
+const FRESH_COMPLETE_FALLBACK_SECS: i64 = 300;
 
-const ROLLOUT_EVENT_NEEDLES: [&[u8]; 10] = [
+const ROLLOUT_EVENT_NEEDLES: [&[u8]; 15] = [
     b"event_msg",
     b"task_started",
     b"turn_started",
@@ -43,9 +44,14 @@ const ROLLOUT_EVENT_NEEDLES: [&[u8]; 10] = [
     b"turn_complete",
     b"turn_aborted",
     b"approval",
+    b"permission",
     b"request_user_input",
     b"question",
     b"elicitation",
+    b"waiting_for_input",
+    b"item_completed",
+    b"user_message",
+    b"token_count",
 ];
 
 /// 按 `session_meta.payload.originator` 识别会话来源客户端。
@@ -741,6 +747,7 @@ impl CodexSessionEngine {
         let prev_updated = rec.session.updated_at_ts;
         let prev_reason = rec.session.blocked_reason.clone();
         let prev_stale = rec.session.is_stale_running;
+        let mut already_closed_turn = false;
 
         match ev {
             ParsedRolloutEvent::TurnStarted { turn_id, .. } => {
@@ -792,6 +799,7 @@ impl CodexSessionEngine {
             }
             ParsedRolloutEvent::TurnComplete { turn_id, .. } => {
                 if let Some(tid) = turn_id {
+                    already_closed_turn = rec.closed_turn_set.contains(&tid);
                     rec.record_closed_turn(&tid);
                     if let Some(active) = rec.session.active_turn_id.as_deref() {
                         if active != tid {
@@ -833,17 +841,26 @@ impl CodexSessionEngine {
             }
             ParsedRolloutEvent::Activity { turn_id, .. } => {
                 // 非终态活动事件：绝不把 Completed / Aborted 误改回 Running；
-                // 仅刷新 Running/Blocked 活跃时间，或在 live 模式下恢复因静默超时降级为 Uncertain 的同一轮次。
-                if rec.session.phase == SessionPhase::Uncertain
-                    && rec.session.is_stale_running
-                    && !is_cold
-                {
-                    let turn_matches = match (turn_id.as_deref(), rec.session.active_turn_id.as_deref()) {
-                        (Some(tid), Some(active)) => tid == active,
-                        (None, Some(_)) => true,
-                        _ => false,
+                // 在 live 模式下，若因冷启动窗口未覆盖 task_started 或静默超时处于 Uncertain，
+                // 只要收到未关闭轮次的实时活动（item_completed / token_count 等），立即恢复为 Running。
+                if rec.session.phase == SessionPhase::Uncertain && !is_cold {
+                    let turn_is_closed = turn_id
+                        .as_deref()
+                        .is_some_and(|tid| rec.closed_turn_set.contains(tid));
+                    let can_promote = if rec.session.is_stale_running {
+                        match (turn_id.as_deref(), rec.session.active_turn_id.as_deref()) {
+                            (Some(tid), Some(active)) => tid == active || !turn_is_closed,
+                            (None, Some(_)) => true,
+                            (Some(_), None) => !turn_is_closed,
+                            (None, None) => false,
+                        }
+                    } else {
+                        turn_id.is_some() && !turn_is_closed
                     };
-                    if turn_matches && ts >= rec.session.updated_at_ts {
+                    if can_promote && ts >= rec.session.updated_at_ts {
+                        if let Some(tid) = turn_id {
+                            rec.session.active_turn_id = Some(tid);
+                        }
                         rec.session.phase = SessionPhase::Running;
                         rec.session.phase_source = PhaseSource::Rollout;
                         rec.session.is_stale_running = false;
@@ -862,7 +879,16 @@ impl CodexSessionEngine {
         let changed = phase_changed
             || rec.session.updated_at_ts != prev_updated
             || rec.session.blocked_reason != prev_reason;
-        let transition = build_transition_if_notifiable(&rec.session, prev_phase, ts, is_cold);
+        let fresh_uncertain_complete = prev_phase == SessionPhase::Uncertain
+            && !already_closed_turn
+            && fallback_ts.saturating_sub(ts) <= FRESH_COMPLETE_FALLBACK_SECS;
+        let transition = build_transition_if_notifiable(
+            &rec.session,
+            prev_phase,
+            ts,
+            is_cold,
+            fresh_uncertain_complete,
+        );
         (transition, phase_changed, changed)
     }
 
@@ -998,7 +1024,8 @@ impl CodexSessionEngine {
         changed |= phase_changed
             || rec.session.blocked_reason != prev_reason
             || rec.session.phase_source != prev_source;
-        let transition = build_transition_if_notifiable(&rec.session, prev_phase, ts, is_cold);
+        let transition =
+            build_transition_if_notifiable(&rec.session, prev_phase, ts, is_cold, false);
         if self.sessions.len() > MAX_RETAINED_SESSIONS {
             let prune_now = self.last_scan_ts.unwrap_or(ts).max(ts);
             changed |= self.prune_bounded(prune_now);
@@ -1088,6 +1115,7 @@ impl CodexSessionEngine {
             filtered_subagent_count,
             unknown_origin_count,
             codex_root_present: self.codex_root_present,
+            claude_root_present: false,
             last_scan_ts: self.last_scan_ts,
             last_error: self.last_error.clone(),
             generation,
@@ -1100,11 +1128,13 @@ fn build_transition_if_notifiable(
     prev_phase: SessionPhase,
     ts: i64,
     is_cold: bool,
+    allow_fresh_uncertain_complete: bool,
 ) -> Option<SessionTransition> {
     if is_cold {
         return None;
     }
-    let notify_complete = matches!(prev_phase, SessionPhase::Running | SessionPhase::Blocked)
+    let notify_complete = (matches!(prev_phase, SessionPhase::Running | SessionPhase::Blocked)
+        || allow_fresh_uncertain_complete)
         && session.phase == SessionPhase::Completed;
     let notify_blocked = prev_phase != SessionPhase::Blocked && session.phase == SessionPhase::Blocked;
     if !notify_complete && !notify_blocked {
@@ -1328,8 +1358,11 @@ fn parse_rollout_event_line(line: &str, fallback_ts: i64) -> Option<ParsedRollou
             | "exec_approval_request"
             | "apply_patch_approval_request"
             | "approval_required"
+            | "request_permissions"
+            | "permission_request"
             | "request_user_input"
             | "question_pending"
+            | "waiting_for_input"
             | "elicitation_request"
     ) {
         (outer_type, v.get("payload").unwrap_or(&v))
@@ -1363,12 +1396,14 @@ fn parse_rollout_event_line(line: &str, fallback_ts: i64) -> Option<ParsedRollou
             reason: extract_blocked_reason(payload, "等待修改审批"),
             ts,
         }),
-        "approval_required" => Some(ParsedRolloutEvent::Blocked {
-            turn_id,
-            reason: extract_blocked_reason(payload, "等待审批"),
-            ts,
-        }),
-        "request_user_input" | "question_pending" | "elicitation_request" => {
+        "approval_required" | "request_permissions" | "permission_request" => {
+            Some(ParsedRolloutEvent::Blocked {
+                turn_id,
+                reason: extract_blocked_reason(payload, "等待权限审批"),
+                ts,
+            })
+        }
+        "request_user_input" | "question_pending" | "waiting_for_input" | "elicitation_request" => {
             Some(ParsedRolloutEvent::Blocked {
                 turn_id,
                 reason: extract_blocked_reason(payload, "等待你回复"),
@@ -2047,5 +2082,76 @@ mod tests {
         assert!(engine.index_entries.len() <= MAX_RETAINED_SESSIONS + MAX_EXTRA_INDEX_ENTRIES);
         assert!(engine.index_entries.contains_key("orphan-0699"));
         assert!(!engine.index_entries.contains_key("orphan-0000"));
+    }
+
+    #[test]
+    fn live_activity_and_fresh_complete_recover_from_uncertain_without_missing_alerts() {
+        let root = TempRoot::new("uncertain-complete");
+        let now = chrono::Utc::now().timestamp();
+        let file = root.rollout("rollout-2026-11-30-huge.jsonl");
+
+        // 模拟超大日志文件冷启动后仅见到首行 session_meta（无 task_started），初始停留在 Uncertain
+        std::fs::write(
+            &file,
+            meta_line(
+                "thread-huge-live",
+                "D:/work/pawkit",
+                "codex_work_desktop",
+                "\"vscode\"",
+                "user",
+                now - 120,
+            ),
+        )
+        .unwrap();
+
+        let mut engine = CodexSessionEngine::new();
+        let cold = engine.scan_codex_root(&root.0, now - 10, true);
+        assert!(cold.transitions.is_empty());
+
+        // 1. Live 模式下收到带 turn_id 的 item_completed，应从 Uncertain 提升为 Running
+        {
+            let mut f = OpenOptions::new().append(true).open(&file).unwrap();
+            f.write_all(event_line("item_completed", "turn-live-1", now - 5, "").as_bytes())
+                .unwrap();
+        }
+        let act = engine.scan_codex_root(&root.0, now - 4, false);
+        assert!(act.transitions.is_empty());
+        let snap_run = engine.snapshot(&AiSessionsConfig { enabled: true, ..Default::default() }, now - 4, 1);
+        assert_eq!(snap_run.sessions[0].phase, SessionPhase::Running);
+
+        // 2. 收到 task_complete，必须正常触发完成提醒
+        {
+            let mut f = OpenOptions::new().append(true).open(&file).unwrap();
+            f.write_all(event_line("task_complete", "turn-live-1", now, "").as_bytes())
+                .unwrap();
+        }
+        let done = engine.scan_codex_root(&root.0, now + 1, false);
+        assert_eq!(done.transitions.len(), 1);
+        assert_eq!(done.transitions[0].to, SessionPhase::Completed);
+
+        // 3. 即便直接从 Uncertain 收到新鲜 task_complete（例如超过 10 分钟静默降级后完成），也不得吞提醒
+        let file2 = root.rollout("rollout-2026-11-30-direct.jsonl");
+        std::fs::write(
+            &file2,
+            meta_line(
+                "thread-direct-complete",
+                "D:/work/pawkit",
+                "codex_work_desktop",
+                "\"vscode\"",
+                "user",
+                now - 900,
+            ),
+        )
+        .unwrap();
+        let _ = engine.scan_codex_root(&root.0, now + 2, true);
+        {
+            let mut f = OpenOptions::new().append(true).open(&file2).unwrap();
+            f.write_all(event_line("task_complete", "turn-direct-9", now + 5, "").as_bytes())
+                .unwrap();
+        }
+        let done2 = engine.scan_codex_root(&root.0, now + 6, false);
+        assert_eq!(done2.transitions.len(), 1);
+        assert_eq!(done2.transitions[0].key.thread_id, "thread-direct-complete");
+        assert_eq!(done2.transitions[0].to, SessionPhase::Completed);
     }
 }

@@ -313,18 +313,21 @@ impl SettingsBookUi {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
             ui.label(
-                egui::RichText::new("AI 会话追踪（Codex 桌面端）")
+                egui::RichText::new("AI 任务与会话提醒（Codex / Claude Code）")
                     .font(sfont_w(TypeRole::Callout, Weight::Medium))
                     .color(pal.text),
             );
             status_pill(ui, &badge_txt, badge_fg, badge_bg);
+            if themed_chip_button(ui, "发送测试提醒", false, pal).clicked() {
+                flags.extra_commands.push(StageCommand::SendTestAiReminder);
+            }
         });
 
         if setting_switch_row(
             ui,
             "ai_sessions_enable_sw",
-            "启用 AI 会话追踪",
-            "只读感知本机 Codex 多会话进度、等待审批与本轮完成提醒",
+            "启用 AI 会话追踪与完成提醒",
+            "只读感知本机 Codex 与 Claude Code 会话进度、等待审批及任务完成提醒",
             &mut settings.ai_sessions.enabled,
             pal,
         ) {
@@ -343,7 +346,7 @@ impl SettingsBookUi {
                 ui,
                 "ai_sessions_notify_complete_sw",
                 "任务完成时弹出提醒横幅",
-                "",
+                "本轮任务完成时在顶部胶囊与桌宠弹出提醒",
                 &mut settings.ai_sessions.notify_on_complete,
                 pal,
             ) {
@@ -354,7 +357,7 @@ impl SettingsBookUi {
                 ui,
                 "ai_sessions_notify_blocked_sw",
                 "等待审批或提问时高优提醒",
-                "",
+                "遇到命令审批、权限确认或向你提问时立即提示",
                 &mut settings.ai_sessions.notify_on_blocked,
                 pal,
             ) {
@@ -364,8 +367,8 @@ impl SettingsBookUi {
             if setting_switch_row(
                 ui,
                 "ai_sessions_suppress_fg_sw",
-                "Codex 在前台时自动静默",
-                "",
+                "目标客户端在前台时自动静默",
+                "勾选后，当你正在 Codex / Claude 窗口前看回复时不再弹窗（测试提醒时建议关闭）",
                 &mut settings.ai_sessions.suppress_when_foreground,
                 pal,
             ) {
@@ -386,8 +389,8 @@ impl SettingsBookUi {
             if setting_switch_row(
                 ui,
                 "ai_sessions_non_desktop_sw",
-                "同时显示非桌面端（CLI / IDE）会话",
-                "",
+                "同时显示 CLI / IDE 会话",
+                "包含 Codex 命令行 / VSCode 插件及 Claude Code 会话",
                 &mut settings.ai_sessions.show_non_desktop_sessions,
                 pal,
             ) {
