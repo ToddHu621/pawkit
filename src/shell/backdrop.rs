@@ -38,11 +38,11 @@ mod win {
         DQTYPE_THREAD_CURRENT, RO_INIT_SINGLETHREADED,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindow, GetWindowRect, RegisterClassW,
-        SetWindowPos, ShowWindow, GW_HWNDNEXT, HTTRANSPARENT, MA_NOACTIVATE, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE,
-        WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindow, GetWindowLongPtrW,
+        GetWindowRect, RegisterClassW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDNEXT,
+        HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE, WM_MOUSEACTIVATE,
+        WM_NCHITTEST, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     const CLIP_GRID: i32 = 8;
@@ -238,6 +238,25 @@ mod win {
                 let mut rect = RECT::default();
                 if GetWindowRect(host, &mut rect).is_err() {
                     return;
+                }
+                let host_topmost =
+                    (GetWindowLongPtrW(host, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
+                let self_topmost =
+                    (GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
+                if host_topmost != self_topmost {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        if host_topmost {
+                            HWND_TOPMOST
+                        } else {
+                            HWND_NOTOPMOST
+                        },
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
                 }
                 let below = GetWindow(host, GW_HWNDNEXT).ok() == Some(self.hwnd);
                 let rect_changed = self.placed.0 != rect;

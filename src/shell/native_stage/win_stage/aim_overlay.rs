@@ -720,8 +720,8 @@ impl AimOverlayStage {
                 let _ = ShowWindow(hwnd, SW_SHOWNA);
                 self.visible = true;
             }
-            if dock_slot.is_some() {
-                super::ensure_above_taskbar_if_buried(hwnd);
+            if dock_slot.is_some() || topmost {
+                let _ = super::ensure_topmost_if_buried(hwnd, dock_slot.is_some());
             }
         }
     }

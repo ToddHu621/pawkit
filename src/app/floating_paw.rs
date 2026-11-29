@@ -360,14 +360,14 @@ impl CompanionApp {
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_drag_and_drop(true)
-                .with_window_level(if paw_topmost {
-                    egui::WindowLevel::AlwaysOnTop
-                } else {
-                    egui::WindowLevel::Normal
-                })
                 .with_taskbar(false);
             if !self.top_paw_stage.has_hwnd() {
                 builder = builder
+                    .with_window_level(if paw_topmost {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    })
                     .with_inner_size([placement.win_w_pt, placement.win_h_pt])
                     .with_position([
                         placement.win_x_px as f32 / placement.monitor_ppp,

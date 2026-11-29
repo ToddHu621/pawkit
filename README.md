@@ -202,7 +202,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build\package.ps1
 ## 👋 关于作者与开源协议
 
 你好，我是 **ToddHu** —— 一名热衷用 AI 把脑洞做成真实好玩产品的独立造物者。  
-**小兜 · Pawkit** 是我的 **AI 造物 `#01`** 作品，后续还会继续折腾更有意思的东西。如果你喜欢这只陪你敲键盘又帮你盯盘的小猫，欢迎点个 **⭐ Star** 支持，或在 [Issues](https://github.com/ToddHu621/pawkit/issues) 里许愿想要的新插件！
+如果你喜欢这只陪你敲键盘又帮你盯盘的小猫，欢迎点个 **⭐ Star** 支持，或在 [Issues](https://github.com/ToddHu621/pawkit/issues) 里许愿想要的新插件！
 
 - **开源协议**：本项目代码采用 [MIT License](LICENSE) 开源（`Copyright (c) 2026 ToddHu621 and Pawkit Contributors`）。
 - **第三方声明与许可**：详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

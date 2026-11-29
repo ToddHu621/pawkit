@@ -23,7 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmEnableBlurBehindWindow, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
+    DwmEnableBlurBehindWindow, DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_BB_BLURREGION,
+    DWM_BB_ENABLE, DWM_BLURBEHIND,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint,
@@ -46,7 +47,9 @@ static DESKTOP_GAZE_WATCH: AtomicBool = AtomicBool::new(false);
 static OUTSIDE_DISMISS: AtomicBool = AtomicBool::new(false);
 static ESCAPE_DISMISS: AtomicBool = AtomicBool::new(false);
 static MAIN_STAGE_HWND: AtomicIsize = AtomicIsize::new(0);
+static MAIN_STAGE_KEEP_TOPMOST: AtomicBool = AtomicBool::new(false);
 static TOP_PAW_HWND: AtomicIsize = AtomicIsize::new(0);
+pub(super) static TOP_PAW_KEEP_TOPMOST: AtomicBool = AtomicBool::new(false);
 pub(super) static TOP_PAW_KEEP_ABOVE_TASKBAR: AtomicBool = AtomicBool::new(false);
 static REGION_GENERATION: AtomicU64 = AtomicU64::new(0);
 static LAST_EXTERNAL_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -107,6 +110,25 @@ fn enable_alpha_composition(hwnd: HWND) -> windows::core::Result<()> {
     }
 }
 
+pub(super) unsafe fn guard_windowpos_topmost(lp: LPARAM, keep_topmost: bool) {
+    if !keep_topmost || lp.0 == 0 {
+        return;
+    }
+    let wp = &mut *(lp.0 as *mut WINDOWPOS);
+    if (wp.flags.0 & SWP_NOZORDER.0) != 0 {
+        return;
+    }
+    let demoting = wp.hwndInsertAfter == HWND_BOTTOM
+        || wp.hwndInsertAfter == HWND_NOTOPMOST
+        || (!wp.hwndInsertAfter.0.is_null()
+            && wp.hwndInsertAfter != HWND_TOPMOST
+            && (GetWindowLongPtrW(wp.hwndInsertAfter, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize)
+                == 0);
+    if demoting {
+        wp.hwndInsertAfter = HWND_TOPMOST;
+    }
+}
+
 unsafe extern "system" fn subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -116,6 +138,9 @@ unsafe extern "system" fn subclass_proc(
     _data: usize,
 ) -> LRESULT {
     note_monitor_layout_message(msg);
+    if msg == WM_WINDOWPOSCHANGING {
+        guard_windowpos_topmost(lp, MAIN_STAGE_KEEP_TOPMOST.load(Ordering::Relaxed));
+    }
     if matches!(
         msg,
         WM_DWMCOMPOSITIONCHANGED | WM_DISPLAYCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED
@@ -123,6 +148,17 @@ unsafe extern "system" fn subclass_proc(
     {
         let res = DefSubclassProc(hwnd, msg, wp, lp);
         let _ = enable_alpha_composition(hwnd);
+        if MAIN_STAGE_KEEP_TOPMOST.load(Ordering::Relaxed) {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
         return res;
     }
     if msg == WM_NCACTIVATE {
@@ -174,6 +210,27 @@ unsafe extern "system" fn on_foreground_event(
     if pid != 0 && pid != GetCurrentProcessId() {
         LAST_EXTERNAL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         FG_CHANGED.store(true, Ordering::Relaxed);
+        if TOP_PAW_KEEP_TOPMOST.load(Ordering::Relaxed) {
+            let top_raw = TOP_PAW_HWND.load(Ordering::Relaxed);
+            if top_raw != 0 {
+                let th = HWND(top_raw as *mut _);
+                if IsWindow(th).as_bool() {
+                    let _ = ensure_topmost_if_buried(
+                        th,
+                        TOP_PAW_KEEP_ABOVE_TASKBAR.load(Ordering::Relaxed),
+                    );
+                }
+            }
+        }
+        if MAIN_STAGE_KEEP_TOPMOST.load(Ordering::Relaxed) {
+            let main_raw = MAIN_STAGE_HWND.load(Ordering::Relaxed);
+            if main_raw != 0 {
+                let mh = HWND(main_raw as *mut _);
+                if IsWindow(mh).as_bool() {
+                    let _ = ensure_topmost_if_buried(mh, false);
+                }
+            }
+        }
     }
 }
 
@@ -199,9 +256,10 @@ unsafe fn apply_window_style(hwnd: HWND, editing: bool, topmost: bool, force_z: 
     }
     if want_ex != ex {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want_ex);
+        frame_changed = true;
     }
 
-    let currently_topmost = (ex & WS_EX_TOPMOST.0 as isize) != 0;
+    let currently_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0;
     if frame_changed || currently_topmost != topmost || force_z {
         let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         if frame_changed {
@@ -225,46 +283,96 @@ unsafe fn apply_window_style(hwnd: HWND, editing: bool, topmost: bool, force_z: 
     }
 }
 
-/// 当主任务栏 (`Shell_TrayWnd`) 或任意副屏任务栏 (`Shell_SecondaryTrayWnd`) 在 Z 序上压过嵌入胶囊窗口时，立刻将其拉回 `HWND_TOPMOST` 之上。
-pub(super) unsafe fn ensure_above_taskbar_if_buried(hwnd: HWND) {
+/// 当置顶窗口丢失 `WS_EX_TOPMOST`、被 `Win+D`/系统最小化隐藏，或 Z 序落到任意普通非置顶窗口
+/// （以及任务栏嵌入模式下的任务栏窗口）之下时，静默将其拉回 `HWND_TOPMOST` 之上而不抢焦点。
+pub(super) unsafe fn ensure_topmost_if_buried(hwnd: HWND, include_taskbar: bool) -> bool {
+    if !IsWindow(hwnd).as_bool() {
+        return false;
+    }
+    if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        return true;
+    }
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & WS_EX_TOPMOST.0 as isize) == 0 {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        return true;
+    }
+
     let mut tray_hwnds = [HWND::default(); 16];
     let mut tray_count = 0usize;
-    if let Ok(primary) = FindWindowW(windows::core::w!("Shell_TrayWnd"), None) {
-        if !primary.0.is_null() && primary != hwnd {
-            tray_hwnds[tray_count] = primary;
-            tray_count += 1;
+    if include_taskbar {
+        if let Ok(primary) = FindWindowW(windows::core::w!("Shell_TrayWnd"), None) {
+            if !primary.0.is_null() && primary != hwnd {
+                tray_hwnds[tray_count] = primary;
+                tray_count += 1;
+            }
         }
-    }
-    let mut prev_sec = HWND::default();
-    while tray_count < tray_hwnds.len() {
-        let Ok(sec) = FindWindowExW(
-            HWND::default(),
-            prev_sec,
-            windows::core::w!("Shell_SecondaryTrayWnd"),
-            None,
-        ) else {
-            break;
-        };
-        if sec.0.is_null() {
-            break;
+        let mut prev_sec = HWND::default();
+        while tray_count < tray_hwnds.len() {
+            let Ok(sec) = FindWindowExW(
+                HWND::default(),
+                prev_sec,
+                windows::core::w!("Shell_SecondaryTrayWnd"),
+                None,
+            ) else {
+                break;
+            };
+            if sec.0.is_null() {
+                break;
+            }
+            if sec != hwnd {
+                tray_hwnds[tray_count] = sec;
+                tray_count += 1;
+            }
+            prev_sec = sec;
         }
-        if sec != hwnd {
-            tray_hwnds[tray_count] = sec;
-            tray_count += 1;
-        }
-        prev_sec = sec;
-    }
-    if tray_count == 0 {
-        return;
     }
     let trays = &tray_hwnds[..tray_count];
+
     let mut cur = GetWindow(hwnd, GW_HWNDPREV).ok();
     let mut steps = 0usize;
     while let Some(prev) = cur {
-        if prev.0.is_null() || steps >= 48 {
+        if prev.0.is_null() || steps >= 64 {
             break;
         }
-        if trays.contains(&prev) {
+        let buried_under_tray = include_taskbar && trays.contains(&prev);
+        let buried_under_normal = if !buried_under_tray
+            && IsWindowVisible(prev).as_bool()
+            && !IsIconic(prev).as_bool()
+            && (GetWindowLongPtrW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) == 0
+        {
+            let mut cloaked = 0u32;
+            let is_cloaked = DwmGetWindowAttribute(
+                prev,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                4,
+            )
+            .is_ok()
+                && cloaked != 0;
+            !is_cloaked
+        } else {
+            false
+        };
+        if buried_under_tray || buried_under_normal {
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -274,11 +382,12 @@ pub(super) unsafe fn ensure_above_taskbar_if_buried(hwnd: HWND) {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
-            return;
+            return true;
         }
         cur = GetWindow(prev, GW_HWNDPREV).ok();
         steps += 1;
     }
+    false
 }
 
 /// 50ms 低功耗接近与外部文件拖拽侦测线程：即使进宝在深度午睡（6fps 呼吸），鼠标一靠近立刻唤醒 60fps 零点击顺毛！
@@ -300,14 +409,22 @@ fn spawn_proximity_watcher(hwnd: HWND, ctx: eframe::egui::Context) {
                     if !IsWindow(h).as_bool() {
                         return;
                     }
-                    if TOP_PAW_KEEP_ABOVE_TASKBAR.load(Ordering::Relaxed) {
+                    if TOP_PAW_KEEP_TOPMOST.load(Ordering::Relaxed)
+                        || TOP_PAW_KEEP_ABOVE_TASKBAR.load(Ordering::Relaxed)
+                    {
                         let top_raw = TOP_PAW_HWND.load(Ordering::Relaxed);
                         if top_raw != 0 {
                             let th = HWND(top_raw as *mut _);
-                            if IsWindow(th).as_bool() && IsWindowVisible(th).as_bool() {
-                                ensure_above_taskbar_if_buried(th);
+                            if IsWindow(th).as_bool() {
+                                let _ = ensure_topmost_if_buried(
+                                    th,
+                                    TOP_PAW_KEEP_ABOVE_TASKBAR.load(Ordering::Relaxed),
+                                );
                             }
                         }
+                    }
+                    if MAIN_STAGE_KEEP_TOPMOST.load(Ordering::Relaxed) {
+                        let _ = ensure_topmost_if_buried(h, false);
                     }
                     let mut pt = POINT::default();
                     let mut wr = RECT::default();
@@ -415,6 +532,7 @@ impl NativeStage {
         let hwnd = HWND(handle.hwnd.get() as *mut _);
         let hook = unsafe {
             let _ = set_stage_region(hwnd, empty_region());
+            MAIN_STAGE_KEEP_TOPMOST.store(topmost, Ordering::Relaxed);
             apply_window_style(hwnd, false, topmost, true);
             let _ = enable_alpha_composition(hwnd);
             let _ = SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0);
@@ -876,9 +994,14 @@ impl NativeStage {
         unsafe {
             self.region.sync(self.hwnd, &snapshot);
 
+            let keep_topmost = topmost && !effective_hidden;
+            MAIN_STAGE_KEEP_TOPMOST.store(keep_topmost, Ordering::Relaxed);
             let force_z = self.applied_topmost != Some(topmost);
             self.applied_topmost = Some(topmost);
             apply_window_style(self.hwnd, editing && !effective_hidden, topmost, force_z);
+            if keep_topmost {
+                let _ = ensure_topmost_if_buried(self.hwnd, false);
+            }
         }
 
         if effective_hidden || snapshot.glass_blur_pieces.is_empty() {
@@ -909,6 +1032,7 @@ impl NativeStage {
 
 impl Drop for NativeStage {
     fn drop(&mut self) {
+        MAIN_STAGE_KEEP_TOPMOST.store(false, Ordering::Relaxed);
         MAIN_STAGE_HWND.store(0, Ordering::Relaxed);
         unsafe {
             let _ = RemoveWindowSubclass(self.hwnd, Some(subclass_proc), SUBCLASS_ID);
@@ -951,4 +1075,133 @@ pub fn is_secondary_mouse_down() -> bool {
 
 pub fn is_escape_pressed() -> bool {
     unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(test)]
+mod topmost_guard_tests {
+    use super::*;
+
+    unsafe fn make_test_window(ex: WINDOW_EX_STYLE) -> HWND {
+        CreateWindowExW(
+            ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            windows::core::w!("STATIC"),
+            windows::core::w!("PawkitTopmostTest"),
+            WS_POPUP | WS_VISIBLE,
+            -3200,
+            -3200,
+            64,
+            32,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("create Win32 test window")
+    }
+
+    #[test]
+    fn ensure_topmost_recovers_demoted_or_hidden_window_without_fighting_peer_topmost() {
+        unsafe {
+            let paw = make_test_window(WS_EX_TOPMOST);
+            let normal_app = make_test_window(WINDOW_EX_STYLE(0));
+            let peer_topmost = make_test_window(WS_EX_TOPMOST);
+
+            // 1. Demote paw below a normal app window -> must recover WS_EX_TOPMOST immediately.
+            let _ = SetWindowPos(
+                paw,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                normal_app,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            assert_eq!(
+                GetWindowLongPtrW(paw, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize,
+                0,
+                "precondition: paw was demoted out of topmost band"
+            );
+            assert!(
+                ensure_topmost_if_buried(paw, false),
+                "demoted paw window must be restored to HWND_TOPMOST"
+            );
+            assert_ne!(
+                GetWindowLongPtrW(paw, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize,
+                0,
+                "paw must hold WS_EX_TOPMOST after recovery"
+            );
+
+            // 2. Hidden by shell/Win+D -> must restore visibly with WS_EX_TOPMOST.
+            let _ = ShowWindow(paw, SW_HIDE);
+            assert!(!IsWindowVisible(paw).as_bool());
+            assert!(
+                ensure_topmost_if_buried(paw, false),
+                "hidden topmost paw must be shown back via SW_SHOWNOACTIVATE"
+            );
+            assert!(IsWindowVisible(paw).as_bool());
+            assert_ne!(
+                GetWindowLongPtrW(paw, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize,
+                0
+            );
+
+            // 3. Peer topmost window sits above paw -> must NOT trigger ping-pong re-raise.
+            let _ = SetWindowPos(
+                peer_topmost,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            assert!(
+                !ensure_topmost_if_buried(paw, false),
+                "must not ping-pong against a legitimate peer WS_EX_TOPMOST window"
+            );
+
+            // 4. guard_windowpos_topmost blocks demotion when keep_topmost=true and allows it when false.
+            let mut wp_bottom = WINDOWPOS {
+                hwnd: paw,
+                hwndInsertAfter: HWND_BOTTOM,
+                flags: SET_WINDOW_POS_FLAGS(0),
+                ..Default::default()
+            };
+            guard_windowpos_topmost(LPARAM(&mut wp_bottom as *mut WINDOWPOS as isize), true);
+            assert_eq!(wp_bottom.hwndInsertAfter, HWND_TOPMOST);
+
+            let mut wp_after_normal = WINDOWPOS {
+                hwnd: paw,
+                hwndInsertAfter: normal_app,
+                flags: SET_WINDOW_POS_FLAGS(0),
+                ..Default::default()
+            };
+            guard_windowpos_topmost(LPARAM(&mut wp_after_normal as *mut WINDOWPOS as isize), true);
+            assert_eq!(wp_after_normal.hwndInsertAfter, HWND_TOPMOST);
+
+            let mut wp_allow_demote = WINDOWPOS {
+                hwnd: paw,
+                hwndInsertAfter: HWND_NOTOPMOST,
+                flags: SET_WINDOW_POS_FLAGS(0),
+                ..Default::default()
+            };
+            guard_windowpos_topmost(
+                LPARAM(&mut wp_allow_demote as *mut WINDOWPOS as isize),
+                false,
+            );
+            assert_eq!(wp_allow_demote.hwndInsertAfter, HWND_NOTOPMOST);
+
+            let _ = DestroyWindow(peer_topmost);
+            let _ = DestroyWindow(normal_app);
+            let _ = DestroyWindow(paw);
+        }
+    }
 }

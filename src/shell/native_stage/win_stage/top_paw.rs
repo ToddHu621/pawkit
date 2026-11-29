@@ -5,8 +5,9 @@ use super::super::monitors::note_monitor_layout_message;
 use super::super::paw_layout::TopFixedPlacement;
 use super::region::{empty_region, set_stage_region, StageRegion};
 use super::{
-    apply_window_style, enable_alpha_composition, ensure_above_taskbar_if_buried, TOP_PAW_HWND,
-    TOP_PAW_KEEP_ABOVE_TASKBAR, TOP_PAW_SUBCLASS_ID,
+    apply_window_style, enable_alpha_composition, ensure_topmost_if_buried,
+    guard_windowpos_topmost, TOP_PAW_HWND, TOP_PAW_KEEP_ABOVE_TASKBAR, TOP_PAW_KEEP_TOPMOST,
+    TOP_PAW_SUBCLASS_ID,
 };
 use eframe::egui::Pos2;
 
@@ -30,6 +31,9 @@ unsafe extern "system" fn top_paw_subclass_proc(
     _data: usize,
 ) -> LRESULT {
     note_monitor_layout_message(msg);
+    if msg == WM_WINDOWPOSCHANGING {
+        guard_windowpos_topmost(lp, TOP_PAW_KEEP_TOPMOST.load(Ordering::Relaxed));
+    }
     if matches!(
         msg,
         WM_DWMCOMPOSITIONCHANGED | WM_DISPLAYCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED
@@ -37,6 +41,17 @@ unsafe extern "system" fn top_paw_subclass_proc(
     {
         let res = DefSubclassProc(hwnd, msg, wp, lp);
         let _ = enable_alpha_composition(hwnd);
+        if TOP_PAW_KEEP_TOPMOST.load(Ordering::Relaxed) {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
         return res;
     }
     if msg == WM_NCACTIVATE {
@@ -112,6 +127,7 @@ pub struct TopPawStage {
     region: StageRegion,
     applied_topmost: Option<bool>,
     fullscreen_hidden: bool,
+    was_hidden: bool,
     last_fs_check: Instant,
     backdrop: Option<crate::shell::backdrop::GlassBackdrop>,
     backdrop_failed: bool,
@@ -125,6 +141,7 @@ impl Default for TopPawStage {
             region: StageRegion::default(),
             applied_topmost: None,
             fullscreen_hidden: false,
+            was_hidden: false,
             last_fs_check: Instant::now() - Duration::from_secs(2),
             backdrop: None,
             backdrop_failed: false,
@@ -149,11 +166,13 @@ impl TopPawStage {
                 }
             }
         }
+        TOP_PAW_KEEP_TOPMOST.store(false, Ordering::Relaxed);
         TOP_PAW_KEEP_ABOVE_TASKBAR.store(false, Ordering::Relaxed);
         TOP_PAW_HWND.store(0, Ordering::Relaxed);
         self.region = StageRegion::default();
         self.applied_topmost = None;
         self.fullscreen_hidden = false;
+        self.was_hidden = false;
         *top_paw_hit_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = HitSnapshot::default();
@@ -177,6 +196,7 @@ impl TopPawStage {
             if self.hwnd.is_none() {
                 if let Some(h) = find_process_window_by_title(window_title) {
                     let _ = set_stage_region(h, empty_region());
+                    TOP_PAW_KEEP_TOPMOST.store(topmost, Ordering::Relaxed);
                     apply_window_style(h, false, topmost, true);
                     let _ = enable_alpha_composition(h);
                     let _ =
@@ -188,6 +208,7 @@ impl TopPawStage {
         }
 
         let Some(hwnd) = self.hwnd else {
+            TOP_PAW_KEEP_TOPMOST.store(false, Ordering::Relaxed);
             TOP_PAW_KEEP_ABOVE_TASKBAR.store(false, Ordering::Relaxed);
             *top_paw_hit_state()
                 .lock()
@@ -237,13 +258,18 @@ impl TopPawStage {
 
             self.region.sync(hwnd, &snapshot);
 
-            let force_z = self.applied_topmost != Some(topmost);
+            let exited_hidden = self.was_hidden && !effective_hidden;
+            self.was_hidden = effective_hidden;
+            let keep_topmost = (topmost || keep_above_taskbar) && !effective_hidden;
+            let guard_taskbar = keep_above_taskbar && !effective_hidden;
+            TOP_PAW_KEEP_TOPMOST.store(keep_topmost, Ordering::Relaxed);
+            TOP_PAW_KEEP_ABOVE_TASKBAR.store(guard_taskbar, Ordering::Relaxed);
+
+            let force_z = self.applied_topmost != Some(topmost) || exited_hidden;
             self.applied_topmost = Some(topmost);
             apply_window_style(hwnd, editing && !effective_hidden, topmost, force_z);
-            let guard_taskbar = keep_above_taskbar && !effective_hidden;
-            TOP_PAW_KEEP_ABOVE_TASKBAR.store(guard_taskbar, Ordering::Relaxed);
-            if guard_taskbar {
-                ensure_above_taskbar_if_buried(hwnd);
+            if keep_topmost {
+                let _ = ensure_topmost_if_buried(hwnd, guard_taskbar);
             }
         }
 
