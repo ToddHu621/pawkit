@@ -13,7 +13,7 @@
 [![Release](https://img.shields.io/github/v/release/ToddHu621/pawkit?style=flat-square&color=E3203A&label=Release)](https://github.com/ToddHu621/pawkit/releases/latest)
 [![Zero Telemetry](https://img.shields.io/badge/Telemetry-Zero-2E8B57?style=flat-square)](#-隐私优先与网络边界)
 
-[⬇️ 立即下载安装包](#-10-秒上手立即下载) · [🖼️ 实机功能一览](#️-实机功能一览) · [✨ 核心亮点](#-核心亮点) · [🎒 14 项百宝袋工具](#-14-项百宝袋工具一览) · [🔒 隐私边界](#-隐私优先与网络边界) · [🛠️ 源码构建](#️-从源码构建与扩展)
+[⬇️ 立即下载安装包](#-10-秒上手立即下载) · [🎬 真宠动图与定制](#-内置四款真宠动图与自定义制作) · [🖼️ 实机功能一览](#️-实机功能一览) · [✨ 核心亮点](#-核心亮点) · [🔒 隐私边界](#-隐私优先与网络边界) · [🛠️ 源码构建](#️-从源码构建与扩展)
 
 </div>
 
@@ -30,6 +30,43 @@
 
 > **系统要求**：Windows 10 / 11（64 位），静态链接零外部 C/C++ 运行库依赖。  
 > **关于 Windows SmartScreen 提示**：本项目为个人开源免费软件，暂未购买商业代码签名证书。首次运行若弹出「Windows 已保护你的电脑」，点击 **「更多信息」→「仍要运行」** 即可；所有代码 100% 开源，也可直接拉取源码本地编译验证。
+
+---
+
+## 🎬 内置四款真宠动图与自定义制作
+
+开箱即内置 **4 款真实感猫狗办公桌宠**，在「设置 → 宠物角色」中一键切换，敲键盘时实时联动陪你搬砖：
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/pet-office-jinbao.gif" alt="布偶猫进宝办公敲键盘实录动图" width="100%" /><br />
+      <b>布偶猫 · 进宝（默认内置）</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/pet-office-orange-tabby.gif" alt="橘虎斑办公敲键盘实录动图" width="100%" /><br />
+      <b>橘虎斑（内置角色包）</b>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/pet-office-siamese.gif" alt="暹罗猫办公敲键盘实录动图" width="100%" /><br />
+      <b>暹罗猫（内置角色包）</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/pet-office-shiba.gif" alt="柴犬办公敲键盘实录动图" width="100%" /><br />
+      <b>柴犬（内置角色包）</b>
+    </td>
+  </tr>
+</table>
+
+### 🎨 用「桌宠制作 Skill」把你家真实毛孩子请上桌面
+
+想让**你自己养的猫猫狗狗**也住进电脑桌面？本仓库已经开源附带了完整的桌宠制作 AI Agent Skill —— [**`skills/pawkit-real-pet`**](skills/pawkit-real-pet/SKILL.md)（包含角色定稿规范、步态/办公敲键盘/贴边眨眼制作手册，以及自动质检脚本 `check_petpack.py`）：
+
+1. **导入 Skill 并提供照片**：将仓库中的 [`skills/pawkit-real-pet`](skills/pawkit-real-pet/) 导入你常用的 AI Coding 工具（Codex / Claude Code / Antigravity / Cursor 等），并准备 **3～5 张自家毛孩子的清晰生活照**（正面、侧面与全身照效果最佳）；
+2. **AI 引导生成专属角色包**：AI 会按 Skill 流程保留你家宠物的真实脸型、眼色、花纹与毛色分界，逐步生成端坐、漫步、吃喝、办公打字与贴边探头素材，并调用 `scripts/art/export_petpack.py` 与 `check_petpack.py` 完成打包与帧序/眼位校验；
+3. **一键导入即刻陪伴**：打开小兜 **「设置 → 宠物角色 → 打开角色目录」**，把生成的 `.petpack` 角色包放进去并点击 **「重新扫描」**，就能把自家毛孩子请到桌面上陪你一起办公！
 
 ---
 
@@ -137,6 +174,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build\package.ps1
 - `crates/`：`pawkit-core`（微内核 SDK）、`pawkit-pet`（桌宠动画引擎）、`pawkit-ext`（外部插件与主题运行时）
 - `plugins/`：10 个内置独立领域插件 Crate（架构详见 [docs/plugin-architecture.md](docs/plugin-architecture.md)）
 - `assets/petpacks/`：随包内置角色包（橘虎斑、暹罗猫、柴犬）
+- `skills/pawkit-real-pet/`：真实宠物桌宠制作 AI Agent Skill（含动作/办公/贴边规范与 `check_petpack.py` 质检脚本）
 - `scripts/`：打包校验、NSIS 安装包脚本与美术导出工具
 - **双轨扩展**：支持在 `%APPDATA%\Peeko\plugins\` 放置外部进程 JSON IPC 插件、在 `%APPDATA%\Peeko\themes\` 放置 `.pawtheme.json` 主题包，或启用 `127.0.0.1` Notice API 让本地脚本/AI Agent 向小兜推送提醒。
 
