@@ -1,8 +1,8 @@
 [package]
 name = "pawkit-plugin-calendar"
-version = "0.1.1"
-edition = "2021"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Pawkit 日历与会议插件：本机日程、本地 .ics、只读日历订阅与 CalDAV 同步"
 
 [dependencies]

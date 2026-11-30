@@ -202,7 +202,9 @@ fn http_get_bytes(url: &str, referer: Option<&str>) -> Result<Vec<u8>, String> {
 
     let mut last_err = String::from(ERR_NETWORK_OFFLINE);
     for agent in build_https_agents() {
-        let mut req = agent.get(url).set("User-Agent", "Pawkit/0.1.1");
+        let mut req = agent
+            .get(url)
+            .set("User-Agent", concat!("Pawkit/", env!("CARGO_PKG_VERSION")));
         if let Some(r) = referer {
             req = req.set("Referer", r);
         }

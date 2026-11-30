@@ -1,8 +1,8 @@
 [package]
 name = "pawkit-plugin-clipboard"
-version = "0.1.1"
-edition = "2021"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Pawkit builtin plugin: privacy-aware safe clipboard history for text and images"
 
 [dependencies]

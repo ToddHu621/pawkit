@@ -40,6 +40,19 @@ Package a portable ZIP and Windows installer:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tooling\build\package.ps1
 ```
 
+## Versioning & Releases (SemVer 2.0)
+
+Pawkit follows Semantic Versioning (`MAJOR.MINOR.PATCH`):
+- **Patch (`0.1.1` → `0.1.2`)**: Bug fixes, UI polish, and incremental improvements.
+- **Minor (`0.1.x` → `0.2.0`)**: Major feature additions or new built-in plugins.
+- **Major (`1.0.0`)**: Stable milestone release.
+
+All 14 workspace crates inherit `version.workspace = true` from the root `Cargo.toml`. Use the version-bump helper to keep `Cargo.toml`, `apps/desktop/app.rc`, `apps/desktop/pawkit.manifest`, `README.md`, and `Cargo.lock` in sync:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tooling\build\bump-version.ps1 patch   # or: minor / major / 0.1.2
+```
+
 ## Code Quality & Pull Request Checklist
 
 - **UTF-8 safety**: Never slice user-provided or localized strings by raw byte offsets without char-boundary checks (use `.chars()` or `.char_indices()`).

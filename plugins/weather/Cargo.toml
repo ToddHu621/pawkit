@@ -1,8 +1,8 @@
 [package]
 name = "pawkit-plugin-weather"
-version = "0.1.1"
-edition = "2021"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Pawkit built-in plugin: dual-city weather forecast, IP geolocation & NOAA sun times"
 
 [dependencies]

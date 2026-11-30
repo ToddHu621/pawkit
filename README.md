@@ -25,8 +25,8 @@
 
 | 版本 | 文件名 | 适用场景 |
 | --- | --- | --- |
-| **图形安装版（推荐）** | `Pawkit-Setup-v0.1.1-x64.exe` | 标准安装向导，自动创建桌面快捷方式，支持无缝覆盖升级 |
-| **绿色便携版** | `Pawkit-v0.1.1-windows-x64.zip` | 免安装，解压后双击 `pawkit.exe` 即可运行 |
+| **图形安装版（推荐）** | `Pawkit-Setup-v0.1.2-x64.exe` | 标准安装向导，自动创建桌面快捷方式，支持无缝覆盖升级 |
+| **绿色便携版** | `Pawkit-v0.1.2-windows-x64.zip` | 免安装，解压后双击 `pawkit.exe` 即可运行 |
 
 > **系统要求**：Windows 10 / 11（64 位），静态链接零外部 C/C++ 运行库依赖。  
 > **关于 Windows SmartScreen 提示**：本项目为个人开源免费软件，暂未购买商业代码签名证书。首次运行若弹出「Windows 已保护你的电脑」，点击 **「更多信息」→「仍要运行」** 即可；所有代码 100% 开源，也可直接拉取源码本地编译验证。
@@ -207,5 +207,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tooling\build\package.ps1
 如果你喜欢这只陪你敲键盘又帮你盯盘的小猫，欢迎点个 **⭐ Star** 支持，或在 [Issues](https://github.com/ToddHu621/pawkit/issues) 里许愿想要的新插件！
 
 - **开源协议**：本项目代码采用 [MIT License](LICENSE) 开源（`Copyright (c) 2026 ToddHu621 and Pawkit Contributors`）。
-- **第三方声明与许可**：详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **更新日志与第三方声明**：详见 [CHANGELOG.md](CHANGELOG.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - **安全披露与贡献指南**：详见 [SECURITY.md](SECURITY.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。

@@ -1,8 +1,8 @@
 [package]
 name = "pawkit-plugin-ai-sessions"
-version = "0.1.1"
-edition = "2021"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Pawkit built-in plugin: local AI coding session watcher, turn-aware state machine and transition alerts"
 
 [dependencies]

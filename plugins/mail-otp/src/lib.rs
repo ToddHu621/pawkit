@@ -2229,7 +2229,12 @@ fn imap_connect(
     if cfg.provider.needs_rfc2971_id() {
         stream
             .write_all(
-                b"J0001 ID (\"name\" \"Pawkit\" \"version\" \"0.1.1\" \"vendor\" \"Pawkit\")\r\n",
+                concat!(
+                    "J0001 ID (\"name\" \"Pawkit\" \"version\" \"",
+                    env!("CARGO_PKG_VERSION"),
+                    "\" \"vendor\" \"Pawkit\")\r\n"
+                )
+                .as_bytes(),
             )
             .map_err(|e| MailOpError::from_raw(cfg.provider, format!("发送 IMAP ID 失败：{e}")))?;
         let _ = stream.flush();
@@ -2255,9 +2260,11 @@ fn imap_connect(
         .map_err(|(e, _)| MailOpError::from_raw(cfg.provider, e.to_string()))?;
 
     if cfg.provider.needs_rfc2971_id() {
-        let _ = session.run_command_and_check_ok(
-            r#"ID ("name" "Pawkit" "version" "0.1.1" "vendor" "Pawkit")"#,
-        );
+        let _ = session.run_command_and_check_ok(concat!(
+            r#"ID ("name" "Pawkit" "version" ""#,
+            env!("CARGO_PKG_VERSION"),
+            r#"" "vendor" "Pawkit")"#
+        ));
     }
 
     Ok(session)

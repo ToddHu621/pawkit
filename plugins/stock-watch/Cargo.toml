@@ -1,8 +1,8 @@
 [package]
 name = "pawkit-plugin-stock-watch"
-version = "0.1.1"
-edition = "2021"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Pawkit built-in plugin: China A-share & index watchlist quotes, daily K-line, trading clock and local cache"
 
 [dependencies]
