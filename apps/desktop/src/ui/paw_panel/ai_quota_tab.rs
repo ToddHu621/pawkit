@@ -697,7 +697,70 @@ pub(crate) fn select_primary_window(windows: &[AiQuotaWindow]) -> Option<&AiQuot
         .map(|(_, w)| w)
 }
 
-/// 将短窗口标签规范化为清晰可读的主标题（如 `"7天"` -> `"7 天额度"`，`"5小时"` -> `"5 小时额度"`）。
+/// 解析当前账号在左环展示的目标窗口：
+/// 若用户主动点选了某窗口（如切换至 `Gemini 本周`）且该窗口仍在快照中，则优先展示该窗口；
+/// 否则回落到默认主窗口选取逻辑 [`select_primary_window`]。
+pub(crate) fn resolve_active_primary_window<'a>(
+    windows: &'a [AiQuotaWindow],
+    selected_label: Option<&str>,
+) -> Option<&'a AiQuotaWindow> {
+    if let Some(sel) = selected_label {
+        if let Some(found) = windows.iter().find(|w| w.label == sel) {
+            return Some(found);
+        }
+    }
+    select_primary_window(windows)
+}
+
+/// 从复合窗口标签（如 `"Claude/GPT 本周"` / `"Gemini 本周"`）提取紧凑的模型池切换短名。
+fn short_pool_chip_label(label: &str) -> String {
+    let trimmed = label.trim();
+    for suffix in [
+        " 本周",
+        "本周",
+        " 周额度",
+        "周额度",
+        " 7天",
+        " 7 天",
+        "7天",
+        " 本月",
+        "本月",
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(suffix) {
+            let p = prefix.trim().trim_end_matches('·').trim();
+            if !p.is_empty() {
+                return p.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// 提取左栏可切换的同周期核心额度池（例如 Antigravity 的 `Claude/GPT 本周` 与 `Gemini 本周`）：
+/// - 仅在存在 `>= 2` 个共享最长周期（如周额度）的窗口时返回稳定排序后的选项列表；
+/// - 顺序按短名不区分大小写稳定排序，避免额度波动时切换按钮左右跳动。
+fn collect_weekly_switch_options(windows: &[AiQuotaWindow]) -> Vec<(&AiQuotaWindow, String)> {
+    let Some(max_secs) = windows.iter().filter_map(|w| w.window_secs).max() else {
+        return Vec::new();
+    };
+    let mut opts: Vec<(&AiQuotaWindow, String)> = windows
+        .iter()
+        .filter(|w| w.window_secs == Some(max_secs))
+        .map(|w| (w, short_pool_chip_label(&w.label)))
+        .collect();
+    if opts.len() < 2 {
+        return Vec::new();
+    }
+    opts.sort_by(|a, b| {
+        a.1.to_ascii_lowercase()
+            .cmp(&b.1.to_ascii_lowercase())
+            .then_with(|| a.0.label.cmp(&b.0.label))
+    });
+    opts
+}
+
+/// 将短窗口标签规范化为清晰可读的主标题（如 `"7天"` -> `"7 天额度"`，`"5小时"` -> `"5 小时额度"`；
+/// 已包含模型池与周期的复合标签如 `"Claude/GPT 本周"` / `"Gemini 5 小时"` 直接保留原义避免冗余截断）。
 pub(crate) fn format_primary_window_title(win: &AiQuotaWindow) -> String {
     let trimmed = win.label.trim();
     if trimmed.is_empty() {
@@ -710,10 +773,17 @@ pub(crate) fn format_primary_window_title(win: &AiQuotaWindow) -> String {
         "24小时" | "1天" | "今日" | "24小时额度" => "24 小时额度".to_string(),
         "30天" | "月额度" | "本月" | "30天额度" => "30 天额度".to_string(),
         _ => {
+            let has_pool_and_cadence = (trimmed.contains(' ') || trimmed.contains('·'))
+                && (trimmed.ends_with("本周")
+                    || trimmed.ends_with("本月")
+                    || trimmed.ends_with("今日")
+                    || trimmed.ends_with("小时")
+                    || trimmed.ends_with("天"));
             if trimmed.ends_with("额度")
                 || trimmed.ends_with("配额")
                 || trimmed.ends_with("用量")
                 || trimmed.ends_with("点数")
+                || has_pool_and_cadence
             {
                 trimmed.to_string()
             } else {
@@ -802,6 +872,8 @@ struct DetailMetricRow {
     label: String,
     value: String,
     alert_used_pct: Option<f32>,
+    /// 若该行对应一个可聚焦至左环查看的配额窗口，记录其原始 `AiQuotaWindow.label`。
+    select_window_label: Option<String>,
 }
 
 struct RightDetailModel {
@@ -809,10 +881,20 @@ struct RightDetailModel {
     rows: Vec<DetailMetricRow>,
 }
 
+#[cfg(test)]
 fn build_right_detail_model(
     acc: &AiAccount,
     snap: &AiAccountSnapshot,
     mode: AiDisplayMode,
+) -> RightDetailModel {
+    build_right_detail_model_with_primary(acc, snap, mode, select_primary_window(&snap.windows))
+}
+
+fn build_right_detail_model_with_primary(
+    acc: &AiAccount,
+    snap: &AiAccountSnapshot,
+    mode: AiDisplayMode,
+    primary_win: Option<&AiQuotaWindow>,
 ) -> RightDetailModel {
     // Case A: 本机 Token（优先对齐图 1）
     if let Some(tok) = &snap.local_tokens {
@@ -823,11 +905,13 @@ fn build_right_detail_model(
                     label: "今日".to_string(),
                     value: format_compact_tokens(tok.today_tokens),
                     alert_used_pct: None,
+                    select_window_label: None,
                 },
                 DetailMetricRow {
                     label: "近 7 天".to_string(),
                     value: format_compact_tokens(tok.week_tokens),
                     alert_used_pct: None,
+                    select_window_label: None,
                 },
             ],
         };
@@ -835,11 +919,30 @@ fn build_right_detail_model(
 
     // Case B: 多窗口明细
     if snap.windows.len() >= 2 {
-        let mut sorted: Vec<&AiQuotaWindow> = snap.windows.iter().collect();
-        sorted.sort_by_key(|w| w.window_secs.unwrap_or(i64::MAX));
-        let rows = sorted
+        let windows_for_rows: Vec<&AiQuotaWindow> = if snap.windows.len() >= 3 {
+            // 3 个及以上窗口（如 Antigravity 的 Claude/GPT + Gemini 周/5h 4 窗口）：
+            // 左环已突出展示当前聚焦窗口，右栏「窗口明细」展示其余全部窗口（最多 4 行），
+            // 长周期（本周）优先排前、同周期按剩余比例从低到高排序，确保 Gemini 本周等关键额度池完整可见。
+            let mut others: Vec<&AiQuotaWindow> = snap
+                .windows
+                .iter()
+                .filter(|w| primary_win.is_none_or(|p| !std::ptr::eq(*w, p)))
+                .collect();
+            others.sort_by(|a, b| {
+                b.window_secs
+                    .unwrap_or(0)
+                    .cmp(&a.window_secs.unwrap_or(0))
+                    .then_with(|| a.remaining_pct.total_cmp(&b.remaining_pct))
+            });
+            others.truncate(4);
+            others
+        } else {
+            let mut sorted: Vec<&AiQuotaWindow> = snap.windows.iter().collect();
+            sorted.sort_by_key(|w| w.window_secs.unwrap_or(i64::MAX));
+            sorted
+        };
+        let rows = windows_for_rows
             .into_iter()
-            .take(2)
             .map(|win| {
                 let used = win.used_pct();
                 let val = if let Some((rem, lim, unit)) = &win.count_detail {
@@ -856,6 +959,7 @@ fn build_right_detail_model(
                     label: win.label.clone(),
                     value: val,
                     alert_used_pct: (win.remaining_pct <= 0.05 || used >= 70.0).then_some(used),
+                    select_window_label: Some(win.label.clone()),
                 }
             })
             .collect();
@@ -877,36 +981,42 @@ fn build_right_detail_model(
             label: "当前余额".to_string(),
             value: bal_val,
             alert_used_pct: depleted.then_some(100.0),
+            select_window_label: None,
         }];
         if let Some(d) = wallet.today_spend {
             rows.push(DetailMetricRow {
                 label: "今日消耗".to_string(),
                 value: format_money(&wallet.currency_symbol, d),
                 alert_used_pct: None,
+                select_window_label: None,
             });
         } else if let Some(m) = wallet.month_spend {
             rows.push(DetailMetricRow {
                 label: "本月消耗".to_string(),
                 value: format_money(&wallet.currency_symbol, m),
                 alert_used_pct: None,
+                select_window_label: None,
             });
         } else if let Some(g) = wallet.granted {
             rows.push(DetailMetricRow {
                 label: "赠金".to_string(),
                 value: format_money(&wallet.currency_symbol, g),
                 alert_used_pct: None,
+                select_window_label: None,
             });
         } else if let Some(t) = wallet.topped_up {
             rows.push(DetailMetricRow {
                 label: if t < 0.0 { "现金" } else { "充值" }.to_string(),
                 value: format_money(&wallet.currency_symbol, t),
                 alert_used_pct: None,
+                select_window_label: None,
             });
         } else {
             rows.push(DetailMetricRow {
                 label: "满额基准".to_string(),
                 value: format_money(&wallet.currency_symbol, acc.target_balance),
                 alert_used_pct: None,
+                select_window_label: None,
             });
         }
         return RightDetailModel {
@@ -922,11 +1032,13 @@ fn build_right_detail_model(
                 label: "已用占比".to_string(),
                 value: format!("{:.0}%", win.used_pct().round()),
                 alert_used_pct: (win.used_pct() >= 70.0).then_some(win.used_pct()),
+                select_window_label: None,
             },
             AiDisplayMode::Used => DetailMetricRow {
                 label: "可用占比".to_string(),
                 value: format!("{:.0}%", win.remaining_pct.clamp(0.0, 100.0).round()),
                 alert_used_pct: (win.remaining_pct <= 30.0).then_some(win.used_pct()),
+                select_window_label: None,
             },
         };
         let row2 = if let Some((rem, lim, unit)) = &win.count_detail {
@@ -938,6 +1050,7 @@ fn build_right_detail_model(
                 label: lbl.to_string(),
                 value: format!("{:.0}/{:.0}{unit}", num, lim),
                 alert_used_pct: None,
+                select_window_label: None,
             }
         } else {
             DetailMetricRow {
@@ -948,6 +1061,7 @@ fn build_right_detail_model(
                     snap.plan.trim().to_string()
                 },
                 alert_used_pct: None,
+                select_window_label: None,
             }
         };
         return RightDetailModel {
@@ -963,6 +1077,7 @@ fn build_right_detail_model(
                 label: "状态".to_string(),
                 value: "已同步".to_string(),
                 alert_used_pct: None,
+                select_window_label: None,
             },
             DetailMetricRow {
                 label: "方案".to_string(),
@@ -972,6 +1087,7 @@ fn build_right_detail_model(
                     snap.plan.trim().to_string()
                 },
                 alert_used_pct: None,
+                select_window_label: None,
             },
         ],
     }
@@ -1231,23 +1347,45 @@ impl PawPanelState {
                         (selected_idx / per_page) * per_page
                     };
                     let shown_end = (page_start + per_page).min(total);
-                    let shown_cnt = (shown_end - page_start).max(1) as f32;
+                    let visible = &accounts[page_start..shown_end];
+                    let shown_cnt = visible.len().max(1) as f32;
                     let show_nav = total > per_page;
                     let nav_arrows_w = if show_nav { 48.0 * s } else { 0.0 };
                     let gaps_w = (shown_cnt - 1.0).max(0.0) * 6.0 * s;
-                    let max_tab_w = ((avail - nav_arrows_w - gaps_w) / shown_cnt).max(36.0 * s);
+                    let min_tab_w = 36.0 * s;
+                    let tab_budget = (avail - nav_arrows_w - gaps_w - 2.0 * s).max(min_tab_w * shown_cnt);
+                    let natural_widths: Vec<f32> = visible
+                        .iter()
+                        .map(|acc| {
+                            let is_sel = acc.id == accounts[selected_idx].id;
+                            let weight = if is_sel { Weight::Bold } else { Weight::Regular };
+                            let font = tfont_w(Surface::Panel, TypeRole::Body, weight, s);
+                            let text_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    acc.display_name().to_string(),
+                                    font,
+                                    skin.text_primary,
+                                )
+                                .size()
+                                .x;
+                            // 额外保留 0.5pt 余量，避免浮点舍入误触发省略号截断
+                            (text_w + 10.0 * s + 0.5).max(28.0 * s)
+                        })
+                        .collect();
+                    let tab_widths = allocate_tab_widths(&natural_widths, tab_budget, min_tab_w);
 
                     if show_nav && quota_strip_nav_btn(ui, "‹", skin, s).clicked() {
                         let prev = (selected_idx + total - 1) % total;
                         select_id = Some(accounts[prev].id.clone());
                     }
-                    for acc in &accounts[page_start..shown_end] {
+                    for (acc, &tab_max_w) in visible.iter().zip(tab_widths.iter()) {
                         let is_sel = acc.id == accounts[selected_idx].id;
                         let eff_rgb = acc.effective_rgb();
                         if account_tab_btn(
                             ui,
                             acc.display_name(),
-                            max_tab_w,
+                            tab_max_w,
                             eff_rgb,
                             is_sel,
                             skin,
@@ -1360,8 +1498,8 @@ impl PawPanelState {
             Stroke::new(1.0_f32, divider_col),
         );
 
-        let meta_left = (ring_center.x + outer_radius + 12.0 * s).min(div_x - 16.0 * s);
-        let meta_right = (div_x - 10.0 * s).max(meta_left + 12.0 * s);
+        let meta_left = (ring_center.x + outer_radius + 10.0 * s).min(div_x - 16.0 * s);
+        let meta_right = (div_x - 8.0 * s).max(meta_left + 12.0 * s);
         let right_left = (div_x + 12.0 * s).min(body_rect.right() - 24.0 * s);
         let right_right = (body_rect.right() - 2.0 * s).max(right_left + 12.0 * s);
 
@@ -1383,7 +1521,7 @@ impl PawPanelState {
                     "…",
                     "读取中",
                 );
-                paint_left_meta_block(
+                let _ = paint_left_meta_block(
                     ui,
                     Rect::from_min_max(
                         Pos2::new(meta_left, body_rect.top()),
@@ -1392,6 +1530,7 @@ impl PawPanelState {
                     acc.display_name(),
                     "",
                     "正在安全同步最新额度…",
+                    None,
                     None,
                     brand_rgb,
                     skin,
@@ -1404,15 +1543,17 @@ impl PawPanelState {
                             label: "渠道".to_string(),
                             value: acc.provider.label().to_string(),
                             alert_used_pct: None,
+                            select_window_label: None,
                         },
                         DetailMetricRow {
                             label: "状态".to_string(),
                             value: "读取中…".to_string(),
                             alert_used_pct: None,
+                            select_window_label: None,
                         },
                     ],
                 };
-                render_right_detail_column(
+                let _ = render_right_detail_column(
                     ui,
                     Rect::from_min_max(
                         Pos2::new(right_left, body_rect.top()),
@@ -1440,7 +1581,7 @@ impl PawPanelState {
                     "!",
                     "需关注",
                 );
-                paint_left_meta_block(
+                let _ = paint_left_meta_block(
                     ui,
                     Rect::from_min_max(
                         Pos2::new(meta_left, body_rect.top()),
@@ -1449,6 +1590,7 @@ impl PawPanelState {
                     acc.display_name(),
                     "",
                     err_msg,
+                    None,
                     None,
                     brand_rgb,
                     skin,
@@ -1494,8 +1636,13 @@ impl PawPanelState {
                     Some(AiAccountStatus::Stale { reason, .. }) => Some(reason.as_str()),
                     _ => None,
                 };
+                let selected_win_label = self
+                    .ai_selected_window_by_account
+                    .get(&acc.id)
+                    .map(String::as_str);
+                let primary_win = resolve_active_primary_window(&snap.windows, selected_win_label);
                 let (ring_frac, ring_used_pct, center_main, center_sub, depleted) =
-                    hero_ring_metrics(snap, acc, mode);
+                    hero_ring_metrics_for_window(primary_win, snap, acc, mode);
                 let arc_col = quota_semantic_color(ring_used_pct, brand_rgb, skin);
 
                 let ring_resp = ui
@@ -1538,8 +1685,7 @@ impl PawPanelState {
                     &center_sub,
                 );
 
-                // 中央核心元信息：主窗口标题 + 轻染套餐徽章 + 重置时间 + 可选次窗口细进度条
-                let primary_win = select_primary_window(&snap.windows);
+                // 中央核心元信息：主窗口标题 + 轻染套餐徽章 + 重置时间 + 次窗口细进度条或周额度池切换胶囊
                 let secondary_win = if snap.local_tokens.is_some() && snap.windows.len() >= 2 {
                     primary_win.and_then(|primary| {
                         snap.windows
@@ -1554,6 +1700,16 @@ impl PawPanelState {
                 } else {
                     None
                 };
+                let weekly_opts = collect_weekly_switch_options(&snap.windows);
+                let weekly_switcher = primary_win.filter(|_| weekly_opts.len() >= 2).map(|pw| {
+                    WeeklyPoolSwitcher {
+                        options: weekly_opts
+                            .iter()
+                            .map(|(w, short)| (w.label.as_str(), short.clone()))
+                            .collect(),
+                        active_window_label: pw.label.as_str(),
+                    }
+                });
 
                 let (meta_title, meta_sub) = if let Some(win) = primary_win {
                     let title = format_primary_window_title(win);
@@ -1596,7 +1752,7 @@ impl PawPanelState {
                     )
                 };
 
-                paint_left_meta_block(
+                let left_selected = paint_left_meta_block(
                     ui,
                     Rect::from_min_max(
                         Pos2::new(meta_left, body_rect.top()),
@@ -1606,14 +1762,15 @@ impl PawPanelState {
                     snap.plan.trim(),
                     &meta_sub,
                     secondary_win,
+                    weekly_switcher,
                     brand_rgb,
                     skin,
                     s,
                 );
 
-                // 右栏明细（Case A/B/C/D）
-                let detail_model = build_right_detail_model(acc, snap, mode);
-                render_right_detail_column(
+                // 右栏明细（Case A/B/C/D）；多窗口行可点击直接切入左环聚焦查看
+                let detail_model = build_right_detail_model_with_primary(acc, snap, mode, primary_win);
+                let right_selected = render_right_detail_column(
                     ui,
                     Rect::from_min_max(
                         Pos2::new(right_left, body_rect.top()),
@@ -1624,13 +1781,28 @@ impl PawPanelState {
                     skin,
                     s,
                 );
+                if let Some(next_label) = left_selected.or(right_selected) {
+                    self.ai_selected_window_by_account
+                        .insert(acc.id.clone(), next_label);
+                    ui.ctx().request_repaint();
+                }
             }
         }
     }
 }
 
 /// 统一计算大进度环的弧度占比、语义已用比、中心主数值、副标签与耗尽态。
+#[cfg(test)]
 fn hero_ring_metrics(
+    snap: &AiAccountSnapshot,
+    acc: &AiAccount,
+    mode: AiDisplayMode,
+) -> (f32, f32, String, String, bool) {
+    hero_ring_metrics_for_window(select_primary_window(&snap.windows), snap, acc, mode)
+}
+
+fn hero_ring_metrics_for_window(
+    primary_win: Option<&AiQuotaWindow>,
     snap: &AiAccountSnapshot,
     acc: &AiAccount,
     mode: AiDisplayMode,
@@ -1640,7 +1812,7 @@ fn hero_ring_metrics(
         AiDisplayMode::Used => "已用额度",
     };
 
-    if let Some(win) = select_primary_window(&snap.windows) {
+    if let Some(win) = primary_win {
         let depleted = win.remaining_pct <= 0.05;
         let used = win.used_pct();
         let shown = win.display_pct(mode).clamp(0.0, 100.0);
@@ -1704,10 +1876,16 @@ struct SecondaryWindowBar<'a> {
     used_pct: f32,
 }
 
+struct WeeklyPoolSwitcher<'a> {
+    options: Vec<(&'a str, String)>,
+    active_window_label: &'a str,
+}
+
 /// 在大圆环右侧垂直居中绘制核心窗口元信息：
-/// - 第 1 行：13.5pt Semibold 主窗口标题 + 5.5pt 间距 + 17pt 轻染套餐徽章
-/// - 第 2 行：柔和重置日程（10.8pt，向下间距 5pt）
-/// - 第 3 行（可选，多窗口且右侧展示本机 Token 时）：次级窗口迷你进度条
+/// - 第 1 行：主窗口标题 +（空间足够时）5.5pt 间距 + 17pt 轻染套餐徽章；
+/// - 第 2 行：柔和重置日程（Footnote）；
+/// - 第 3 行（可选）：优先展示次级进度条或同周期多池切换胶囊（如 `Claude/GPT` / `Gemini`）；
+///   若均无需展示且主标题放不下同行徽章，则将轻染套餐徽章排至第 3 行避免标题截断。
 #[allow(clippy::too_many_arguments)]
 fn paint_left_meta_block(
     ui: &mut egui::Ui,
@@ -1716,68 +1894,96 @@ fn paint_left_meta_block(
     plan: &str,
     subtitle: &str,
     secondary_win: Option<SecondaryWindowBar<'_>>,
+    weekly_switcher: Option<WeeklyPoolSwitcher<'_>>,
     brand_rgb: [u8; 3],
     skin: &DesktopSkinPalette,
     s: f32,
-) {
+) -> Option<String> {
+    let avail_w = bounds.width().max(24.0 * s);
+    let show_sec = secondary_win.is_some() && avail_w >= 90.0 * s;
+    let show_switcher = !show_sec
+        && weekly_switcher
+            .as_ref()
+            .is_some_and(|sw| sw.options.len() >= 2);
+    let plan_trimmed = plan.trim();
+    let has_plan = !plan_trimmed.is_empty();
+    let reserved_for_plan = if has_plan {
+        let probe = ui.painter().layout_no_wrap(
+            plan_trimmed.to_string(),
+            tfont(Surface::Panel, TypeRole::Caption, s),
+            skin.text_primary,
+        );
+        (probe.size().x + 12.0 * s).min(60.0 * s) + 5.5 * s
+    } else {
+        0.0
+    };
+    let pick_title_font = |limit_w: f32| -> (FontId, bool) {
+        for font in [
+            tfont_w(Surface::Panel, TypeRole::Headline, Weight::Bold, s),
+            tfont_w(Surface::Panel, TypeRole::Body, Weight::Bold, s),
+            tfont_w(Surface::Panel, TypeRole::Callout, Weight::Medium, s),
+        ] {
+            let probe = ui.painter().layout_no_wrap(
+                title.to_string(),
+                font.clone(),
+                skin.text_primary,
+            );
+            if probe.size().x <= limit_w {
+                return (font, true);
+            }
+        }
+        (
+            tfont_w(Surface::Panel, TypeRole::Callout, Weight::Medium, s),
+            false,
+        )
+    };
+    let max_inline_title_w = (avail_w - reserved_for_plan).max(42.0 * s);
+    let (inline_font, fits_inline) = pick_title_font(max_inline_title_w);
+    let show_inline_plan = has_plan && fits_inline;
+    let plan_on_own_row = has_plan && !show_sec && !show_switcher && !fits_inline;
+    let (title_font, max_title_w) = if show_inline_plan {
+        (inline_font, max_inline_title_w)
+    } else {
+        let (full_font, _) = pick_title_font(avail_w);
+        (full_font, avail_w)
+    };
+
     let row1_h = 18.5 * s;
-    let gap_y = 5.0 * s;
+    let has_row3 = show_sec || show_switcher || plan_on_own_row;
+    let gap_y = if has_row3 { 4.0 * s } else { 5.0 * s };
     let row2_h = 14.5 * s;
-    let show_sec = secondary_win.is_some() && bounds.width() >= 90.0 * s;
-    let sec_gap = if show_sec { 6.0 * s } else { 0.0 };
-    let sec_h = if show_sec { 13.0 * s } else { 0.0 };
-    let total_h = row1_h + gap_y + row2_h + sec_gap + sec_h;
+    let row3_gap = if show_sec {
+        6.0 * s
+    } else if show_switcher || plan_on_own_row {
+        5.0 * s
+    } else {
+        0.0
+    };
+    let row3_h = if show_sec {
+        13.0 * s
+    } else if show_switcher || plan_on_own_row {
+        17.0 * s
+    } else {
+        0.0
+    };
+    let total_h = row1_h + gap_y + row2_h + row3_gap + row3_h;
     let block_rect = Rect::from_min_size(
         Pos2::new(bounds.left(), bounds.center().y - total_h * 0.5),
-        Vec2::new(bounds.width().max(24.0 * s), total_h),
+        Vec2::new(avail_w, total_h),
     );
+
+    let mut clicked_window: Option<String> = None;
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(block_rect), |ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
 
-            // Row 1: 主标题 + 轻染套餐徽章
+            // Row 1: 主标题 +（空间足够时同行）轻染套餐徽章
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), row1_h),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 5.5 * s;
-                    let has_plan = !plan.trim().is_empty();
-                    let avail = ui.available_width();
-                    let reserved_for_plan = if has_plan {
-                        let probe = ui.painter().layout_no_wrap(
-                            plan.trim().to_string(),
-                            tfont(Surface::Panel, TypeRole::Caption, s),
-                            skin.text_primary,
-                        );
-                        (probe.size().x + 12.0 * s).min(60.0 * s) + 5.5 * s
-                    } else {
-                        0.0
-                    };
-                    let max_title_w = (avail - reserved_for_plan).max(42.0 * s);
-                    let title_font = {
-                        let base = tfont_w(Surface::Panel, TypeRole::Headline, Weight::Bold, s);
-                        let probe = ui.painter().layout_no_wrap(
-                            title.to_string(),
-                            base.clone(),
-                            skin.text_primary,
-                        );
-                        if probe.size().x <= max_title_w {
-                            base
-                        } else {
-                            let mid = tfont_w(Surface::Panel, TypeRole::Body, Weight::Bold, s);
-                            let p2 = ui.painter().layout_no_wrap(
-                                title.to_string(),
-                                mid.clone(),
-                                skin.text_primary,
-                            );
-                            if p2.size().x <= max_title_w {
-                                mid
-                            } else {
-                                tfont_w(Surface::Panel, TypeRole::Callout, Weight::Medium, s)
-                            }
-                        }
-                    };
                     let title_g = fit_label_to_px(
                         ui,
                         title,
@@ -1796,8 +2002,8 @@ fn paint_left_meta_block(
                         skin.text_primary,
                     );
 
-                    if has_plan && ui.available_width() >= 24.0 * s {
-                        paint_plan_badge(ui, plan.trim(), brand_rgb, skin, s);
+                    if show_inline_plan && ui.available_width() >= 24.0 * s {
+                        paint_plan_badge(ui, plan_trimmed, brand_rgb, skin, s);
                     }
                 },
             );
@@ -1820,11 +2026,36 @@ fn paint_left_meta_block(
                 skin.text_secondary,
             );
 
-            // Row 3 (可选): 次级窗口细进度条
+            // Row 3A: 多周额度池切换胶囊（如 Claude/GPT / Gemini）
+            if let Some(sw) = weekly_switcher.filter(|_| show_switcher) {
+                ui.add_space(row3_gap);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), row3_h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        clicked_window =
+                            paint_weekly_pool_switcher(ui, &sw, row3_h, brand_rgb, skin, s);
+                    },
+                );
+            }
+
+            // Row 3B (无切换条的长主标题场景): 轻染套餐徽章独立成行，不挤压主标题宽度
+            if plan_on_own_row {
+                ui.add_space(row3_gap);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), row3_h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        paint_plan_badge(ui, plan_trimmed, brand_rgb, skin, s);
+                    },
+                );
+            }
+
+            // Row 3C (可选): 次级窗口细进度条
             if let Some(sec) = secondary_win.filter(|_| show_sec) {
-                ui.add_space(sec_gap);
+                ui.add_space(row3_gap);
                 let (bar_row, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), sec_h),
+                    Vec2::new(ui.available_width(), row3_h),
                     Sense::hover(),
                 );
                 let painter = ui.painter();
@@ -1891,9 +2122,192 @@ fn paint_left_meta_block(
             }
         });
     });
+
+    clicked_window
 }
 
-/// 在右栏垂直居中绘制柔和 11pt 节标题 + 最多 2 行 `19pt` 行距键值明细（右对齐等宽数字）。
+/// 左栏第 3 行周额度池切换胶囊（例如 `[Claude/GPT]` `[Gemini]`）：
+/// 空间足够时并排展示全部周池，超宽时自动降级为紧凑 `‹ 池名 ›` 轮切控件，确保零溢出。
+fn paint_weekly_pool_switcher(
+    ui: &mut egui::Ui,
+    sw: &WeeklyPoolSwitcher<'_>,
+    row_h: f32,
+    brand_rgb: [u8; 3],
+    skin: &DesktopSkinPalette,
+    s: f32,
+) -> Option<String> {
+    let brand_col = Color32::from_rgb(brand_rgb[0], brand_rgb[1], brand_rgb[2]);
+    let active_bg_raw = mix_tint(
+        skin.surface,
+        brand_col,
+        if skin.is_dark { 0.26 } else { 0.15 },
+    );
+    let active_bg = Color32::from_rgb(active_bg_raw.r(), active_bg_raw.g(), active_bg_raw.b());
+    let active_fg = if skin.is_dark {
+        ensure_contrast_over(mix_tint(brand_col, Color32::WHITE, 0.28), active_bg, 4.5)
+    } else {
+        ensure_contrast_over(brand_col, active_bg, 4.5)
+    };
+
+    let pad_x = 5.5 * s;
+    let gap_x = 4.5 * s;
+    let avail = ui.available_width().max(48.0 * s);
+    let mut chip_widths = Vec::with_capacity(sw.options.len());
+    for (win_label, short) in &sw.options {
+        let active = *win_label == sw.active_window_label;
+        let font = tfont_w(
+            Surface::Panel,
+            TypeRole::Caption,
+            if active { Weight::Bold } else { Weight::Regular },
+            s,
+        );
+        let tw = ui
+            .painter()
+            .layout_no_wrap(short.clone(), font, skin.text_primary)
+            .size()
+            .x;
+        chip_widths.push(tw + pad_x * 2.0 + 0.5);
+    }
+    let total_w: f32 =
+        chip_widths.iter().sum::<f32>() + (sw.options.len().saturating_sub(1) as f32) * gap_x;
+
+    let mut picked: Option<String> = None;
+    ui.spacing_mut().item_spacing.x = gap_x;
+
+    if total_w <= avail + 0.5 {
+        for ((win_label, short), chip_w) in sw.options.iter().zip(chip_widths.into_iter()) {
+            let active = *win_label == sw.active_window_label;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, row_h), Sense::click());
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    true,
+                    active,
+                    short,
+                )
+            });
+            if ui.is_rect_visible(rect) {
+                let bg = if active {
+                    active_bg
+                } else if resp.hovered() {
+                    skin.neutral_chip_hover
+                } else {
+                    skin.neutral_chip
+                };
+                let fg = if active {
+                    active_fg
+                } else if resp.hovered() {
+                    skin.text_primary
+                } else {
+                    skin.text_secondary
+                };
+                let font = tfont_w(
+                    Surface::Panel,
+                    TypeRole::Caption,
+                    if active { Weight::Bold } else { Weight::Regular },
+                    s,
+                );
+                let g = ui.painter().layout_no_wrap(short.clone(), font, fg);
+                ui.painter().rect_filled(
+                    rect,
+                    row_h * 0.5,
+                    Color32::from_rgb(bg.r(), bg.g(), bg.b()),
+                );
+                paint_crisp_galley(
+                    ui.painter(),
+                    rect.center() - g.mesh_bounds.center().to_vec2(),
+                    g,
+                    fg,
+                );
+            }
+            if resp.clicked() {
+                picked = Some((*win_label).to_string());
+            }
+        }
+        return picked;
+    }
+
+    // 超宽降级：紧凑 `‹ 池名 ›` 轮切控件
+    let cur_idx = sw
+        .options
+        .iter()
+        .position(|(lbl, _)| *lbl == sw.active_window_label)
+        .unwrap_or(0);
+    let n = sw.options.len();
+    let btn_w = 17.0 * s;
+    let paint_arrow = |ui: &mut egui::Ui, glyph: &str, name: &str| -> bool {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, row_h), Sense::click());
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+        if ui.is_rect_visible(rect) {
+            let bg = if resp.hovered() {
+                skin.neutral_chip_hover
+            } else {
+                skin.neutral_chip
+            };
+            let fg = if resp.hovered() {
+                skin.text_primary
+            } else {
+                skin.text_secondary
+            };
+            ui.painter().rect_filled(
+                rect,
+                row_h * 0.5,
+                Color32::from_rgb(bg.r(), bg.g(), bg.b()),
+            );
+            let g = ui.painter().layout_no_wrap(
+                glyph.to_string(),
+                tfont_w(Surface::Panel, TypeRole::Caption, Weight::Bold, s),
+                fg,
+            );
+            paint_crisp_galley(
+                ui.painter(),
+                rect.center() - g.mesh_bounds.center().to_vec2(),
+                g,
+                fg,
+            );
+        }
+        resp.clicked()
+    };
+    if paint_arrow(ui, "‹", "上一个周额度池") {
+        picked = Some(sw.options[(cur_idx + n - 1) % n].0.to_string());
+    }
+    let label_max_w = (avail - btn_w * 2.0 - gap_x * 2.0 - pad_x * 2.0).max(20.0 * s);
+    let badge_txt = format!("{} {}/{}", sw.options[cur_idx].1, cur_idx + 1, n);
+    let g = fit_label_to_px(
+        ui,
+        &badge_txt,
+        tfont_w(Surface::Panel, TypeRole::Caption, Weight::Bold, s),
+        label_max_w,
+        active_fg,
+    );
+    let (pill_rect, pill_resp) =
+        ui.allocate_exact_size(Vec2::new(g.size().x + pad_x * 2.0, row_h), Sense::click());
+    let pill_resp = pill_resp.on_hover_cursor(CursorIcon::PointingHand);
+    pill_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "切换周额度池")
+    });
+    if ui.is_rect_visible(pill_rect) {
+        ui.painter().rect_filled(pill_rect, row_h * 0.5, active_bg);
+        paint_crisp_galley(
+            ui.painter(),
+            pill_rect.center() - g.mesh_bounds.center().to_vec2(),
+            g,
+            active_fg,
+        );
+    }
+    if pill_resp.clicked() && picked.is_none() {
+        picked = Some(sw.options[(cur_idx + 1) % n].0.to_string());
+    }
+    if paint_arrow(ui, "›", "下一个周额度池") && picked.is_none() {
+        picked = Some(sw.options[(cur_idx + 1) % n].0.to_string());
+    }
+    picked
+}
+
+/// 在右栏垂直居中绘制柔和节标题 + 最多 4 行键值明细（右对齐等宽数字，按行数自适应行高稳锁 86pt 卡片内）。
+/// 若用户点击了带有 `select_window_label` 的窗口明细行，返回对应窗口标签以切入左环聚焦展示。
 fn render_right_detail_column(
     ui: &mut egui::Ui,
     bounds: Rect,
@@ -1901,11 +2315,31 @@ fn render_right_detail_column(
     brand_rgb: [u8; 3],
     skin: &DesktopSkinPalette,
     s: f32,
-) {
-    let header_h = 15.0 * s;
-    let header_gap = 6.5 * s;
-    let row_h = 19.0 * s;
-    let row_cnt = model.rows.len().min(2);
+) -> Option<String> {
+    let row_cnt = model.rows.len().min(4);
+    let (header_h, header_gap, row_h, key_role, val_role) = match row_cnt {
+        0..=2 => (
+            15.0 * s,
+            6.5 * s,
+            19.0 * s,
+            TypeRole::Footnote,
+            TypeRole::Body,
+        ),
+        3 => (
+            14.0 * s,
+            4.5 * s,
+            17.5 * s,
+            TypeRole::Footnote,
+            TypeRole::Callout,
+        ),
+        _ => (
+            13.5 * s,
+            3.0 * s,
+            15.5 * s,
+            TypeRole::Caption,
+            TypeRole::Footnote,
+        ),
+    };
     let total_h = header_h
         + if row_cnt > 0 {
             header_gap + row_cnt as f32 * row_h
@@ -1916,6 +2350,8 @@ fn render_right_detail_column(
         Pos2::new(bounds.left(), bounds.center().y - total_h * 0.5),
         Vec2::new(bounds.width().max(32.0 * s), total_h),
     );
+
+    let mut clicked_window: Option<String> = None;
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(block_rect), |ui| {
         ui.vertical(|ui| {
@@ -1942,40 +2378,84 @@ fn render_right_detail_column(
                 ui.add_space(header_gap);
             }
 
-            for row in model.rows.iter().take(2) {
+            let row_w = ui.available_width().max(32.0 * s);
+            for row in model.rows.iter().take(4) {
+                let clickable = row.select_window_label.is_some();
+                let (row_rect, mut row_resp) = ui.allocate_exact_size(
+                    Vec2::new(row_w, row_h),
+                    if clickable { Sense::click() } else { Sense::hover() },
+                );
+                if clickable {
+                    row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
+                    row_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &row.label)
+                    });
+                    if row_resp.hovered() && ui.is_rect_visible(row_rect) {
+                        ui.painter().rect_filled(
+                            row_rect.expand2(Vec2::new(2.5 * s, 0.0)),
+                            4.0 * s,
+                            skin.hover_fill,
+                        );
+                    }
+                    if row_resp.clicked() {
+                        clicked_window = row.select_window_label.clone();
+                    }
+                }
                 let val_col = match row.alert_used_pct {
                     Some(used) => quota_semantic_color(used, brand_rgb, skin),
                     None => skin.text_primary,
                 };
-                split_row(
-                    ui,
-                    row_h,
-                    |ui| {
-                        let g_key = fit_single_line_galley(
-                            ui.painter(),
-                            &row.label,
-                            tfont(Surface::Panel, TypeRole::Footnote, s),
-                            skin.text_secondary,
-                            ui.available_width(),
-                        );
-                        let (kr, _) = ui.allocate_exact_size(
-                            Vec2::new(g_key.size().x, row_h),
-                            Sense::hover(),
-                        );
-                        paint_crisp_galley(
-                            ui.painter(),
-                            Pos2::new(kr.left(), kr.center().y - g_key.mesh_bounds.center().y),
-                            g_key,
-                            skin.text_secondary,
-                        );
-                    },
-                    |ui| {
-                        paint_metric_value(ui, &row.value, row_h, s, val_col);
-                    },
+                let key_col = if clickable && row_resp.hovered() {
+                    skin.text_primary
+                } else {
+                    skin.text_secondary
+                };
+                let val_max_w = (row_rect.width() * 0.45).max(28.0 * s);
+                let val_font = tfont_w(Surface::Panel, val_role, Weight::Bold, s);
+                let mut g_val = ui
+                    .painter()
+                    .layout_no_wrap(row.value.clone(), val_font, val_col);
+                if g_val.size().x > val_max_w {
+                    let fallback = tfont(Surface::Panel, TypeRole::Caption, s);
+                    g_val = fit_single_line_galley(
+                        ui.painter(),
+                        &row.value,
+                        fallback,
+                        val_col,
+                        val_max_w,
+                    );
+                }
+                let key_max_w = (row_rect.width() - g_val.size().x - 6.0 * s).max(24.0 * s);
+                let g_key = fit_single_line_galley(
+                    ui.painter(),
+                    &row.label,
+                    tfont(Surface::Panel, key_role, s),
+                    key_col,
+                    key_max_w,
+                );
+                paint_crisp_galley(
+                    ui.painter(),
+                    Pos2::new(
+                        row_rect.left(),
+                        row_rect.center().y - g_key.mesh_bounds.center().y,
+                    ),
+                    g_key,
+                    key_col,
+                );
+                paint_crisp_galley(
+                    ui.painter(),
+                    Pos2::new(
+                        row_rect.right() - g_val.size().x,
+                        row_rect.center().y - g_val.mesh_bounds.center().y,
+                    ),
+                    g_val,
+                    val_col,
                 );
             }
         });
     });
+
+    clicked_window
 }
 
 fn quota_text_line(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32) {
@@ -1990,21 +2470,37 @@ fn quota_text_line(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32) 
     paint_crisp_galley(ui.painter(), rect.min, g, color);
 }
 
-fn paint_metric_value(ui: &mut egui::Ui, val: &str, row_h: f32, s: f32, color: Color32) {
-    let max_w = ui.available_width().max(28.0);
-    let font = tfont_w(Surface::Panel, TypeRole::Body, Weight::Bold, s);
-    let mut g = ui.painter().layout_no_wrap(val.to_string(), font, color);
-    if g.size().x > max_w {
-        let fallback = tfont(Surface::Panel, TypeRole::Caption, s);
-        g = fit_single_line_galley(ui.painter(), val, fallback, color, max_w);
+/// 按注水法（water-filling）为账号页签分配最大宽度：
+/// - 若所有页签自然宽度之和不超过 `budget`，每个页签保留 100% 完整自然宽度（零截断）；
+/// - 若超出 `budget`，短页签先按自然宽度保留，剩余全部空间公平分给长页签，避免短页签白白浪费配额导致长页签误截断。
+fn allocate_tab_widths(natural: &[f32], budget: f32, min_tab_w: f32) -> Vec<f32> {
+    let n = natural.len();
+    if n == 0 {
+        return Vec::new();
     }
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(g.size().x, row_h), Sense::hover());
-    paint_crisp_galley(
-        ui.painter(),
-        Pos2::new(rect.left(), rect.center().y - g.mesh_bounds.center().y),
-        g,
-        color,
-    );
+    let total_natural: f32 = natural.iter().sum();
+    if total_natural <= budget {
+        return natural.to_vec();
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| natural[a].total_cmp(&natural[b]));
+    let mut out = vec![min_tab_w; n];
+    let mut rem_budget = budget.max(min_tab_w * n as f32);
+    let mut rem_cnt = n;
+    for (pos, &idx) in order.iter().enumerate() {
+        let fair = (rem_budget / rem_cnt as f32).max(min_tab_w);
+        if natural[idx] <= fair {
+            out[idx] = natural[idx];
+            rem_budget = (rem_budget - natural[idx]).max(0.0);
+            rem_cnt -= 1;
+        } else {
+            for &rest_idx in &order[pos..] {
+                out[rest_idx] = fair;
+            }
+            break;
+        }
+    }
+    out
 }
 
 fn paint_crisp_tag_text(ui: &mut egui::Ui, val: &str, role: TypeRole, s: f32, color: Color32) {
@@ -2923,5 +3419,344 @@ mod tests {
             collect_mesh_tex_ids(&cs.shape, &mut frame2_ids);
         }
         assert_eq!(frame2_ids, expected_ids);
+    }
+
+    #[test]
+    fn allocate_tab_widths_preserves_short_tabs_and_shares_remaining_budget() {
+        // 预算充裕时，所有页签拿到 100% 自然宽度（Antigravity CLI 绝不被均分截断）
+        let ample = allocate_tab_widths(&[46.0, 34.0, 96.0], 240.0, 36.0);
+        assert_eq!(ample, vec![46.0, 34.0, 96.0]);
+
+        // 预算紧张时，短页签保持完整，长页签平分全部剩余空间
+        let tight = allocate_tab_widths(&[46.0, 34.0, 96.0, 86.0], 220.0, 36.0);
+        assert_eq!(tight[0], 46.0);
+        assert_eq!(tight[1], 34.0);
+        assert!((tight[2] - 70.0).abs() < 0.01);
+        assert!((tight[3] - 70.0).abs() < 0.01);
+        assert!((tight.iter().sum::<f32>() - 220.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn antigravity_four_window_layout_shows_gemini_weekly_and_full_names_without_truncation() {
+        use crate::assist::ai_quota::{AiQuotaStateSnapshot, AiWalletSummary};
+        use std::collections::HashMap;
+
+        let now = Local
+            .with_ymd_and_hms(2026, 11, 30, 12, 27, 0)
+            .single()
+            .unwrap();
+        let updated = Local
+            .with_ymd_and_hms(2026, 11, 30, 12, 25, 0)
+            .single()
+            .unwrap();
+        let reset_cg = Local
+            .with_ymd_and_hms(2026, 12, 2, 16, 32, 0)
+            .single()
+            .unwrap();
+        let reset_gem_w = Local
+            .with_ymd_and_hms(2026, 12, 3, 15, 1, 0)
+            .single()
+            .unwrap();
+        let reset_gem_5h = Local
+            .with_ymd_and_hms(2026, 11, 30, 16, 36, 0)
+            .single()
+            .unwrap();
+
+        let acc_codex = AiAccount {
+            id: "local-codex".into(),
+            provider: AiProvider::Codex,
+            alias: "Codex".into(),
+            enabled: true,
+            ..AiAccount::default()
+        };
+        let acc_kiro = AiAccount {
+            id: "local-kiro".into(),
+            provider: AiProvider::Kiro,
+            alias: "Kiro".into(),
+            enabled: true,
+            ..AiAccount::default()
+        };
+        let acc_agy = AiAccount {
+            id: "local-antigravity".into(),
+            provider: AiProvider::Antigravity,
+            alias: "Antigravity CLI".into(),
+            enabled: true,
+            ..AiAccount::default()
+        };
+
+        let snap = AiAccountSnapshot {
+            plan: "CLI".into(),
+            updated_at_ts: updated.timestamp(),
+            windows: vec![
+                sample_window(
+                    "Claude/GPT 本周",
+                    Some(604_800),
+                    5.52,
+                    Some(reset_cg.timestamp()),
+                ),
+                sample_window(
+                    "Gemini 本周",
+                    Some(604_800),
+                    60.37,
+                    Some(reset_gem_w.timestamp()),
+                ),
+                sample_window(
+                    "Gemini 5 小时",
+                    Some(18_000),
+                    96.09,
+                    Some(reset_gem_5h.timestamp()),
+                ),
+                sample_window("Claude/GPT 5 小时", Some(18_000), 100.0, None),
+            ],
+            wallet: Some(AiWalletSummary {
+                currency_symbol: "✦".into(),
+                remaining: 0.0,
+                granted: None,
+                topped_up: None,
+                today_spend: None,
+                month_spend: None,
+                unlimited: false,
+            }),
+            local_tokens: None,
+        };
+
+        // 1. 数据模型：左环为 Claude/GPT 本周，右栏「窗口明细」包含其余 3 个窗口且 Gemini 本周排首位
+        let primary = select_primary_window(&snap.windows).expect("primary window");
+        assert_eq!(primary.label, "Claude/GPT 本周");
+        assert_eq!(format_primary_window_title(primary), "Claude/GPT 本周");
+
+        let detail = build_right_detail_model(&acc_agy, &snap, AiDisplayMode::Remaining);
+        assert_eq!(detail.title, "窗口明细");
+        let labels: Vec<&str> = detail.rows.iter().map(|r| r.label.as_str()).collect();
+        let vals: Vec<&str> = detail.rows.iter().map(|r| r.value.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["Gemini 本周", "Gemini 5 小时", "Claude/GPT 5 小时"]
+        );
+        assert_eq!(vals, vec!["60%", "96%", "100%"]);
+
+        // 2. 真实无头渲染校验：348pt 紧致宽与 368pt 常规宽下均无任何名称截断、越界或行重叠
+        let mut statuses = HashMap::new();
+        statuses.insert("local-antigravity".to_string(), AiAccountStatus::Live(snap));
+        let quota_snap = AiQuotaStateSnapshot {
+            statuses,
+            refreshing: false,
+            last_refresh_ts: Some(updated.timestamp()),
+        };
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts_and_theme(&ctx);
+        let weather = WeatherPairSnapshot::default();
+        let clip_svc = SafeClipboardService::start(false, || {});
+        let mut settings = Settings {
+            paw_reduce_motion: true,
+            ..Settings::default()
+        };
+        settings.ai_quota.enabled = true;
+        settings.ai_quota.selected_account_id = "local-antigravity".into();
+        settings.ai_quota.accounts = vec![acc_codex, acc_kiro, acc_agy];
+        let bag = resolve_paw_bag_summary(&settings, now, 0.0, &[], None, &[], None, true, true);
+
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    let s = t.galley.text().to_string();
+                    let tr = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    out.push((s, tr));
+                }
+                egui::epaint::Shape::Vec(children) => {
+                    for ch in children {
+                        collect_texts(ch, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for width in [348.0_f32, 368.0_f32] {
+            let tab_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 136.0));
+            let mut panel = PawPanelState::default();
+            panel.set_ai_quota_snapshot(quota_snap.clone());
+            let mut daily = DailyState::default();
+            let mut run_frame = |events: Vec<egui::Event>| -> (f32, Vec<(String, Rect)>) {
+                let mut body_h = 0.0_f32;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(tab_rect),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        set_active_drawer_scale(ctx, 1.0);
+                        set_desktop_skin(
+                            ctx,
+                            resolve_effective_desktop_skin(ctx, &settings, 12 * 60 + 27, false),
+                        );
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                let resp = ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.5, 3.0);
+                                    let body = PawPanelBodyData {
+                                        now,
+                                        settings: &settings,
+                                        daily: &mut daily,
+                                        pomo: Pomodoro::Idle,
+                                        sedentary_secs: 0.0,
+                                        weather: &weather,
+                                        clip_svc: &clip_svc,
+                                        recent_otps: &[],
+                                        media: None,
+                                        lyrics: None,
+                                        calendar: None,
+                                        bag: &bag,
+                                        unreads_count: 0,
+                                    };
+                                    let mut close_now = false;
+                                    let mut out = PawFrameOutput::default();
+                                    panel.render_tab_ai_quota(ui, &body, &mut close_now, &mut out);
+                                });
+                                body_h = resp.response.rect.height();
+                            });
+                    },
+                );
+                let mut collected = Vec::new();
+                for clipped in &output.shapes {
+                    collect_texts(&clipped.shape, &mut collected);
+                }
+                (body_h, collected)
+            };
+
+            let (body_h, collected) = run_frame(Vec::new());
+            assert!(
+                body_h <= 112.0,
+                "width={width} 时 4 窗口 Antigravity 页主体高度应 <= 112pt，实际 {body_h:.2}pt"
+            );
+
+            for (txt, tr) in &collected {
+                assert!(
+                    tab_rect.expand(4.0).contains_rect(*tr),
+                    "width={width} 下文本 {txt:?} 越界: tr={tr:?} tab={tab_rect:?}"
+                );
+                assert!(
+                    !txt.contains('…') && !txt.contains("..."),
+                    "width={width} 下文本 {txt:?} 不应被省略号截断: {collected:?}"
+                );
+            }
+            let texts: Vec<&str> = collected.iter().map(|(s, _)| s.as_str()).collect();
+            for expected in [
+                "Codex",
+                "Kiro",
+                "Antigravity CLI",
+                "12:25 更新",
+                "6",
+                "%",
+                "可用额度",
+                "Claude/GPT 本周",
+                "周三 16:32 重置",
+                "Claude/GPT",
+                "Gemini",
+                "窗口明细",
+                "Gemini 本周",
+                "60%",
+                "Gemini 5 小时",
+                "96%",
+                "Claude/GPT 5 小时",
+                "100%",
+            ] {
+                assert!(
+                    texts.contains(&expected),
+                    "width={width} 缺少完整元素 {expected:?}: {texts:?}"
+                );
+            }
+
+            // 校验右栏 3 行在垂直方向严格递增、无重叠
+            let find_rect = |items: &[(String, Rect)], needle: &str| {
+                items
+                    .iter()
+                    .find(|(s, _)| s == needle)
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| panic!("width={width} 未找到 {needle:?}"))
+            };
+            let r_gw = find_rect(&collected, "Gemini 本周");
+            let r_g5 = find_rect(&collected, "Gemini 5 小时");
+            let r_c5 = find_rect(&collected, "Claude/GPT 5 小时");
+            assert!(
+                r_gw.bottom() <= r_g5.top() + 0.5 && r_g5.bottom() <= r_c5.top() + 0.5,
+                "width={width} 右栏 3 行发生垂直重叠: gw={r_gw:?}, g5={r_g5:?}, c5={r_c5:?}"
+            );
+
+            // 3. 点击左栏「Gemini」切换胶囊 -> 左环切换为 Gemini 本周（60% + 周四 15:01 重置），右栏换入 Claude/GPT 本周（6%）
+            let gemini_chip_pt = find_rect(&collected, "Gemini").center();
+            let _ = run_frame(vec![
+                egui::Event::PointerMoved(gemini_chip_pt),
+                egui::Event::PointerButton {
+                    pos: gemini_chip_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let _ = run_frame(vec![egui::Event::PointerButton {
+                pos: gemini_chip_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            let (_, after_gemini) = run_frame(Vec::new());
+            let after_gemini_texts: Vec<&str> =
+                after_gemini.iter().map(|(s, _)| s.as_str()).collect();
+            for expected in [
+                "60",
+                "Gemini 本周",
+                "周四 15:01 重置",
+                "CLI",
+                "Claude/GPT 本周",
+                "6%",
+                "Gemini 5 小时",
+                "96%",
+                "Claude/GPT 5 小时",
+                "100%",
+            ] {
+                assert!(
+                    after_gemini_texts.contains(&expected),
+                    "width={width} 点击左栏 Gemini 后缺少 {expected:?}: {after_gemini_texts:?}"
+                );
+            }
+
+            // 4. 点击右栏「Gemini 5 小时」行 -> 左环切换为 96% + 今日 16:36 重置，右栏保留两项周额度
+            let g5_pt = find_rect(&after_gemini, "Gemini 5 小时").center();
+            let _ = run_frame(vec![
+                egui::Event::PointerMoved(g5_pt),
+                egui::Event::PointerButton {
+                    pos: g5_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let _ = run_frame(vec![egui::Event::PointerButton {
+                pos: g5_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            let (_, after_g5) = run_frame(Vec::new());
+            let after_g5_texts: Vec<&str> = after_g5.iter().map(|(s, _)| s.as_str()).collect();
+            for expected in [
+                "96",
+                "Gemini 5 小时",
+                "今日 16:36 重置",
+                "Claude/GPT 本周",
+                "6%",
+                "Gemini 本周",
+                "60%",
+            ] {
+                assert!(
+                    after_g5_texts.contains(&expected),
+                    "width={width} 点击右栏 Gemini 5 小时后缺少 {expected:?}: {after_g5_texts:?}"
+                );
+            }
+        }
     }
 }

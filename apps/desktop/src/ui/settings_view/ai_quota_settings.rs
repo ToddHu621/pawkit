@@ -1241,7 +1241,7 @@ fn format_account_row_status(acc: &AiAccount, st: Option<&AiAccountStatus>) -> S
             if !snap.plan.is_empty() {
                 parts.push(snap.plan.clone());
             }
-            for w in snap.windows.iter().take(2) {
+            for w in snap.windows.iter().take(4) {
                 parts.push(format!("{} {:.0}%", w.label, w.remaining_pct));
             }
             if let Some(wal) = &snap.wallet {
