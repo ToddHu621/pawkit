@@ -774,14 +774,17 @@ fn resolve_shell_base_color(
             solved
         };
         (tint * 255.0).round().clamp(0.0, 255.0)
-    } else if live_blur && skin.uses_backdrop_blur {
-        f32::from(skin.surface_glass.a())
-    } else if skin.surface_glass.a() == 255 {
-        255.0
-    } else if skin.is_liquid_glass {
-        228.0
+    } else if skin.uses_backdrop_blur {
+        if live_blur {
+            f32::from(skin.surface_glass.a())
+        } else if skin.is_liquid_glass {
+            228.0
+        } else {
+            fallback_a
+        }
     } else {
-        fallback_a
+        // 背景模糊关闭时忠实按主题默认不透明度（100% 实底或 45% 纯净半透）绘制
+        f32::from(skin.surface_glass.a())
     };
 
     let [mut sr, mut sg, mut sb, _] = skin.surface_glass.to_srgba_unmultiplied();

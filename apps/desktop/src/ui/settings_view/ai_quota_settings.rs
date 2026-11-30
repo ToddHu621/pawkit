@@ -936,6 +936,9 @@ impl SettingsBookUi {
                 allow_http: d.allow_http,
                 secret_slot: slot,
                 target_balance: d.target_balance.max(1) as f64,
+                selected_window_label: editing_existing
+                    .map(|a| a.selected_window_label.clone())
+                    .unwrap_or_default(),
             },
             secret,
             editing_existing.is_some(),
@@ -1195,7 +1198,7 @@ impl SettingsBookUi {
     }
 }
 
-fn commit_account_to_settings(settings: &mut Settings, acc: AiAccount, is_edit: bool) {
+fn commit_account_to_settings(settings: &mut Settings, mut acc: AiAccount, is_edit: bool) {
     if is_edit {
         if let Some(existing) = settings
             .ai_quota
@@ -1203,6 +1206,9 @@ fn commit_account_to_settings(settings: &mut Settings, acc: AiAccount, is_edit: 
             .iter_mut()
             .find(|a| a.id == acc.id)
         {
+            if acc.selected_window_label.is_empty() {
+                acc.selected_window_label = existing.selected_window_label.clone();
+            }
             *existing = acc;
         } else {
             settings.ai_quota.accounts.push(acc);

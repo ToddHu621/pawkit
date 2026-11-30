@@ -244,7 +244,12 @@ fn desktop_skin_presets_apply_mocha_night_and_island_sea_end_to_end() {
         },
     );
     let glass_skin = active_desktop_skin(&ctx);
-    assert!(glass_skin.is_liquid_glass && glass_skin.uses_backdrop_blur && !glass_skin.is_dark);
+    assert!(
+        glass_skin.is_liquid_glass
+            && !glass_skin.uses_backdrop_blur
+            && !glass_skin.is_dark
+            && glass_skin.surface_glass.a() == 115
+    );
 }
 
 #[test]
@@ -1840,7 +1845,7 @@ fn classic_black_fluid_cloud_and_all_pages_world_class_verification() {
     assert_eq!(classic.inner_rim, egui::Color32::TRANSPARENT);
 
     let fluid = DesktopSkinPalette::fluid_cloud();
-    assert!(fluid.is_fluid_cloud && fluid.uses_backdrop_blur);
+    assert!(fluid.is_fluid_cloud && !fluid.uses_backdrop_blur && fluid.surface_glass.a() == 115);
     assert_eq!(fluid.outer_border, egui::Color32::TRANSPARENT);
     assert_eq!(fluid.inner_rim, egui::Color32::TRANSPARENT);
 
@@ -2079,8 +2084,9 @@ fn classic_black_fluid_cloud_and_all_pages_world_class_verification() {
     }
     assert_eq!(panel.active_tab, PawTab::Clipboard);
 
-    // 每个分页都使用相同的流彩网格壳层。
+    // 每个分页都使用相同的流彩网格壳层（显式开启背景模糊时统一登记 Win11 实时毛玻璃区域）。
     settings.desktop_skin = DesktopSkinPreset::FluidCloud;
+    settings.desktop_skin_blur_override = Some(true);
     pawkit::ui::theme::set_live_glass_blur(&ctx, true);
     for tab in PawTab::ALL {
         panel.open_with_tab(Some(tab), PawTab::Music);

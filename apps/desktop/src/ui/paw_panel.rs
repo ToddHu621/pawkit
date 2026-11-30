@@ -287,18 +287,21 @@ pub(super) fn ai_quota_is_active(settings: &Settings) -> bool {
     settings.ai_quota.enabled && !settings.disabled_plugins.contains("ai-quota")
 }
 
+/// 返回快照中用户选定（或默认最低剩余）配额窗口对应的重置时间戳，无窗口时返回 `None`。
+pub(crate) fn ai_account_selected_reset_ts(
+    snap: &crate::assist::ai_quota::AiAccountSnapshot,
+    selected_label: Option<&str>,
+) -> Option<i64> {
+    snap.selected_or_critical_window(selected_label)
+        .and_then(|w| w.reset_at_ts)
+}
+
 /// 返回快照中剩余比例最低的配额窗口对应的重置时间戳（与 `primary_remaining_pct` 判定口径一致，无窗口时返回 `None`）。
+#[allow(dead_code)]
 pub(crate) fn ai_account_critical_reset_ts(
     snap: &crate::assist::ai_quota::AiAccountSnapshot,
 ) -> Option<i64> {
-    snap.windows
-        .iter()
-        .min_by(|a, b| {
-            a.remaining_pct
-                .clamp(0.0, 100.0)
-                .total_cmp(&b.remaining_pct.clamp(0.0, 100.0))
-        })
-        .and_then(|w| w.reset_at_ts)
+    ai_account_selected_reset_ts(snap, None)
 }
 
 /// 判断低额度确认时记录的窗口重置时间戳与当前快照是否已跨入新周期（10 分钟容差吸收 `now_ts + reset_after_seconds` 抖动）。
@@ -1012,8 +1015,9 @@ impl PawPanelState {
             else {
                 continue;
             };
+            let sel_lbl = self.effective_ai_selected_window(acc);
             let Some(rem_pct) = acc_snap
-                .primary_remaining_pct(acc.target_balance)
+                .selected_remaining_pct(acc.target_balance, sel_lbl)
                 .map(|p| p.clamp(0.0, 100.0))
             else {
                 continue;
@@ -1021,7 +1025,7 @@ impl PawPanelState {
             if rem_pct >= thresh + 5.0 {
                 to_remove.push(acc.id.clone());
             } else if rem_pct <= thresh {
-                let cur_reset_ts = ai_account_critical_reset_ts(acc_snap);
+                let cur_reset_ts = ai_account_selected_reset_ts(acc_snap, sel_lbl);
                 if self.ai_low_quota_acked.contains_key(&acc.id)
                     && !self.is_ai_low_quota_acked(&acc.id, cur_reset_ts)
                 {
@@ -1032,6 +1036,20 @@ impl PawPanelState {
         for id in to_remove {
             self.ai_low_quota_acked.remove(&id);
         }
+    }
+
+    pub(super) fn effective_ai_selected_window<'a>(
+        &'a self,
+        acc: &'a crate::assist::ai_quota::AiAccount,
+    ) -> Option<&'a str> {
+        self.ai_selected_window_by_account
+            .get(&acc.id)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let persisted = acc.selected_window_label.trim();
+                (!persisted.is_empty()).then_some(persisted)
+            })
     }
 
     pub(crate) fn acknowledge_active_ai_low_quota(&mut self, settings: &Settings) {
@@ -1055,15 +1073,16 @@ impl PawPanelState {
         else {
             return;
         };
+        let sel_lbl = self.effective_ai_selected_window(acc);
         let Some(rem_pct) = acc_snap
-            .primary_remaining_pct(acc.target_balance)
+            .selected_remaining_pct(acc.target_balance, sel_lbl)
             .map(|p| p.clamp(0.0, 100.0))
         else {
             return;
         };
         if rem_pct <= settings.ai_quota.low_quota_threshold_pct as f32 {
             self.ai_low_quota_acked
-                .insert(acc.id.clone(), ai_account_critical_reset_ts(acc_snap));
+                .insert(acc.id.clone(), ai_account_selected_reset_ts(acc_snap, sel_lbl));
         }
     }
 

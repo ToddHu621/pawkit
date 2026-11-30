@@ -3163,18 +3163,19 @@ pub(crate) fn dock_active_pill_style(
 /// - 深色实时毛玻璃主题（流光幻彩 / 深空磨砂等）按叠在纯白窗口上的最差合成底色做对比度保底；
 /// - 浅色实时毛玻璃主题（液态玻璃 / 晴雪磨砂等）按叠在纯黑壁纸上的最差合成底色做对比度保底。
 pub(crate) fn dock_idle_icon_ink(skin: &crate::ui::theme::DesktopSkinPalette) -> Color32 {
+    let translucent = skin.uses_backdrop_blur || skin.surface_glass.a() < 245;
     if skin.is_dark {
-        if skin.uses_backdrop_blur {
-            let alpha = (f32::from(skin.surface_glass.a()) / 255.0).clamp(0.55, 0.90);
+        if translucent {
+            let alpha = (f32::from(skin.surface_glass.a()) / 255.0).clamp(0.68, 0.90);
             let worst_bright_backdrop =
-                mix_rgb(Color32::WHITE, skin.surface, (alpha * 0.90).min(0.76));
+                mix_rgb(Color32::WHITE, skin.surface, (alpha * 0.90).clamp(0.66, 0.76));
             let lifted = mix_rgb(skin.text_secondary, skin.text_primary, 0.52);
             ensure_contrast_over(lifted, worst_bright_backdrop, 3.8)
         } else {
             ensure_contrast_over(skin.text_secondary, skin.surface, 5.5)
         }
-    } else if skin.uses_backdrop_blur {
-        let alpha = (f32::from(skin.surface_glass.a()) / 255.0).clamp(0.55, 0.92);
+    } else if translucent {
+        let alpha = (f32::from(skin.surface_glass.a()) / 255.0).clamp(0.62, 0.92);
         let worst_dark_backdrop = mix_rgb(Color32::BLACK, skin.surface, alpha);
         ensure_contrast_over(skin.text_secondary, worst_dark_backdrop, 4.5)
     } else {

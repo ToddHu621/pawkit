@@ -343,6 +343,10 @@ pub enum StageCommand {
     RefreshAiQuota,
     DiscoverAiQuotaAccounts,
     SelectAiQuotaAccount(String),
+    SelectAiQuotaWindow {
+        account_id: String,
+        window_label: String,
+    },
     ToggleAiQuotaDisplayMode,
     SeedAiQuotaVerified(
         crate::assist::ai_quota::AiAccount,

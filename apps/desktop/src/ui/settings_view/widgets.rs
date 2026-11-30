@@ -2880,6 +2880,8 @@ pub(super) fn render_overview_theme_swatches(
                 if resp.clicked() && !selected {
                     settings.desktop_skin = preset;
                     settings.custom_theme_pack_id = None;
+                    settings.desktop_skin_opacity_pct = None;
+                    settings.desktop_skin_blur_override = None;
                     flags.extra_commands.push(StageCommand::SelectThemePack(None));
                     flags.theme_pack_changed = true;
                     flags.settings_changed = true;
@@ -3308,7 +3310,12 @@ fn build_preview_capsule_model<'a>(
                     .statuses
                     .get(&acc.id)
                     .and_then(|st| st.snapshot())
-                    .and_then(|snap| snap.primary_remaining_pct(acc.target_balance))
+                    .and_then(|snap| {
+                        snap.selected_remaining_pct(
+                            acc.target_balance,
+                            Some(acc.selected_window_label.as_str()),
+                        )
+                    })
                     .map(|p| p.clamp(0.0, 100.0));
                 if let Some(rem_pct) = live_rem {
                     let used_pct = (100.0 - rem_pct).clamp(0.0, 100.0);
@@ -3734,7 +3741,7 @@ pub(super) fn render_overview_desktop_preview(
         } else if skin.is_fluid_cloud {
             let mut fc = crate::ui::island_paint::FluidCloud::new();
             fc.set_opacity_override(
-                skin.custom_opacity
+                (skin.custom_opacity || !skin.uses_backdrop_blur)
                     .then(|| f32::from(skin.surface_glass.a()) / 255.0),
             );
             p.add(fc.build_shaded_shell_mesh(cap, cap_h * 0.5, 0.0, 1.0, ppp));
@@ -4089,7 +4096,7 @@ pub(super) fn render_overview_desktop_preview(
             if skin.is_fluid_cloud {
                 let mut fc = crate::ui::island_paint::FluidCloud::new();
                 fc.set_opacity_override(
-                    skin.custom_opacity
+                    (skin.custom_opacity || !skin.uses_backdrop_blur)
                         .then(|| f32::from(skin.surface_glass.a()) / 255.0),
                 );
                 p.add(fc.build_shaded_shell_mesh(pill, 9.0, 0.0, 1.0, ppp));

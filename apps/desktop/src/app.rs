@@ -2096,11 +2096,7 @@ impl CompanionApp {
                 }
                 continue;
             }
-            let Some(critical_win) = snap.windows.iter().min_by(|a, b| {
-                a.remaining_pct
-                    .clamp(0.0, 100.0)
-                    .total_cmp(&b.remaining_pct.clamp(0.0, 100.0))
-            }) else {
+            let Some(critical_win) = snap.selected_or_critical_window(Some(&acc.selected_window_label)) else {
                 continue;
             };
             let rem_pct = critical_win.remaining_pct.clamp(0.0, 100.0);
@@ -3112,6 +3108,24 @@ impl CompanionApp {
                 if self.settings.ai_quota.selected_account_id != account_id {
                     self.settings.ai_quota.selected_account_id = account_id;
                     self.queue_settings_save();
+                }
+            }
+            StageCommand::SelectAiQuotaWindow {
+                account_id,
+                window_label,
+            } => {
+                if let Some(acc) = self
+                    .settings
+                    .ai_quota
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.id == account_id)
+                {
+                    if acc.selected_window_label != window_label {
+                        acc.selected_window_label = window_label;
+                        self.warned_low_ai_accounts.remove(&account_id);
+                        self.queue_settings_save();
+                    }
                 }
             }
             StageCommand::ToggleAiQuotaDisplayMode => {

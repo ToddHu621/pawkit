@@ -1233,7 +1233,7 @@ impl PawPanelState {
                         fc.set_seek(None, 0.0);
                     }
                     fc.set_opacity_override(
-                        skin.custom_opacity
+                        (skin.custom_opacity || !skin.uses_backdrop_blur)
                             .then(|| f32::from(skin.surface_glass.a()) / 255.0),
                     );
                     fc.advance(now_time, dt);

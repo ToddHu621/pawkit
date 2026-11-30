@@ -24,8 +24,8 @@ mod skin_tests {
                     "{:?} text_primary 对比度不足",
                     preset
                 );
-                let over_dark_wallpaper =
-                    mix_rgb(Color32::BLACK, pal.surface, f32::from(pal.surface_glass.a()) / 255.0);
+                let effective_glass_a = (f32::from(pal.surface_glass.a()) / 255.0).max(162.0 / 255.0);
+                let over_dark_wallpaper = mix_rgb(Color32::BLACK, pal.surface, effective_glass_a);
                 for background in [pal.surface, pal.stage_card, pal.segmented_well, pal.selected_pill] {
                     for ink in [
                         pal.text_secondary,
@@ -90,6 +90,63 @@ mod skin_tests {
     }
 
     #[test]
+    fn default_skin_opacities_blur_off_and_luma_adapt_on_match_spec() {
+        let defaults = crate::config::Settings::default();
+        assert!(defaults.backdrop_luma_adapt, "毛玻璃亮度自适应必须默认打开");
+        assert_eq!(defaults.desktop_skin_blur_override, None);
+        assert_eq!(defaults.desktop_skin_opacity_pct, None);
+
+        // 第 1(极夜纯黑)、2(奶油暖白)、6(初樱柔粉) 初始背景不透明度为 100% (alpha=255)
+        for solid in [
+            DesktopSkinPreset::ClassicBlack,
+            DesktopSkinPreset::WarmPorcelain,
+            DesktopSkinPreset::SakuraMist,
+        ] {
+            let pal = DesktopSkinPalette::resolve(solid, 12 * 60, false);
+            assert_eq!(pal.surface_glass.a(), 255, "{solid:?} 初始不透明度应为 100%");
+            assert!(!pal.uses_backdrop_blur, "{solid:?} 背景模糊应默认关闭");
+        }
+
+        // 第 3(晴雪磨砂)、4(深空磨砂)、5(流光幻彩)、7(液态玻璃) 初始背景不透明度为最低 45% (alpha=115)
+        for translucent in [
+            DesktopSkinPreset::MistMica,
+            DesktopSkinPreset::MochaNight,
+            DesktopSkinPreset::FluidCloud,
+            DesktopSkinPreset::LiquidGlass,
+        ] {
+            let pal = DesktopSkinPalette::resolve(translucent, 12 * 60, false);
+            assert_eq!(pal.surface_glass.a(), 115, "{translucent:?} 初始不透明度应为最低 45%");
+            assert!(!pal.uses_backdrop_blur, "{translucent:?} 背景模糊应默认关闭");
+        }
+
+        // 全部 8 款内置皮肤默认均关闭背景模糊
+        for preset in DesktopSkinPreset::ALL {
+            for (m, sys_dark) in [(8 * 60, false), (12 * 60, false), (22 * 60, true)] {
+                let pal = DesktopSkinPalette::resolve(preset, m, sys_dark);
+                assert!(!pal.uses_backdrop_blur, "{preset:?} 在 ({m}, {sys_dark}) 下应默认关闭背景模糊");
+            }
+        }
+
+        // 关闭背景模糊时，45% 半透皮肤应忠实按 45% (alpha=115) 绘制，不得被 fallback 拉回实底
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 140.0));
+        set_live_glass_blur(&ctx, true);
+        for translucent in [
+            DesktopSkinPalette::mist_mica(),
+            DesktopSkinPalette::mocha_night(),
+            DesktopSkinPalette::liquid_glass(),
+        ] {
+            begin_glass_blur_frame(&ctx);
+            let shapes = build_live_liquid_glass_shell_shapes(&ctx, rect, 18.0, &translucent, 1.0, 1.0);
+            let egui::Shape::Rect(base) = &shapes[0] else {
+                panic!("首层应为圆角矩形底色");
+            };
+            assert_eq!(base.fill.a(), 115, "关闭模糊时半透皮肤应保持默认 45% 透明度");
+            assert!(take_glass_blur_pieces(&ctx).is_empty(), "关闭模糊时不得登记 DWM 模糊区域");
+        }
+    }
+
+    #[test]
     fn classic_black_and_fluid_cloud_have_zero_outer_stroke_and_expected_blur() {
         let classic = DesktopSkinPalette::classic_black();
         assert!(classic.is_borderless_black && classic.is_dark && !classic.uses_backdrop_blur);
@@ -98,7 +155,8 @@ mod skin_tests {
         assert_eq!(classic.inner_rim, Color32::TRANSPARENT);
 
         let fluid = DesktopSkinPalette::fluid_cloud();
-        assert!(fluid.is_fluid_cloud && fluid.is_dark && fluid.uses_backdrop_blur);
+        assert!(fluid.is_fluid_cloud && fluid.is_dark && !fluid.uses_backdrop_blur);
+        assert_eq!(fluid.surface_glass.a(), 115);
         assert_eq!(fluid.outer_border, Color32::TRANSPARENT);
         assert_eq!(fluid.inner_rim, Color32::TRANSPARENT);
         for neutral in [
@@ -125,10 +183,13 @@ mod skin_tests {
         assert_eq!(classic_shapes.len(), 1, "无界纯黑不得生成外圈描边");
         assert!(take_glass_blur_pieces(&ctx).is_empty(), "纯黑皮肤不得触发 DWM 模糊登记");
 
+        // 手动开启背景模糊后，流彩云境应正常登记 Win11 实时毛玻璃模糊区域
+        let mut fluid_blurred = fluid;
+        fluid_blurred.apply_user_surface_overrides(None, Some(true));
         begin_glass_blur_frame(&ctx);
-        let fluid_shapes = build_live_liquid_glass_shell_shapes(&ctx, rect, 33.0, &fluid, 1.0, 1.0);
+        let fluid_shapes = build_live_liquid_glass_shell_shapes(&ctx, rect, 33.0, &fluid_blurred, 1.0, 1.0);
         assert_eq!(fluid_shapes.len(), 1, "流彩云境不得生成外圈描边");
-        assert_eq!(take_glass_blur_pieces(&ctx).len(), 1, "流彩云境应登记 Win11 实时毛玻璃模糊区域");
+        assert_eq!(take_glass_blur_pieces(&ctx).len(), 1, "开启模糊后流彩云境应登记 Win11 实时毛玻璃模糊区域");
     }
 
     #[test]
@@ -220,12 +281,14 @@ mod skin_tests {
 
     #[test]
     fn dark_and_frosted_shells_support_live_acrylic_and_crisp_fallback() {
-        for skin in [
+        for mut skin in [
             DesktopSkinPalette::mocha_night(),
             DesktopSkinPalette::mist_mica(),
         ] {
             assert_ne!(skin.surface, Color32::BLACK);
-            assert!(skin.surface_glass.a() < 245 && skin.surface_glass.a() >= 220);
+            assert_eq!(skin.surface_glass.a(), 115);
+            assert!(!skin.uses_backdrop_blur);
+            skin.apply_user_surface_overrides(None, Some(true));
 
             let ctx = egui::Context::default();
             let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(330.0, 170.0));
@@ -243,13 +306,16 @@ mod skin_tests {
             let egui::Shape::Rect(base) = &solid_shapes[0] else {
                 panic!("首层应为圆角矩形底色");
             };
-            assert!(base.fill.a() >= 245, "无模糊回退环境应自动收实底色保证文字锐利");
+            assert!(base.fill.a() >= 245, "开启模糊但在无模糊回退环境应自动收实底色保证文字锐利");
             let _ = take_glass_blur_pieces(&ctx);
         }
 
         // iOS 26 液态玻璃紧凑胶囊：均匀水晶透底 + 极淡暗色外分界 + 非对称菲涅尔折光边（左上强、右下柔、两侧极轻），
         // 杜绝粗白分割外圈与上下双色填充断层；并验证动态光标追光与 0% 静息收敛。
-        let lg = DesktopSkinPalette::liquid_glass();
+        let mut lg = DesktopSkinPalette::liquid_glass();
+        assert_eq!(lg.surface_glass.a(), 115);
+        assert!(!lg.uses_backdrop_blur);
+        lg.apply_user_surface_overrides(None, Some(true));
         let ctx = egui::Context::default();
         let cap_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 33.0));
         set_live_glass_blur(&ctx, true);

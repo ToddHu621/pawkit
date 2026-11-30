@@ -1636,10 +1636,7 @@ impl PawPanelState {
                     Some(AiAccountStatus::Stale { reason, .. }) => Some(reason.as_str()),
                     _ => None,
                 };
-                let selected_win_label = self
-                    .ai_selected_window_by_account
-                    .get(&acc.id)
-                    .map(String::as_str);
+                let selected_win_label = self.effective_ai_selected_window(acc);
                 let primary_win = resolve_active_primary_window(&snap.windows, selected_win_label);
                 let (ring_frac, ring_used_pct, center_main, center_sub, depleted) =
                     hero_ring_metrics_for_window(primary_win, snap, acc, mode);
@@ -1783,7 +1780,11 @@ impl PawPanelState {
                 );
                 if let Some(next_label) = left_selected.or(right_selected) {
                     self.ai_selected_window_by_account
-                        .insert(acc.id.clone(), next_label);
+                        .insert(acc.id.clone(), next_label.clone());
+                    out.commands.push(StageCommand::SelectAiQuotaWindow {
+                        account_id: acc.id.clone(),
+                        window_label: next_label,
+                    });
                     ui.ctx().request_repaint();
                 }
             }
@@ -3578,56 +3579,64 @@ mod tests {
             let mut panel = PawPanelState::default();
             panel.set_ai_quota_snapshot(quota_snap.clone());
             let mut daily = DailyState::default();
-            let mut run_frame = |events: Vec<egui::Event>| -> (f32, Vec<(String, Rect)>) {
-                let mut body_h = 0.0_f32;
-                let output = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(tab_rect),
-                        events,
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        set_active_drawer_scale(ctx, 1.0);
-                        set_desktop_skin(
-                            ctx,
-                            resolve_effective_desktop_skin(ctx, &settings, 12 * 60 + 27, false),
-                        );
-                        egui::CentralPanel::default()
-                            .frame(egui::Frame::NONE)
-                            .show(ctx, |ui| {
-                                let resp = ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(4.5, 3.0);
-                                    let body = PawPanelBodyData {
-                                        now,
-                                        settings: &settings,
-                                        daily: &mut daily,
-                                        pomo: Pomodoro::Idle,
-                                        sedentary_secs: 0.0,
-                                        weather: &weather,
-                                        clip_svc: &clip_svc,
-                                        recent_otps: &[],
-                                        media: None,
-                                        lyrics: None,
-                                        calendar: None,
-                                        bag: &bag,
-                                        unreads_count: 0,
-                                    };
-                                    let mut close_now = false;
-                                    let mut out = PawFrameOutput::default();
-                                    panel.render_tab_ai_quota(ui, &body, &mut close_now, &mut out);
+            let mut run_frame =
+                |events: Vec<egui::Event>| -> (f32, Vec<(String, Rect)>, Vec<StageCommand>) {
+                    let mut body_h = 0.0_f32;
+                    let mut cmds = Vec::new();
+                    let output = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(tab_rect),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            set_active_drawer_scale(ctx, 1.0);
+                            set_desktop_skin(
+                                ctx,
+                                resolve_effective_desktop_skin(ctx, &settings, 12 * 60 + 27, false),
+                            );
+                            egui::CentralPanel::default()
+                                .frame(egui::Frame::NONE)
+                                .show(ctx, |ui| {
+                                    let resp = ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(4.5, 3.0);
+                                        let body = PawPanelBodyData {
+                                            now,
+                                            settings: &settings,
+                                            daily: &mut daily,
+                                            pomo: Pomodoro::Idle,
+                                            sedentary_secs: 0.0,
+                                            weather: &weather,
+                                            clip_svc: &clip_svc,
+                                            recent_otps: &[],
+                                            media: None,
+                                            lyrics: None,
+                                            calendar: None,
+                                            bag: &bag,
+                                            unreads_count: 0,
+                                        };
+                                        let mut close_now = false;
+                                        let mut out = PawFrameOutput::default();
+                                        panel.render_tab_ai_quota(
+                                            ui,
+                                            &body,
+                                            &mut close_now,
+                                            &mut out,
+                                        );
+                                        cmds.extend(out.commands);
+                                    });
+                                    body_h = resp.response.rect.height();
                                 });
-                                body_h = resp.response.rect.height();
-                            });
-                    },
-                );
-                let mut collected = Vec::new();
-                for clipped in &output.shapes {
-                    collect_texts(&clipped.shape, &mut collected);
-                }
-                (body_h, collected)
-            };
+                        },
+                    );
+                    let mut collected = Vec::new();
+                    for clipped in &output.shapes {
+                        collect_texts(&clipped.shape, &mut collected);
+                    }
+                    (body_h, collected, cmds)
+                };
 
-            let (body_h, collected) = run_frame(Vec::new());
+            let (body_h, collected, _) = run_frame(Vec::new());
             assert!(
                 body_h <= 112.0,
                 "width={width} 时 4 窗口 Antigravity 页主体高度应 <= 112pt，实际 {body_h:.2}pt"
@@ -3697,13 +3706,21 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 },
             ]);
-            let _ = run_frame(vec![egui::Event::PointerButton {
+            let (_, _, release_cmds) = run_frame(vec![egui::Event::PointerButton {
                 pos: gemini_chip_pt,
                 button: egui::PointerButton::Primary,
                 pressed: false,
                 modifiers: egui::Modifiers::NONE,
             }]);
-            let (_, after_gemini) = run_frame(Vec::new());
+            assert!(
+                release_cmds.iter().any(|c| matches!(
+                    c,
+                    StageCommand::SelectAiQuotaWindow { account_id, window_label }
+                        if account_id == "local-antigravity" && window_label == "Gemini 本周"
+                )),
+                "width={width} 点击左栏 Gemini 胶囊应发出持久化命令 SelectAiQuotaWindow: {release_cmds:?}"
+            );
+            let (_, after_gemini, _) = run_frame(Vec::new());
             let after_gemini_texts: Vec<&str> =
                 after_gemini.iter().map(|(s, _)| s.as_str()).collect();
             for expected in [
@@ -3741,7 +3758,7 @@ mod tests {
                 pressed: false,
                 modifiers: egui::Modifiers::NONE,
             }]);
-            let (_, after_g5) = run_frame(Vec::new());
+            let (_, after_g5, _) = run_frame(Vec::new());
             let after_g5_texts: Vec<&str> = after_g5.iter().map(|(s, _)| s.as_str()).collect();
             for expected in [
                 "96",

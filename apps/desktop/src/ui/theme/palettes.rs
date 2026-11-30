@@ -569,7 +569,7 @@ impl DesktopSkinPalette {
         }
     }
 
-    /// 流彩云境：无外框中性微灰雾底 + Win11 实时毛玻璃模糊 + 封面主色流光 + 光标散光与进度彗尾。
+    /// 流彩云境：无外框中性微灰雾底（默认最低 45% 半透、关闭背景模糊）+ 封面主色流光 + 光标散光与进度彗尾。
     pub fn fluid_cloud() -> Self {
         let mut skin = Self::from_dark_ladder(
             0x16171A, // segmented_well (spread 4)
@@ -588,15 +588,15 @@ impl DesktopSkinPalette {
             178,
         );
         skin.is_fluid_cloud = true;
-        skin.uses_backdrop_blur = true;
-        skin.surface_glass = Self::tint(Self::rgb(0x22242A), 178);
+        skin.uses_backdrop_blur = false;
+        skin.surface_glass = Self::tint(Self::rgb(0x22242A), 115);
         skin.outer_border = Color32::TRANSPARENT;
         skin.inner_rim = Color32::TRANSPARENT;
         skin.slim_bar_border = Color32::TRANSPARENT;
         skin
     }
 
-    /// 暖瓷奶霜：暖象牙棉纸 `#FFF3E4` -> 深焙可可墨 `#2E2016` 单轴同源阶梯。
+    /// 暖瓷奶霜：暖象牙棉纸 `#FFF3E4` -> 深焙可可墨 `#2E2016` 单轴同源阶梯（默认 100% 不透明、关闭背景模糊）。
     pub fn warm_porcelain() -> Self {
         Self::from_paper_ink_light(PaperInkSpec {
             paper: 0xFFF3E4,
@@ -608,18 +608,21 @@ impl DesktopSkinPalette {
         })
     }
 
-    /// 雪雾透璃：纯净无色差浅色冰白 `#F8F8FA` -> 深炭墨 `#16161A`。
+    /// 雪雾透璃：纯净无色差浅色冰白 `#F8F8FA` -> 深炭墨 `#16161A`（默认最低 45% 半透、关闭背景模糊）。
     pub fn mist_mica() -> Self {
         let mut skin = Self::from_paper_ink_light(PaperInkSpec {
             paper: 0xF8F8FA,
             ink: 0x16161A,
             accent: 0x0A70E6,
             button_fill: 0x0A70E6,
-            glass_alpha: 224,
+            glass_alpha: 162,
             frosted_white_pill: true,
         });
         skin.is_frosted = true;
-        skin.uses_backdrop_blur = true;
+        skin.uses_backdrop_blur = false;
+        skin.surface_glass = Self::tint(skin.surface, 115);
+        // 半透叠深黑壁纸时维持深墨正文对比度 >= 7.0
+        skin.text_primary = Color32::from_rgb(10, 12, 16);
         skin.inner_rim = Self::rgb(0xFFFFFF);
         skin
     }
@@ -638,7 +641,7 @@ impl DesktopSkinPalette {
         skin
     }
 
-    /// 夜幕暗璃：深空灰烟熏透璃 `#1C1C1E` + 提亮次要灰字 `#C4C4CE` + 晴空蓝 `#3EACFA`。
+    /// 夜幕暗璃：深空灰烟熏透璃 `#1C1C1E` + 提亮次要灰字 `#C4C4CE` + 晴空蓝 `#3EACFA`（默认最低 45% 半透、关闭背景模糊）。
     pub fn mocha_night() -> Self {
         let mut skin = Self::from_dark_ladder(
             0x141416, // segmented_well
@@ -656,23 +659,24 @@ impl DesktopSkinPalette {
             0x2563EB, // primary_button_fill
             232,
         );
-        skin.uses_backdrop_blur = true;
+        skin.uses_backdrop_blur = false;
+        skin.surface_glass = Self::tint(skin.surface, 115);
         skin
     }
 
-    /// 绯樱轻雾：浅绯樱纸 `#FDF2F5` -> 梅红雅墨 `#2A1820` 单轴同源阶梯 + 绯梅点睛 `#C43B6A`。
+    /// 绯樱轻雾：浅绯樱纸 `#FDF2F5` -> 梅红雅墨 `#2A1820` 单轴同源阶梯 + 绯梅点睛 `#C43B6A`（默认 100% 不透明、关闭背景模糊）。
     pub fn sakura_mist() -> Self {
         Self::from_paper_ink_light(PaperInkSpec {
             paper: 0xFDF2F5,
             ink: 0x2A1820,
             accent: 0xC43B6A,
             button_fill: 0xC43B6A,
-            glass_alpha: 244,
+            glass_alpha: 255,
             frosted_white_pill: true,
         })
     }
 
-    /// 液态玻璃：iOS 26 通透液态玻璃（清透冰晶纸 `#F5F8FD` -> 深曜石墨 `#111622` + 实景毛玻璃模糊 + 非对称棱镜高光边 + 动态光标折光）。
+    /// 液态玻璃：iOS 26 通透液态玻璃（清透冰晶纸 `#F5F8FD` -> 深曜石墨 `#111622` + 默认最低 45% 半透、关闭背景模糊 + 非对称棱镜高光边 + 动态光标折光）。
     pub fn liquid_glass() -> Self {
         let mut skin = Self::from_paper_ink_light(PaperInkSpec {
             paper: 0xF5F8FD,
@@ -682,11 +686,12 @@ impl DesktopSkinPalette {
             glass_alpha: 162,
             frosted_white_pill: true,
         });
-        skin.uses_backdrop_blur = true;
+        skin.uses_backdrop_blur = false;
+        skin.surface_glass = Self::tint(skin.surface, 115);
         skin.is_frosted = true;
         skin.is_liquid_glass = true;
         skin.is_coastal = false;
-        // 确保在 glass_alpha = 162 叠透深黑壁纸的 over_dark_wallpaper 下正文仍严格 >= 7.0
+        // 确保在半透叠深黑壁纸下正文仍严格 >= 7.0
         skin.text_primary = Color32::from_rgb(9, 13, 22);
         skin.outer_border = Color32::from_rgba_unmultiplied(255, 255, 255, 212);
         skin.inner_rim = Color32::from_rgba_unmultiplied(255, 255, 255, 240);

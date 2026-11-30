@@ -446,6 +446,8 @@ pub struct AiAccount {
     pub allow_http: bool,
     pub secret_slot: String,
     pub target_balance: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub selected_window_label: String,
 }
 
 impl Default for AiAccount {
@@ -462,6 +464,7 @@ impl Default for AiAccount {
             allow_http: false,
             secret_slot: String::new(),
             target_balance: 100.0,
+            selected_window_label: String::new(),
         }
     }
 }
@@ -611,6 +614,37 @@ pub struct AiAccountSnapshot {
 }
 
 impl AiAccountSnapshot {
+    /// 按用户在额度页主动选中的窗口标签（如 `"Gemini 本周"`）优先解析目标窗口；
+    /// 未指定或目标窗口已失效时回落为剩余比例最低的关键窗口。
+    pub fn selected_or_critical_window(
+        &self,
+        selected_label: Option<&str>,
+    ) -> Option<&AiQuotaWindow> {
+        if let Some(sel) = selected_label.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(found) = self.windows.iter().find(|w| w.label == sel) {
+                return Some(found);
+            }
+        }
+        self.windows.iter().min_by(|a, b| {
+            a.remaining_pct
+                .clamp(0.0, 100.0)
+                .total_cmp(&b.remaining_pct.clamp(0.0, 100.0))
+        })
+    }
+
+    /// 按用户在额度页主动选中的窗口优先计算顶部胶囊与预警展示的剩余百分比；
+    /// 未指定时回落为 [`Self::primary_remaining_pct`]。
+    pub fn selected_remaining_pct(
+        &self,
+        target_balance: f64,
+        selected_label: Option<&str>,
+    ) -> Option<f32> {
+        if let Some(win) = self.selected_or_critical_window(selected_label) {
+            return Some(win.remaining_pct.clamp(0.0, 100.0));
+        }
+        self.primary_remaining_pct(target_balance)
+    }
+
     /// 计算核心剩余百分比（仅对具备真实额度窗口的账号做低额度自动提醒判断；纯钱包仅用于视觉环折算）。
     pub fn primary_remaining_pct(&self, target_balance: f64) -> Option<f32> {
         if !self.windows.is_empty() {

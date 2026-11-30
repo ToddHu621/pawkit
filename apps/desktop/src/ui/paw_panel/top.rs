@@ -28,6 +28,7 @@ struct CapsuleExtras<'a> {
     sys_bat: Option<(u8, bool)>,
     ai_quota_snapshot: Option<&'a crate::assist::ai_quota::AiQuotaStateSnapshot>,
     ai_low_quota_acked: Option<&'a std::collections::HashMap<String, Option<i64>>>,
+    ai_selected_windows: Option<&'a std::collections::HashMap<String, String>>,
     ai_sessions_snapshot: Option<&'a crate::assist::ai_sessions::AgentSessionSnapshot>,
     ai_session_completed_acked: Option<&'a std::collections::HashMap<String, i64>>,
     stock_snapshot: Option<&'a StockStateSnapshot>,
@@ -864,6 +865,7 @@ fn capsule_ai_quota_rings(
     settings: &Settings,
     snap: Option<&crate::assist::ai_quota::AiQuotaStateSnapshot>,
     acked: Option<&std::collections::HashMap<String, Option<i64>>>,
+    selected_windows: Option<&std::collections::HashMap<String, String>>,
     skin: &DesktopSkinPalette,
 ) -> Vec<CapsuleAiQuotaRing> {
     let thresh = settings.ai_quota.low_quota_threshold_pct as f32;
@@ -873,11 +875,20 @@ fn capsule_ai_quota_rings(
             let acc_snap = snap
                 .and_then(|s| s.statuses.get(&acc.id))
                 .and_then(|st| st.snapshot());
+            let sel_lbl = selected_windows
+                .and_then(|m| m.get(&acc.id))
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    let persisted = acc.selected_window_label.trim();
+                    (!persisted.is_empty()).then_some(persisted)
+                });
             let raw_rem_pct = acc_snap
-                .and_then(|s| s.primary_remaining_pct(acc.target_balance))
+                .and_then(|s| s.selected_remaining_pct(acc.target_balance, sel_lbl))
                 .map(|p| p.clamp(0.0, 100.0));
             let rem_pct = raw_rem_pct.unwrap_or(100.0);
-            let cur_reset_ts = acc_snap.and_then(super::ai_account_critical_reset_ts);
+            let cur_reset_ts =
+                acc_snap.and_then(|s| super::ai_account_selected_reset_ts(s, sel_lbl));
             let is_acked = acked.is_some_and(|map| {
                 super::is_ai_low_quota_acked_in_map(map, &acc.id, cur_reset_ts)
             });
@@ -912,7 +923,7 @@ fn primary_ai_quota_ring(
     acked: Option<&std::collections::HashMap<String, Option<i64>>>,
     skin: &DesktopSkinPalette,
 ) -> Option<CapsuleAiQuotaRing> {
-    let rings = capsule_ai_quota_rings(settings, snap, acked, skin);
+    let rings = capsule_ai_quota_rings(settings, snap, acked, None, skin);
     rings
         .iter()
         .find(|r| r.account_id == settings.ai_quota.selected_account_id)
@@ -2139,6 +2150,7 @@ impl PawPanelState {
                 sys_bat,
                 ai_quota_snapshot: self.ai_quota_snapshot.as_ref(),
                 ai_low_quota_acked: Some(&self.ai_low_quota_acked),
+                ai_selected_windows: Some(&self.ai_selected_window_by_account),
                 ai_sessions_snapshot: self.ai_sessions_snapshot.as_deref(),
                 ai_session_completed_acked: Some(&self.ai_session_completed_acked),
                 stock_snapshot: self.stock_snapshot.as_deref(),
@@ -2336,6 +2348,7 @@ impl PawPanelState {
                             sys_bat,
                             ai_quota_snapshot: self.ai_quota_snapshot.as_ref(),
                             ai_low_quota_acked: Some(&self.ai_low_quota_acked),
+                            ai_selected_windows: Some(&self.ai_selected_window_by_account),
                             ai_sessions_snapshot: self.ai_sessions_snapshot.as_deref(),
                             ai_session_completed_acked: Some(&self.ai_session_completed_acked),
                             stock_snapshot: self.stock_snapshot.as_deref(),
@@ -3229,6 +3242,7 @@ impl PawPanelState {
                     sys_bat,
                     ai_quota_snapshot: self.ai_quota_snapshot.as_ref(),
                     ai_low_quota_acked: Some(&self.ai_low_quota_acked),
+                    ai_selected_windows: Some(&self.ai_selected_window_by_account),
                     ai_sessions_snapshot: self.ai_sessions_snapshot.as_deref(),
                     ai_session_completed_acked: Some(&self.ai_session_completed_acked),
                     stock_snapshot: self.stock_snapshot.as_deref(),
@@ -4666,7 +4680,7 @@ fn paint_top_island_capsule_with_surface(
                     fc.set_cursor(local_cursor);
                     fc.set_seek(None, 0.0);
                     fc.set_opacity_override(
-                        skin.custom_opacity
+                        (skin.custom_opacity || !skin.uses_backdrop_blur)
                             .then(|| f32::from(skin.surface_glass.a()) / 255.0),
                     );
                     fc.advance(now_time, dt);
@@ -5019,6 +5033,7 @@ fn paint_top_island_capsule_with_surface(
             settings,
             extras.ai_quota_snapshot,
             extras.ai_low_quota_acked,
+            extras.ai_selected_windows,
             skin,
         )
     };
@@ -6362,6 +6377,7 @@ mod tests {
             sys_bat: None,
             ai_quota_snapshot: None,
             ai_low_quota_acked: None,
+            ai_selected_windows: None,
             ai_sessions_snapshot: None,
             ai_session_completed_acked: None,
             stock_snapshot: None,
@@ -8504,6 +8520,7 @@ mod tests {
             sys_bat: None,
             ai_quota_snapshot: panel.ai_quota_snapshot.as_ref(),
             ai_low_quota_acked: Some(&panel.ai_low_quota_acked),
+            ai_selected_windows: Some(&panel.ai_selected_window_by_account),
             ai_sessions_snapshot: panel.ai_sessions_snapshot.as_deref(),
             ai_session_completed_acked: Some(&panel.ai_session_completed_acked),
             stock_snapshot: panel.stock_snapshot.as_deref(),
@@ -9634,16 +9651,23 @@ mod tests {
         }
         panel.set_top_avoid_overlap(false);
 
-        // 3. Expanded Notch renders flush at y == 0.0 across all skins and records blur pieces.
+        // 3. Expanded Notch renders flush at y == 0.0 across all skins; default blur OFF records 0 pieces,
+        //    and explicitly enabling blur records body + ear blur pieces cleanly.
         panel.open_with_tab(Some(PawTab::Water), PawTab::Music);
         for (idx, preset) in DesktopSkinPreset::ALL.into_iter().enumerate() {
             settings.desktop_skin = preset;
-            let (_, out_e, blur_e) = run_once(
+            settings.desktop_skin_blur_override = None;
+            let (_, out_e, blur_default) = run_once(
                 &mut panel,
                 &settings,
                 &mut daily,
                 notch_placement,
                 0.3 + idx as f64 * 0.05,
+            );
+            assert!(
+                blur_default.is_empty(),
+                "default blur OFF should record 0 blur pieces on {preset:?}, got {}",
+                blur_default.len()
             );
             let pr = panel.top_last_panel_rect.expect("expanded notch panel rect");
             assert!(
@@ -9665,13 +9689,22 @@ mod tests {
                     | DesktopSkinPreset::FluidCloud
                     | DesktopSkinPreset::LiquidGlass
             ) {
+                settings.desktop_skin_blur_override = Some(true);
+                let (_, _, blur_e) = run_once(
+                    &mut panel,
+                    &settings,
+                    &mut daily,
+                    notch_placement,
+                    0.32 + idx as f64 * 0.05,
+                );
                 assert!(
                     blur_e.len() >= 3,
-                    "frosted/glass/fluid Notch must record body + ear blur pieces on {preset:?}, got {}",
+                    "frosted/glass/fluid Notch must record body + ear blur pieces when blur enabled on {preset:?}, got {}",
                     blur_e.len()
                 );
             }
         }
+        settings.desktop_skin_blur_override = None;
 
         // 4. Switching back to Capsule restores top gap and clears visual_extra_rects cleanly.
         panel.close();
@@ -10718,7 +10751,7 @@ mod tests {
         });
 
         let skin = active_desktop_skin(&ctx);
-        let rings = capsule_ai_quota_rings(&settings, None, None, &skin);
+        let rings = capsule_ai_quota_rings(&settings, None, None, None, &skin);
         assert_eq!(rings.len(), 2, "启用 2 个 AI 额度账号时，胶囊应并排展示 2 枚额度环");
         assert_eq!(rings[0].account_id, "acc-codex");
         assert_eq!(rings[0].provider, AiProvider::Codex);
@@ -10778,6 +10811,7 @@ mod tests {
             sys_bat: None,
             ai_quota_snapshot: panel.ai_quota_snapshot.as_ref(),
             ai_low_quota_acked: Some(&panel.ai_low_quota_acked),
+            ai_selected_windows: Some(&panel.ai_selected_window_by_account),
             ai_sessions_snapshot: panel.ai_sessions_snapshot.as_deref(),
             ai_session_completed_acked: Some(&panel.ai_session_completed_acked),
             stock_snapshot: panel.stock_snapshot.as_deref(),
@@ -11237,6 +11271,7 @@ mod tests {
             sys_bat: None,
             ai_quota_snapshot: panel.ai_quota_snapshot.as_ref(),
             ai_low_quota_acked: Some(&panel.ai_low_quota_acked),
+            ai_selected_windows: Some(&panel.ai_selected_window_by_account),
             ai_sessions_snapshot: panel.ai_sessions_snapshot.as_deref(),
             ai_session_completed_acked: Some(&panel.ai_session_completed_acked),
             stock_snapshot: panel.stock_snapshot.as_deref(),
@@ -11959,5 +11994,83 @@ mod tests {
         let layout_tz_only = format_capsule_clock(dt, &settings);
         assert_eq!(layout_tz_only.date_line.as_deref(), Some("UTC-5"));
         assert_eq!(layout_tz_only.lunar_line, None);
+    }
+
+    #[test]
+    fn capsule_ai_quota_ring_follows_selected_window_live_and_persisted() {
+        use crate::assist::ai_quota::{
+            AiAccount, AiAccountSnapshot, AiAccountStatus, AiProvider, AiQuotaStateSnapshot,
+            AiQuotaWindow,
+        };
+        use std::collections::HashMap;
+
+        let mut settings = Settings::default();
+        settings.ai_quota.enabled = true;
+        settings.ai_quota.low_quota_remind = true;
+        settings.ai_quota.low_quota_threshold_pct = 15;
+        let acc_agy = AiAccount {
+            id: "local-antigravity".into(),
+            provider: AiProvider::Antigravity,
+            alias: "Antigravity CLI".into(),
+            enabled: true,
+            ..AiAccount::default()
+        };
+        settings.ai_quota.accounts = vec![acc_agy];
+
+        let mut statuses = HashMap::new();
+        statuses.insert(
+            "local-antigravity".to_string(),
+            AiAccountStatus::Live(AiAccountSnapshot {
+                plan: "CLI".into(),
+                updated_at_ts: 1_796_012_915,
+                windows: vec![
+                    AiQuotaWindow {
+                        label: "Claude/GPT 本周".into(),
+                        window_secs: Some(604_800),
+                        remaining_pct: 5.5,
+                        reset_at_ts: Some(1_796_200_370),
+                        count_detail: None,
+                    },
+                    AiQuotaWindow {
+                        label: "Gemini 本周".into(),
+                        window_secs: Some(604_800),
+                        remaining_pct: 60.4,
+                        reset_at_ts: Some(1_796_281_309),
+                        count_detail: None,
+                    },
+                ],
+                wallet: None,
+                local_tokens: None,
+            }),
+        );
+        let snap = AiQuotaStateSnapshot {
+            statuses,
+            refreshing: false,
+            last_refresh_ts: Some(1_796_012_915),
+        };
+        let skin = DesktopSkinPalette::mist_mica();
+
+        // 1. 未选定时默认展示最低剩余窗口（Claude/GPT 本周 5.5%，触发低额度告警）
+        let default_rings = capsule_ai_quota_rings(&settings, Some(&snap), None, None, &skin);
+        assert_eq!(default_rings.len(), 1);
+        assert!((default_rings[0].frac - 0.055).abs() < 0.01);
+        assert!(default_rings[0].critical_low);
+        assert!(default_rings[0].show_alert_dot);
+
+        // 2. 在面板中即时选中 Gemini 本周（通过内存映射）-> 胶囊立即切换展示 60.4% 且不再红警
+        let mut live_sel = HashMap::new();
+        live_sel.insert("local-antigravity".to_string(), "Gemini 本周".to_string());
+        let live_rings =
+            capsule_ai_quota_rings(&settings, Some(&snap), None, Some(&live_sel), &skin);
+        assert!((live_rings[0].frac - 0.604).abs() < 0.01);
+        assert!(!live_rings[0].critical_low);
+        assert!(!live_rings[0].show_alert_dot);
+
+        // 3. 持久化到账号配置（重启后内存映射为空）-> 胶囊依然稳稳展示 Gemini 本周 60.4%
+        settings.ai_quota.accounts[0].selected_window_label = "Gemini 本周".into();
+        let persisted_rings = capsule_ai_quota_rings(&settings, Some(&snap), None, None, &skin);
+        assert!((persisted_rings[0].frac - 0.604).abs() < 0.01);
+        assert!(!persisted_rings[0].critical_low);
+        assert!(!persisted_rings[0].show_alert_dot);
     }
 }

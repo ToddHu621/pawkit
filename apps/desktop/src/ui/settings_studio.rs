@@ -766,8 +766,7 @@ fn render_desktop_preview(
     } else if skin.is_fluid_cloud {
         let mut fc = crate::ui::island_paint::FluidCloud::new();
         fc.set_opacity_override(
-            preview_skin
-                .custom_opacity
+            (preview_skin.custom_opacity || !preview_skin.uses_backdrop_blur)
                 .then(|| f32::from(preview_skin.surface_glass.a()) / 255.0),
         );
         painter.add(fc.build_shaded_shell_mesh(cap, 12.0, 0.0, 1.0, ui.ctx().pixels_per_point()));
@@ -906,17 +905,10 @@ pub(crate) fn paint_preview_notch_shell(
         .clamp(4.0, (rect.width() * 0.4).min(rect.height() * 0.65).max(4.0));
     let br_u8 = br.round().clamp(1.0, 255.0) as u8;
 
-    let fill = if skin.custom_opacity {
+    let fill = if skin.custom_opacity || skin.surface_glass.a() < 255 {
         skin.surface_glass
     } else if skin.is_borderless_black {
         Color32::BLACK
-    } else if skin.is_liquid_glass {
-        Color32::from_rgba_unmultiplied(
-            skin.surface.r(),
-            skin.surface.g(),
-            skin.surface.b(),
-            218,
-        )
     } else if skin.is_fluid_cloud {
         Color32::from_rgb(30, 34, 46)
     } else {
