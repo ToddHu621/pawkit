@@ -189,6 +189,8 @@ fn companion_notifications_65pct_zero_clipping_persistent_unread_and_previews() 
     let mut base_settings = Settings::default();
     base_settings.stage_scale = 0.65;
     base_settings.compact_mode = false;
+    base_settings.office_mode = false;
+    base_settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
     base_settings.edge_dock = None;
     base_settings.auto_schedule = false;
     base_settings.water_goal_cups = 8;
@@ -476,6 +478,8 @@ fn companion_notifications_65pct_zero_clipping_persistent_unread_and_previews() 
     // 3. 桌面与贴边模式的未读微信只显示在百宝袋里。
     settings.stage_scale = 0.65;
     settings.compact_mode = false;
+    settings.office_mode = false;
+    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
     let wechat_unreads = [UnreadItem {
         client: MessengerClient::WeChat,
         pid: 4242,

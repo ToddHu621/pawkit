@@ -180,7 +180,7 @@ fn paw_cushion_tail_clearance_11_tabs_and_song_id_lyrics() {
 
     // 1. 验证 14 页签拆分（含无线外设页与自选行情页）、循环 prev/next、以及旧配置 Today/Health/More 向后兼容别名
     assert_eq!(PawTab::ALL.len(), 14);
-    assert_eq!(PawTab::CORE_PRESET.len(), 6);
+    assert_eq!(PawTab::CORE_PRESET.len(), 9);
     assert_eq!(PawTab::Music.prev(), PawTab::Stock);
     assert_eq!(PawTab::Stock.next(), PawTab::Music);
     assert_eq!(
@@ -240,7 +240,9 @@ fn paw_cushion_tail_clearance_11_tabs_and_song_id_lyrics() {
                 let settings = Settings {
                     stage_scale: scale,
                     compact_mode: compact,
+                    office_mode: false,
                     edge_dock: dock,
+                    paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
                     paw_visibility: PawVisibility::Always,
                     ..Settings::default()
                 };
@@ -339,6 +341,8 @@ fn paw_cushion_tail_clearance_11_tabs_and_song_id_lyrics() {
 
     let mut settings = Settings::default();
     settings.stage_scale = 0.65;
+    settings.office_mode = false;
+    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
     settings.lyrics_network_enabled = false;
     settings.paw_enabled_tabs = PawTab::ALL.to_vec();
     let media_with_id = MediaSnapshot {
@@ -755,6 +759,7 @@ fn top_fixed_opacity_no_roam_pause_honest_messenger_and_stale_lyrics_guard() {
     assert!(cfg_roam.lyrics_network_enabled);
     cfg_roam.paw_anchor_mode = PawAnchorMode::TopFixed;
     cfg_roam.compact_mode = false;
+    cfg_roam.office_mode = false;
     cfg_roam.edge_dock = None;
     cfg_roam.save_checked().unwrap();
 
@@ -1398,6 +1403,7 @@ fn top_capsule_hover_expand_no_tooltips_single_line_lyrics_and_compact_tabs() {
         primary: true,
     }];
     let mut settings = Settings::default();
+    settings.stage_scale = 1.0;
     settings.paw_anchor_mode = PawAnchorMode::TopFixed;
     settings.paw_enabled_tabs = PawTab::ALL.to_vec();
     settings.paw_default_tab = PawTab::Music;
@@ -2214,6 +2220,7 @@ fn music_timeline_seek_fast_drag_timestamp_guard_and_readonly_hover_hint() {
     }
 
     let mut settings = Settings::default();
+    settings.stage_scale = 1.0;
     settings.paw_anchor_mode = PawAnchorMode::TopFixed;
     settings.paw_default_tab = PawTab::Music;
     settings.desktop_skin = DesktopSkinPreset::ClassicBlack;

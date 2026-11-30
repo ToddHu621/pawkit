@@ -118,6 +118,7 @@ fn desktop_skin_presets_apply_mocha_night_and_island_sea_end_to_end() {
     let now = Local.with_ymd_and_hms(2026, 11, 18, 22, 15, 0).unwrap();
 
     let mut settings = Settings::default();
+    settings.stage_scale = 1.0;
     settings.paw_anchor_mode = PawAnchorMode::TopFixed;
     settings.paw_reduce_motion = true;
     settings.desktop_skin = DesktopSkinPreset::MochaNight;
@@ -543,6 +544,7 @@ fn settings_navigation_and_search_fit_both_window_sizes() {
     pawkit::ui::theme::install_fonts_and_theme(&ctx);
 
     let mut settings = Settings::default();
+    settings.stage_scale = 1.0;
     settings.paw_anchor_mode = PawAnchorMode::TopFixed;
     let mut daily = DailyState::load("2026-11-19");
     let weather = WeatherPairSnapshot::default();
@@ -1829,8 +1831,8 @@ fn classic_black_fluid_cloud_and_all_pages_world_class_verification() {
         }
     }
 
-    // 1. 验证默认皮肤为 ClassicBlack (#000000 零外边框零收起阴影) 且 FluidCloud 生成抗锯齿网格
-    assert_eq!(Settings::default().desktop_skin, DesktopSkinPreset::ClassicBlack);
+    // 1. 验证默认皮肤为 MochaNight（深空磨砂），且 ClassicBlack (#000000 零外边框) 与 FluidCloud 特性正常
+    assert_eq!(Settings::default().desktop_skin, DesktopSkinPreset::MochaNight);
     let classic = DesktopSkinPalette::classic_black();
     assert_eq!(classic.surface, egui::Color32::BLACK);
     assert!(classic.is_borderless_black && !classic.uses_backdrop_blur);
@@ -1929,6 +1931,7 @@ fn classic_black_fluid_cloud_and_all_pages_world_class_verification() {
     let ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&ctx);
     let mut settings = Settings::default();
+    settings.stage_scale = 1.0;
     settings.paw_anchor_mode = PawAnchorMode::TopFixed;
     settings.paw_reduce_motion = true;
     settings.paw_enabled_tabs = PawTab::ALL.to_vec();
@@ -2833,7 +2836,7 @@ fn settings_pm_plan1_hierarchy_banners_pickers_validation_and_safety() {
     assert_eq!(settings.desktop_skin, DesktopSkinPreset::FollowDaylight);
     let confirm_pos = armed.iter().find(|(t, _)| t == "确认恢复？").unwrap().1.center();
     let _ = click_search_about(&mut book, &mut settings, &mut daily, confirm_pos);
-    assert_eq!(settings.desktop_skin, DesktopSkinPreset::ClassicBlack, "二次确认后应恢复默认皮肤");
+    assert_eq!(settings.desktop_skin, DesktopSkinPreset::MochaNight, "二次确认后应恢复默认皮肤");
     assert_eq!(settings.profile.name, "汤圆", "恢复默认设置必须保留用户的爱宠档案");
 }
 

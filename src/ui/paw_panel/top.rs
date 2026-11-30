@@ -5466,6 +5466,7 @@ mod tests {
         use crate::care::notify_queue::NotifyCategory;
 
         let settings = Settings {
+            stage_scale: 1.0,
             paw_reduce_motion: true,
             paw_visibility: PawVisibility::Always,
             ..Default::default()

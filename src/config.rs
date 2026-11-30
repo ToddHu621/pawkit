@@ -113,7 +113,6 @@ impl SettingsTheme {
 /// 桌面全域氛围皮肤（统一覆盖顶部灵动胶囊、百宝袋面板、提醒气泡与道具抽屉）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DesktopSkinPreset {
-    #[default]
     #[serde(
         alias = "classic_black",
         alias = "classic",
@@ -126,6 +125,7 @@ pub enum DesktopSkinPreset {
     WarmPorcelain,
     #[serde(alias = "mist_mica", alias = "glass_light", alias = "frosted_glass")]
     MistMica,
+    #[default]
     #[serde(alias = "mocha_night", alias = "graphite_night", alias = "dark", alias = "glass_dark")]
     MochaNight,
     #[serde(alias = "fluid_cloud", alias = "fluid")]
@@ -511,9 +511,9 @@ impl PawVisibility {
 /// 猫爪软垫锚定模式（猫旁跟随 / 桌面自由停留 / 屏幕顶部固定 / 任务栏停靠）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub enum PawAnchorMode {
-    #[default]
     BesideCat,
     FreeStay,
+    #[default]
     TopFixed,
     Taskbar,
 }
@@ -729,13 +729,16 @@ impl PawTab {
         PawTab::Stock,
     ];
 
-    pub const CORE_PRESET: [PawTab; 6] = [
+    pub const CORE_PRESET: [PawTab; 9] = [
         PawTab::Music,
         PawTab::Todo,
         PawTab::Water,
         PawTab::Focus,
+        PawTab::Sedentary,
         PawTab::Weather,
+        PawTab::Shelf,
         PawTab::Clipboard,
+        PawTab::Wireless,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1175,14 +1178,14 @@ impl Default for Settings {
         let today = Local::now().format("%Y-%m-%d").to_string();
         Self {
             compact_mode: false,
-            office_mode: false,
+            office_mode: true,
             office_desk_colors: OfficeDeskColors::default(),
             show_bed_when_sleeping: false,
             edge_dock: None,
             last_edge_dock: EdgeDock::Right,
             auto_edge_dock_on_drag: true,
             edge_dock_anchor_px: None,
-            stage_scale: 1.0,
+            stage_scale: Self::DEFAULT_STAGE_SCALE,
             full_pos: None,
             compact_pos: None,
             topmost: true,
@@ -1191,12 +1194,12 @@ impl Default for Settings {
             render_compat: false,
             render_compat_reason: String::new(),
             settings_theme: SettingsTheme::CreamLight,
-            desktop_skin: DesktopSkinPreset::default(),
+            desktop_skin: DesktopSkinPreset::MochaNight,
 
             paw_preset: PawPreset::default(),
             paw_custom_color: PawColor::default(),
             paw_visibility: PawVisibility::default(),
-            paw_anchor_mode: PawAnchorMode::default(),
+            paw_anchor_mode: PawAnchorMode::TopFixed,
             paw_top_shape: PawTopShape::Capsule,
             paw_top_x: 0.5,
             paw_taskbar_prefer_alt: false,
@@ -1336,6 +1339,7 @@ impl Settings {
 
     pub const STAGE_SCALE_RANGE: std::ops::RangeInclusive<i32> = 65..=125;
     pub const STAGE_SCALE_STEP: i32 = 5;
+    pub const DEFAULT_STAGE_SCALE: f32 = 0.80;
 
     pub fn pet_display_mode(&self) -> PetDisplayMode {
         if self.edge_dock.is_some() {
@@ -1412,17 +1416,36 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let p = Self::path();
-        let (s, migrated) = Self::load_from_path(&p);
-        if migrated {
-            let _ = s.save_checked();
-        }
-        s
+        Self::load_with_first_run().0
     }
 
+    /// 读取设置并区分「全新首次安装」（磁盘上尚无 `settings.json`）与后续启动/老用户升级。
+    /// 首次安装会立刻将默认配置落盘，确保仅在首次安装启动时自动打开设置概览页，后续重启不再重复弹出。
+    pub fn load_with_first_run() -> (Self, bool) {
+        let p = Self::path();
+        let (s, should_save, is_first_run) = Self::load_from_path_with_first_run(&p);
+        if should_save {
+            let _ = s.save_checked();
+        }
+        (s, is_first_run)
+    }
+
+    #[cfg(test)]
     fn load_from_path(p: &std::path::Path) -> (Self, bool) {
+        let (s, should_save, _) = Self::load_from_path_with_first_run(p);
+        (s, should_save)
+    }
+
+    fn load_from_path_with_first_run(p: &std::path::Path) -> (Self, bool, bool) {
+        if !p.exists() {
+            let mut s = Self::default();
+            s.sanitize();
+            return (s, true, true);
+        }
         let Ok(bytes) = std::fs::read(p) else {
-            return (Self::default(), false);
+            let mut s = Self::default();
+            s.sanitize();
+            return (s, false, false);
         };
         let mut s: Self = match serde_json::from_slice(&bytes) {
             Ok(parsed) => parsed,
@@ -1444,7 +1467,7 @@ impl Settings {
         };
         let migrated = s.migrate_legacy();
         s.sanitize();
-        (s, migrated)
+        (s, migrated, false)
     }
 
     pub fn paw_is_topmost(&self) -> bool {
@@ -1501,7 +1524,7 @@ impl Settings {
             let range = Self::STAGE_SCALE_RANGE;
             self.stage_scale.clamp(*range.start() as f32 / 100.0, *range.end() as f32 / 100.0)
         } else {
-            1.0
+            Self::DEFAULT_STAGE_SCALE
         };
         self.water_goal_cups = self.water_goal_cups.clamp(1, 24);
         self.water_interval_mins = self.water_interval_mins.clamp(15, 240);
@@ -1943,17 +1966,21 @@ mod tests {
         s.sanitize();
         assert_eq!(s.paw_preset, PawPreset::SageGreen);
         assert_eq!(s.paw_visibility, PawVisibility::Always);
-        assert_eq!(s.paw_anchor_mode, PawAnchorMode::BesideCat);
+        assert_eq!(s.paw_anchor_mode, PawAnchorMode::TopFixed);
+        assert_eq!(s.paw_top_shape, PawTopShape::Capsule);
+        assert!(s.office_mode);
+        assert_eq!(s.stage_scale_percent(), 80);
         assert_eq!(s.paw_music_bar_mode, PawMusicBarMode::LyricOrTitle);
         assert_eq!(s.paw_default_tab, PawTab::Music);
         assert_eq!(s.paw_enabled_tabs, Settings::default_paw_enabled_tabs());
+        assert_eq!(s.paw_enabled_tabs.len(), 9);
         assert!(s.paw_treasure_bag_events);
         assert!(!s.paw_reduce_motion);
         assert!(s.lyrics_network_enabled);
         assert!(!s.calendar_enabled);
         assert!(!s.calendar_network_enabled);
         assert_eq!(s.effective_paw_color(), PawPreset::SageGreen.base_color());
-        assert_eq!(s.desktop_skin, DesktopSkinPreset::ClassicBlack);
+        assert_eq!(s.desktop_skin, DesktopSkinPreset::MochaNight);
         assert_eq!(DesktopSkinPreset::ALL.len(), 8);
         assert_eq!(
             serde_json::from_str::<DesktopSkinPreset>(r#""classic_black""#).unwrap(),
@@ -2076,8 +2103,8 @@ mod tests {
         assert!(!s.stock_watch.enabled);
         assert!(!s.capsule_wireless_ring_only);
         assert!(s.capsule_wireless_pinned.is_empty());
-        assert_eq!(PawTab::Music.prev_in(&PawTab::CORE_PRESET), PawTab::Clipboard);
-        assert_eq!(PawTab::Clipboard.next_in(&PawTab::CORE_PRESET), PawTab::Music);
+        assert_eq!(PawTab::Music.prev_in(&PawTab::CORE_PRESET), PawTab::Wireless);
+        assert_eq!(PawTab::Wireless.next_in(&PawTab::CORE_PRESET), PawTab::Music);
         let legacy_today: Settings =
             serde_json::from_str(r#"{"paw_default_tab":"Today","auto_schedule":false}"#).unwrap();
         assert_eq!(legacy_today.paw_default_tab, PawTab::Music);
@@ -2307,7 +2334,7 @@ mod tests {
         std::fs::write(&path, raw).expect("write corrupt file");
 
         let (loaded, _migrated) = Settings::load_from_path(&path);
-        assert_eq!(loaded.desktop_skin, DesktopSkinPreset::ClassicBlack);
+        assert_eq!(loaded.desktop_skin, DesktopSkinPreset::MochaNight);
 
         let backups: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -2321,6 +2348,56 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1, "expected exactly one corrupt backup file");
         assert_eq!(std::fs::read(&backups[0]).unwrap(), raw);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_run_clean_install_defaults_and_once_only_settings_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "pawkit-first-run-defaults-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("settings.json");
+
+        // 首次安装：磁盘上尚无 settings.json，应返回 is_first_run=true 且命中全部固化默认项
+        let (first, should_save, is_first_run) = Settings::load_from_path_with_first_run(&path);
+        assert!(is_first_run, "全新安装首次加载必须标记为首次运行以自动打开设置概览页");
+        assert!(should_save, "首次安装必须立即落盘默认配置，防止后续重启重复弹设置");
+        assert_eq!(first.active_petpack_dir, "", "默认使用内置布偶猫进宝");
+        assert_eq!(first.profile.name, "进宝");
+        assert!(first.office_mode, "默认以办公敲键盘模式启动");
+        assert_eq!(first.stage_scale_percent(), 80, "默认缩放应为 80%");
+        assert_eq!(first.desktop_skin, DesktopSkinPreset::MochaNight, "默认皮肤应为深空磨砂");
+        assert_eq!(first.paw_anchor_mode, PawAnchorMode::TopFixed, "默认顶部固定灵动岛");
+        assert_eq!(first.paw_top_shape, PawTopShape::Capsule, "默认悬浮胶囊态");
+        assert_eq!(first.paw_default_tab, PawTab::Music);
+        assert_eq!(
+            first.paw_enabled_tabs,
+            vec![
+                PawTab::Music,
+                PawTab::Todo,
+                PawTab::Water,
+                PawTab::Focus,
+                PawTab::Sedentary,
+                PawTab::Weather,
+                PawTab::Shelf,
+                PawTab::Clipboard,
+                PawTab::Wireless,
+            ],
+            "默认百宝袋页签应固定为精选 9 项"
+        );
+
+        // 模拟首次启动落盘后再次重启：不应再视为首次运行
+        let bytes = serde_json::to_vec_pretty(&first).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let (second, second_save, second_first_run) = Settings::load_from_path_with_first_run(&path);
+        assert!(!second_first_run, "落盘后再次启动绝不应重复触发首次安装弹出设置");
+        assert!(!second_save, "最新格式二次加载无需冗余写盘");
+        assert_eq!(second.desktop_skin, DesktopSkinPreset::MochaNight);
+        assert_eq!(second.paw_enabled_tabs, first.paw_enabled_tabs);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

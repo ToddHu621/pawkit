@@ -96,7 +96,9 @@ fn beside_paw_preserves_clearance_across_wheel_steps() {
             let scale = percent as f32 / 100.0;
             let settings = Settings {
                 stage_scale: scale,
+                office_mode: false,
                 edge_dock: dock,
+                paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
                 paw_visibility: PawVisibility::Always,
                 ..Settings::default()
             };
@@ -665,6 +667,8 @@ fn paw_panel_overflow_clipping_bubble_avoidance_proxy_and_negative_monitor() {
 
     let mut settings = Settings::default();
     settings.stage_scale = 0.65;
+    settings.office_mode = false;
+    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
     let mut daily = DailyState::load("2026-11-16");
     let clip_svc = SafeClipboardService::start(false, || {});
     let mail_snap = MailStatusSnapshot::default();
@@ -905,7 +909,9 @@ fn beside_paw_stays_on_its_side_during_motion_and_dock_hover() {
         for dock in [None, Some(EdgeDock::Left), Some(EdgeDock::Right), Some(EdgeDock::Bottom)] {
             let settings = Settings {
                 stage_scale: scale,
+                office_mode: false,
                 edge_dock: dock,
+                paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
                 paw_visibility: PawVisibility::Always,
                 ..Settings::default()
             };
@@ -1088,6 +1094,8 @@ fn ux_overhaul_walk_corridor_selectable_tabs_adaptive_and_settings() {
     walk_settings.compact_mode = false;
     walk_settings.stage_scale = 0.85;
     walk_settings.auto_schedule = true;
+    walk_settings.office_mode = false;
+    walk_settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
     walk_settings.paw_visibility = PawVisibility::Always;
     walk_settings.wechat_flash_enabled = false;
     walk_settings.weather_enabled = false;
@@ -1268,6 +1276,8 @@ fn ux_overhaul_walk_corridor_selectable_tabs_adaptive_and_settings() {
     let mail_snap = MailStatusSnapshot::default();
     let mut panel_settings = Settings::default();
     panel_settings.stage_scale = 1.0;
+    panel_settings.office_mode = false;
+    panel_settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
     panel_settings.paw_enabled_tabs = vec![PawTab::Water, PawTab::Focus, PawTab::Music, PawTab::Todo];
 
     let mut renderer = StageRenderer::default();
@@ -1577,7 +1587,7 @@ fn paw_slingshot_multi_monitor_and_reminder_closed_loop() {
     let ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&ctx);
     let mut settings = Settings::default();
-    assert_eq!(settings.paw_anchor_mode, PawAnchorMode::BesideCat);
+    assert_eq!(settings.paw_anchor_mode, PawAnchorMode::TopFixed);
     assert!(settings.paw_emphasis_enabled);
     settings.paw_anchor_mode = PawAnchorMode::FreeStay;
 

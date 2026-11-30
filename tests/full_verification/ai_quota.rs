@@ -490,7 +490,7 @@ fn ordinary_user_recursive_stress_12_tabs_5_ai_accounts_otp_privacy_care_and_820
     assert_eq!(legacy_all.paw_enabled_tabs.len(), 13);
     assert!(legacy_all.paw_enabled_tabs.contains(&PawTab::AiQuota));
     assert!(legacy_all.paw_enabled_tabs.contains(&PawTab::Wireless));
-    assert_eq!(Settings::default().paw_enabled_tabs.len(), 6);
+    assert_eq!(Settings::default().paw_enabled_tabs.len(), 9);
 
     let ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&ctx);
@@ -520,6 +520,8 @@ fn ordinary_user_recursive_stress_12_tabs_5_ai_accounts_otp_privacy_care_and_820
     for &scale in &[0.65_f32, 1.0, 1.25] {
         let mut settings = Settings::default();
         settings.stage_scale = scale;
+        settings.office_mode = false;
+        settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
         settings.paw_reduce_motion = true;
         settings.paw_enabled_tabs = PawTab::ALL.to_vec();
         settings.paw_default_tab = PawTab::Clipboard;

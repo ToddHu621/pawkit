@@ -470,7 +470,7 @@ fn external_hello_status_plugin_and_theme_pack_work_end_to_end_in_paw_panel_and_
     let fallback = resolve_effective_desktop_skin(&ctx, &settings, 600, false);
     assert_eq!(
         fallback.surface,
-        DesktopSkinPalette::resolve(DesktopSkinPreset::ClassicBlack, 600, false).surface
+        DesktopSkinPalette::resolve(DesktopSkinPreset::MochaNight, 600, false).surface
     );
     let _empty_tree = WidgetTree::default();
 }

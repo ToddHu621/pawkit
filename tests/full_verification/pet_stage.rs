@@ -233,6 +233,8 @@ fn roll_to_water_redirects_to_yarn_and_wechat_leaves_the_paw_in_motion() {
         &ctx,
         Settings {
             compact_mode: false,
+            office_mode: false,
+            stage_scale: 1.0,
             auto_schedule: false,
             wechat_flash_enabled: false,
             bluetooth_battery_remind: false,
@@ -1100,6 +1102,9 @@ fn headless_egui_stage_subpixel_mesh_drawers_and_all_settings_tabs() {
     let stage = StageEvaluator::new(atlas, b);
 
     let mut settings = Settings::default();
+    settings.office_mode = false;
+    settings.stage_scale = 1.0;
+    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
     let mut daily = DailyState::load("2026-11-13");
     daily.todos.push(TodoItem::new("测试待办".into(), 0b0111_1111));
     let weather = WeatherPairSnapshot::default();
@@ -1437,6 +1442,8 @@ fn hidden_frames_count_real_time_and_exit_flushes_recent_changes() {
         &ctx,
         Settings {
             compact_mode: false,
+            office_mode: false,
+            stage_scale: 1.0,
             auto_schedule: false,
             water_enabled: true,
             water_interval_mins: 30,
@@ -1755,6 +1762,9 @@ fn speech_bubble_never_occludes_pet_head_across_all_poses_and_compact_mode() {
     let mut stage = StageEvaluator::new(atlas, b);
 
     let mut settings = Settings::default();
+    settings.office_mode = false;
+    settings.stage_scale = 1.0;
+    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
     let mut daily = DailyState::load("2026-11-13");
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -1924,6 +1934,9 @@ fn edge_peek_dock_modes_transform_petting_and_non_occluding_bubbles() {
     }
 
     let mut settings = Settings::default();
+    settings.office_mode = false;
+    settings.stage_scale = 1.0;
+    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
     let mut daily = DailyState::load("2026-11-13");
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -3281,6 +3294,8 @@ fn stage_typography_clarity_contrast_and_65pct_scale_non_clipping() {
 
     let mut settings = Settings::default();
     settings.stage_scale = 0.65;
+    settings.office_mode = false;
+    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
     let mut daily = DailyState::load("2026-11-14");
     daily.todos.push(TodoItem::new("给进宝添纯净水".into(), 0));
     let weather = WeatherPairSnapshot::default();
@@ -3887,6 +3902,7 @@ fn nest_keeps_its_size_and_wheel_zooms_only_on_the_pet() {
     let mut renderer = StageRenderer::default();
     let mut settings = Settings::default();
     settings.compact_mode = true;
+    settings.office_mode = false;
     settings.paw_anchor_mode = PawAnchorMode::TopFixed;
     settings.paw_visibility = PawVisibility::Hidden;
     settings.paw_reduce_motion = true;
@@ -4222,6 +4238,7 @@ fn drawer_auto_close_non_overlap_no_clipping_and_post_click_shield() {
 
     let mut settings = Settings::default();
     settings.compact_mode = true;
+    settings.office_mode = false;
     settings.stage_scale = scale;
     let mut daily = DailyState::load("2026-11-15");
     let weather = WeatherPairSnapshot::default();
@@ -4813,6 +4830,7 @@ fn drawer_auto_close_non_overlap_no_clipping_and_post_click_shield() {
     let app_ctx = egui::Context::default();
     let mut app_settings = Settings::default();
     app_settings.compact_mode = true;
+    app_settings.office_mode = false;
     app_settings.stage_scale = scale;
     app_settings.auto_schedule = false;
     app_settings.offwork_remind_enabled = false;

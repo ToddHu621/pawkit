@@ -231,6 +231,7 @@ fn ai_sessions_v2_ui_independent_mode_14_tabs_178pt_height_and_jump_routing() {
         let ctx = egui::Context::default();
         install_fonts_and_theme(&ctx);
         let mut settings = Settings::default();
+        settings.stage_scale = 1.0;
         settings.desktop_skin = DesktopSkinPreset::WarmPorcelain;
         settings.paw_anchor_mode = PawAnchorMode::TopFixed;
         settings.paw_enabled_tabs = PawTab::ALL.to_vec();

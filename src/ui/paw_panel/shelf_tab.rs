@@ -507,7 +507,7 @@ impl PawPanelState {
         }
 
         let width = ui.available_width();
-        let height = 91.0 * s;
+        let height = 89.0 * s;
         if drag_over {
             self.shelf_tab.hovered_full_name = None;
             let (target, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());

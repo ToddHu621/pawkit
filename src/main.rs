@@ -816,9 +816,9 @@ fn main() {
     diagnostics::install();
 
     diagnostics::startup("读取小兜配置");
-    let mut settings = Settings::load();
+    let (mut settings, is_first_run) = Settings::load_with_first_run();
     let _ = diagnostics::apply_pending_fallback(&mut settings);
-    let open_settings_on_boot = std::env::args().any(|a| a == "--settings");
+    let open_settings_on_boot = is_first_run || std::env::args().any(|a| a == "--settings");
 
     let init_vp = if settings.edge_dock.is_some() {
         StageViewport::for_peek(false)
