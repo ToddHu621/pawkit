@@ -11,6 +11,7 @@ pub mod office_input;
 pub mod oled_shift;
 pub mod paw_physics;
 pub use pawkit_core::runtime as resources;
+pub mod system_clock;
 pub(crate) mod system_status;
 pub mod tray;
 #[cfg(windows)]

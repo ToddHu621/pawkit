@@ -472,6 +472,20 @@ impl SettingsBookUi {
             );
             setting_control_row(
                 ui,
+                "配置备份与迁移",
+                "一键导出或导入本机配置用于换机迁移（含外观、胶囊、桌宠、自选股、日程与插件偏好，不含密码与密钥）",
+                pal,
+                |ui| {
+                    if themed_chip_button(ui, "导出配置", false, pal).clicked() {
+                        flags.extra_commands.push(StageCommand::ExportConfigBackup);
+                    }
+                    if themed_chip_button(ui, "导入配置", false, pal).clicked() {
+                        flags.extra_commands.push(StageCommand::ImportConfigBackup);
+                    }
+                },
+            );
+            setting_control_row(
+                ui,
                 "本机数据",
                 "设置、记录和角色都保存在这台电脑上",
                 pal,

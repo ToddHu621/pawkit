@@ -3072,17 +3072,27 @@ impl PreviewClockModel {
         } else {
             now.format("%H:%M").to_string()
         };
-        let date_line = settings.capsule_clock_show_date.then(|| {
+        let raw_date = settings.capsule_clock_show_date.then(|| {
             if settings.capsule_clock_show_year {
                 format!("{}年{}月{}日", now.year(), now.month(), now.day())
             } else {
                 format!("{}月{}日", now.month(), now.day())
             }
         });
-        let lunar_line = settings
+        let raw_lunar = settings
             .capsule_clock_show_lunar
             .then(|| crate::care::lunar::format_lunar_month_day(now.date_naive()))
             .flatten();
+        let tz_tag = settings
+            .capsule_clock_show_tz
+            .then(|| crate::shell::system_clock::format_utc_offset(*now.offset()));
+        let (date_line, lunar_line) = match (raw_date, raw_lunar, tz_tag) {
+            (Some(d), Some(l), Some(tz)) => (Some(d), Some(format!("{l} · {tz}"))),
+            (Some(d), None, Some(tz)) => (Some(d), Some(tz)),
+            (None, Some(l), Some(tz)) => (Some(l), Some(tz)),
+            (None, None, Some(tz)) => (Some(tz), None),
+            (d, l, None) => (d, l),
+        };
         Self {
             time_str,
             date_line,

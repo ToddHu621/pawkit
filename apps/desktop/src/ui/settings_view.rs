@@ -243,13 +243,26 @@ pub struct SettingsSyncFlags {
 }
 
 impl SettingsBookUi {
+    pub(crate) fn set_save_feedback(&mut self, ok: bool, message: impl Into<String>) {
+        self.save_feedback = Some((ok, message.into(), std::time::Instant::now()));
+    }
+
+    pub(crate) fn sync_drafts_from_settings(&mut self, settings: &Settings) {
+        self.paw_hex_draft = settings.paw_custom_color.to_hex();
+        self.paw_hex_error = None;
+        self.paw_custom_color_open = false;
+        self.office_colors.close();
+    }
+
     pub(crate) fn report_save_result(&mut self, result: &Result<(), String>) {
         let now = std::time::Instant::now();
         match result {
             Ok(()) => {
                 if self.save_feedback.as_ref().is_none_or(|(_, message, at)| {
-                    !message.starts_with("已切换「")
-                        || now.duration_since(*at) >= std::time::Duration::from_secs(2)
+                    let keep_banner = message.starts_with("已切换「")
+                        || message.starts_with("已导出配置")
+                        || message.starts_with("已导入配置");
+                    !keep_banner || now.duration_since(*at) >= std::time::Duration::from_secs(4)
                 }) {
                     self.save_feedback = Some((true, "设置已保存".into(), now));
                 }

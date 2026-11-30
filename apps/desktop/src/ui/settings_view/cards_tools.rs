@@ -1842,6 +1842,9 @@ impl SettingsBookUi {
                             parts.push(lunar);
                         }
                     }
+                    if settings.capsule_clock_show_tz {
+                        parts.push(crate::shell::system_clock::format_utc_offset(*now.offset()));
+                    }
                     Some(parts.join(" "))
                 }
                 CapsuleWidget::Weather
@@ -2361,10 +2364,14 @@ fn render_capsule_display_body(
         flags.settings_changed = true;
     }
     ui.add_enabled_ui(settings.capsule_show_clock, |ui| {
+        let tz_now = crate::shell::system_clock::format_utc_offset(
+            *crate::shell::system_clock::local_now().offset(),
+        );
+        let clock_desc = format!("与电脑时钟实时同步（{tz_now}），可选秒钟、日期、农历与时区偏移");
         setting_control_row(
             ui,
             "时间格式",
-            "可选秒钟、公历年月日与农历月日",
+            &clock_desc,
             pal,
             |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -2402,6 +2409,12 @@ fn render_capsule_display_body(
                         .clicked()
                     {
                         settings.capsule_clock_show_lunar = !settings.capsule_clock_show_lunar;
+                        flags.settings_changed = true;
+                    }
+                    if themed_chip_button(ui, "时区偏移", settings.capsule_clock_show_tz, pal)
+                        .clicked()
+                    {
+                        settings.capsule_clock_show_tz = !settings.capsule_clock_show_tz;
                         flags.settings_changed = true;
                     }
                 });

@@ -1033,6 +1033,7 @@ fn clock_has_extended_display(settings: &Settings) -> bool {
     settings.capsule_clock_show_seconds
         || settings.capsule_clock_show_date
         || settings.capsule_clock_show_lunar
+        || settings.capsule_clock_show_tz
 }
 
 struct CapsuleClockLayout {
@@ -1048,17 +1049,27 @@ fn format_capsule_clock(now: DateTime<Local>, settings: &Settings) -> CapsuleClo
     } else {
         now.format("%H:%M").to_string()
     };
-    let date_line = settings.capsule_clock_show_date.then(|| {
+    let raw_date = settings.capsule_clock_show_date.then(|| {
         if settings.capsule_clock_show_year {
             format!("{}年{}月{}日", now.year(), now.month(), now.day())
         } else {
             format!("{}月{}日", now.month(), now.day())
         }
     });
-    let lunar_line = settings
+    let raw_lunar = settings
         .capsule_clock_show_lunar
         .then(|| crate::care::lunar::format_lunar_month_day(now.date_naive()))
         .flatten();
+    let tz_tag = settings
+        .capsule_clock_show_tz
+        .then(|| crate::shell::system_clock::format_utc_offset(*now.offset()));
+    let (date_line, lunar_line) = match (raw_date, raw_lunar, tz_tag) {
+        (Some(d), Some(l), Some(tz)) => (Some(d), Some(format!("{l} · {tz}"))),
+        (Some(d), None, Some(tz)) => (Some(d), Some(tz)),
+        (None, Some(l), Some(tz)) => (Some(l), Some(tz)),
+        (None, None, Some(tz)) => (Some(tz), None),
+        (d, l, None) => (d, l),
+    };
     let has_side_block = date_line.is_some() || lunar_line.is_some();
     CapsuleClockLayout {
         time_str,
@@ -11900,10 +11911,53 @@ mod tests {
                     );
                 },
             );
-            assert!(
-                panel.last_press_was_paw_orb,
-                "{shape:?} mode with 2+ notices must still render leftmost clickable/draggable Paw orb at {orb_pt:?} inside {paw_rect:?}"
-            );
+        assert!(
+            panel.last_press_was_paw_orb,
+            "{shape:?} mode with 2+ notices must still render leftmost clickable/draggable Paw orb at {orb_pt:?} inside {paw_rect:?}"
+        );
         }
+    }
+
+    #[test]
+    fn capsule_clock_reflects_pc_clock_date_and_optional_timezone_offset() {
+        use chrono::{FixedOffset, NaiveDate};
+
+        let offset = FixedOffset::west_opt(5 * 3600).unwrap();
+        let naive_local = NaiveDate::from_ymd_opt(2026, 11, 30)
+            .unwrap()
+            .and_hms_opt(22, 15, 42)
+            .unwrap();
+        let dt = DateTime::<Local>::from_naive_utc_and_offset(naive_local - offset, offset);
+
+        let mut settings = Settings::default();
+        settings.capsule_clock_show_date = true;
+        settings.capsule_clock_show_year = true;
+        settings.capsule_clock_show_lunar = false;
+        settings.capsule_clock_show_tz = true;
+        let layout = format_capsule_clock(dt, &settings);
+        assert_eq!(layout.time_str, "22:15");
+        assert_eq!(layout.date_line.as_deref(), Some("2026年11月30日"));
+        assert_eq!(layout.lunar_line.as_deref(), Some("UTC-5"));
+        assert!(clock_has_extended_display(&settings));
+
+        // 公历 + 农历 + 时区同时开启：次行合并为「农历 · 时区」保持两行紧凑布局
+        settings.capsule_clock_show_lunar = true;
+        let layout_all = format_capsule_clock(dt, &settings);
+        assert_eq!(layout_all.date_line.as_deref(), Some("2026年11月30日"));
+        assert!(
+            layout_all
+                .lunar_line
+                .as_deref()
+                .is_some_and(|s| s.ends_with(" · UTC-5")),
+            "期望包含农历与 UTC-5 偏移，实际 {:?}",
+            layout_all.lunar_line
+        );
+
+        // 仅开启时区偏移
+        settings.capsule_clock_show_date = false;
+        settings.capsule_clock_show_lunar = false;
+        let layout_tz_only = format_capsule_clock(dt, &settings);
+        assert_eq!(layout_tz_only.date_line.as_deref(), Some("UTC-5"));
+        assert_eq!(layout_tz_only.lunar_line, None);
     }
 }

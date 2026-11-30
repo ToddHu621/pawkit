@@ -373,6 +373,8 @@ pub enum StageCommand {
     SnapPawToTop,
     SnapPawToTaskbar,
     RegenerateNoticeApiToken,
+    ExportConfigBackup,
+    ImportConfigBackup,
     ToggleFocusPause,
     SetFocusDuration {
         is_break: bool,

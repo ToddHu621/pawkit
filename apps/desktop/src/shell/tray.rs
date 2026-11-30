@@ -439,6 +439,12 @@ mod win_impl {
             (ctx.wake)();
             return LRESULT(1);
         }
+        const WM_SETTINGCHANGE: u32 = 0x001A;
+        const WM_TIMECHANGE: u32 = 0x001E;
+        if msg == WM_TIMECHANGE || msg == WM_SETTINGCHANGE {
+            (ctx.wake)();
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         if ctx.taskbar_msg != 0 && msg == ctx.taskbar_msg {
             let pet_name = ctx
                 .state

@@ -298,16 +298,18 @@ impl CompanionApp {
                 )
             };
 
-            // 秒级时钟 1Hz 精准整秒刷新（仅在收起胶囊可见且启用显示秒数时唤醒）
+            // 胶囊时钟整秒/整分同步刷新（收起可见时自动与 Windows 任务栏时钟同步跳变，含 00:00 跨日与时区变更）
             if (self.settings.capsule_show_clock || self.renderer.paw_panel.pure_capsule_mode)
-                && self.settings.capsule_clock_show_seconds
                 && !self.renderer.paw_panel.open
                 && is_top_capsule
                 && !self.top_paw_stage.is_fullscreen_hidden()
                 && !self.renderer.paw_panel.is_top_avoid_slim()
             {
-                let wait_ms = (1000 - now.timestamp_subsec_millis().min(999) + 15) as u64;
-                ctx.request_repaint_after(Duration::from_millis(wait_ms));
+                let wait = crate::shell::system_clock::next_clock_tick_wait(
+                    now,
+                    self.settings.capsule_clock_show_seconds,
+                );
+                ctx.request_repaint_after(wait);
             }
 
             // 停靠收起静止时应用 OLED 防烧屏像素偏移（仅沿不贴边自由轴移动 ±3 物理像素）

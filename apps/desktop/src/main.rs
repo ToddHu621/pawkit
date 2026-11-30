@@ -1,7 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! 小兜 · Pawkit：真宠桌面陪伴与轻提醒客户端 —— Win32 原生透明舞台入口。
 
-use chrono::Local;
 use eframe::egui;
 use pawkit::app::CompanionApp;
 use pawkit::care::Pomodoro;
@@ -202,7 +201,7 @@ impl Shell {
             return false;
         };
         let events = t.poll();
-        let now = Local::now();
+        let now = pawkit::shell::system_clock::local_now();
         for ev in events {
             match ev {
                 TrayEvent::Quit => match self.app.flush_before_exit() {

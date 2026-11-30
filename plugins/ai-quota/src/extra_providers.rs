@@ -866,7 +866,7 @@ pub(crate) fn fetch_workbuddy(
 // 5. Antigravity CLI
 // ============================================================================
 
-pub(crate) const ANTIGRAVITY_MISSING_MSG: &str = "未检测到 Antigravity CLI，请先安装并登录";
+pub(crate) const ANTIGRAVITY_MISSING_MSG: &str = "未检测到 Antigravity CLI (agy)，请先安装 agy 并登录";
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AntigravityUnavailableWindow {
@@ -881,6 +881,15 @@ pub(crate) struct AntigravityUsage {
     pub unavailable: Vec<AntigravityUnavailableWindow>,
 }
 
+/// 区分独立 CLI 与 Electron 桌面客户端：避免 Windows 大小写不敏感路径把
+/// `%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe` 误判为命令行工具 `agy`。
+fn is_electron_gui_bundle(exe: &Path) -> bool {
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    dir.join("resources.pak").is_file() || dir.join("chrome_100_percent.pak").is_file()
+}
+
 pub(crate) fn detect_antigravity_cli() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     #[cfg(windows)]
@@ -892,7 +901,6 @@ pub(crate) fn detect_antigravity_cli() -> Option<PathBuf> {
         candidates.push(local.join("agy").join("bin").join("agy.exe"));
         candidates.push(local.join("Microsoft").join("WinGet").join("Links").join("agy.exe"));
         candidates.push(local.join("Programs").join("antigravity").join("agy.exe"));
-        candidates.push(local.join("Programs").join("antigravity").join("antigravity.exe"));
         candidates.push(local.join("Programs").join("agy").join("agy.exe"));
     }
     if let Some(home) = user_home_dir() {
@@ -909,7 +917,7 @@ pub(crate) fn detect_antigravity_cli() -> Option<PathBuf> {
     }
     candidates
         .into_iter()
-        .find(|p| p.is_absolute() && p.is_file())
+        .find(|p| p.is_absolute() && p.is_file() && !is_electron_gui_bundle(p))
 }
 
 fn agy_report_data<'a>(report: &'a Value, name: &str) -> Option<&'a Value> {
@@ -991,7 +999,7 @@ pub(crate) fn parse_antigravity_usage(report: &Value) -> Result<AntigravityUsage
                 bucket_name.unwrap_or(id).to_string()
             };
 
-            let reset_at_ts = parse_rfc3339_or_epoch(&bucket["reset_time"]);
+            let reset_at_ts = parse_rfc3339_or_epoch(&bucket["reset_time"]).filter(|&ts| ts > 0);
             let disabled = bucket["disabled"].as_bool() == Some(true);
             let fraction = bucket["remaining_fraction"]
                 .as_f64()
@@ -1621,5 +1629,60 @@ mod tests {
             "command": { "name": "usage", "data": { "groups": [] } }
         }))
         .is_err());
+
+        // Epoch 0 占位重置时间（1970-01-01T00:00:00Z）应规范化为 None，不得展示错误 1970 时间
+        let epoch_zero_report = json!({
+            "status": "SUCCESS",
+            "num_turns": 0,
+            "usage": { "total_tokens": 0 },
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Claude and GPT models",
+                        "buckets": [{
+                            "id": "3p-5h",
+                            "window": "5h",
+                            "remaining_fraction": 1.0,
+                            "reset_time": "1970-01-01T00:00:00Z"
+                        }]
+                    }]
+                }
+            }
+        });
+        let parsed_zero = parse_antigravity_usage(&epoch_zero_report).unwrap();
+        assert_eq!(parsed_zero.windows.len(), 1);
+        assert_eq!(parsed_zero.windows[0].remaining_pct, 100.0);
+        assert_eq!(parsed_zero.windows[0].reset_at_ts, None);
+    }
+
+    #[test]
+    fn electron_gui_bundle_is_excluded_from_antigravity_cli_detection() {
+        let base = std::env::temp_dir().join(format!(
+            "pawkit-agy-cli-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let gui_dir = base.join("gui");
+        let cli_dir = base.join("cli");
+        std::fs::create_dir_all(&gui_dir).unwrap();
+        std::fs::create_dir_all(&cli_dir).unwrap();
+
+        let gui_exe = gui_dir.join("Antigravity.exe");
+        std::fs::write(&gui_exe, b"").unwrap();
+        std::fs::write(gui_dir.join("resources.pak"), b"").unwrap();
+        assert!(
+            is_electron_gui_bundle(&gui_exe),
+            "同目录含 resources.pak 的 Electron 桌面应用不得被误判为 agy CLI"
+        );
+
+        let cli_exe = cli_dir.join("agy.exe");
+        std::fs::write(&cli_exe, b"").unwrap();
+        assert!(
+            !is_electron_gui_bundle(&cli_exe),
+            "独立 agy.exe 命令行工具应被正常识别"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

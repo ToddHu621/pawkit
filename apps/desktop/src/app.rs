@@ -812,6 +812,8 @@ pub struct CompanionApp {
     pub managed_by_shell: bool,
     share_card_rx: Option<Receiver<Result<GeneratedCard, String>>>,
     clipboard_image_rx: Option<Receiver<ImageRestoreResult>>,
+    config_export_rx: Option<Receiver<Option<std::path::PathBuf>>>,
+    config_import_rx: Option<Receiver<Option<std::path::PathBuf>>>,
     petpack_loader: PetPackLoader,
     last_music_sig: Option<(String, bool)>,
     music_primed: bool,
@@ -854,7 +856,7 @@ impl CompanionApp {
 
         let paths = resolve_active_assets(&settings.active_petpack_dir)?;
         let atlas = Jb6Atlas::load(&paths)?;
-        let now = Local::now();
+        let now = crate::shell::system_clock::local_now();
         let seed = (now.timestamp_millis() as u64) ^ 0x5A17_BA01;
         let today_str = now.format("%Y-%m-%d").to_string();
         let daily = DailyState::load(&today_str);
@@ -1019,6 +1021,8 @@ impl CompanionApp {
             managed_by_shell: false,
             share_card_rx: None,
             clipboard_image_rx: None,
+            config_export_rx: None,
+            config_import_rx: None,
             petpack_loader: PetPackLoader::default(),
             last_music_sig: None,
             music_primed: false,
@@ -1627,7 +1631,7 @@ impl CompanionApp {
             raw_dt
         };
         self.smoothed_dt = dt;
-        let now = Local::now();
+        let now = crate::shell::system_clock::local_now();
         let frame_time = FrameTime { now, now_inst, elapsed_secs, dt };
 
         self.sync_lyrics_and_calendar_configs_if_changed();
@@ -1637,6 +1641,7 @@ impl CompanionApp {
             self.last_top_overlap_check = now_inst - Duration::from_secs(2);
         }
         self.poll_share_card();
+        self.poll_config_backup_dialogs(ctx, now);
         let image_result = self.clipboard_image_rx.as_ref().and_then(|rx| match rx.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Disconnected) => Some(ImageRestoreResult::Failed),
@@ -3287,6 +3292,31 @@ impl CompanionApp {
                     }
                 }
             }
+            StageCommand::ExportConfigBackup => {
+                if self.config_export_rx.is_none() {
+                    let ctx_wake = self.egui_ctx.clone();
+                    let default_name = format!("pawkit-config-{}.json", now.format("%Y-%m-%d"));
+                    self.config_export_rx = crate::assist::spawn_save_single_file(
+                        "导出小兜配置",
+                        default_name,
+                        "json",
+                        "小兜配置文件 (*.json)",
+                        "*.json",
+                        move || ctx_wake.request_repaint(),
+                    );
+                }
+            }
+            StageCommand::ImportConfigBackup => {
+                if self.config_import_rx.is_none() {
+                    let ctx_wake = self.egui_ctx.clone();
+                    self.config_import_rx = crate::assist::spawn_pick_single_file(
+                        "导入小兜配置",
+                        "小兜配置文件 (*.json)",
+                        "*.json",
+                        move || ctx_wake.request_repaint(),
+                    );
+                }
+            }
             StageCommand::TriggerPreview(showcase) => {
                 self.user_hidden = false;
                 self.active_drawer = None;
@@ -3686,8 +3716,180 @@ impl CompanionApp {
 }
 
 impl CompanionApp {
+    fn poll_config_backup_dialogs(&mut self, ctx: &egui::Context, now: chrono::DateTime<Local>) {
+        if let Some(rx) = self.config_export_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.config_export_rx = None;
+                    if let Some(dest) = picked {
+                        match crate::config::export_config_bundle_to_path(&self.settings, &dest, now)
+                        {
+                            Ok(()) => {
+                                let name = dest
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("pawkit-config.json");
+                                let msg = format!("已导出配置至 {name}");
+                                self.settings_ui.set_save_feedback(true, msg.clone());
+                                self.say_bubble("配置已导出", msg, None, None, 3.6);
+                            }
+                            Err(err) => {
+                                self.settings_ui
+                                    .set_save_feedback(false, format!("导出失败：{err}"));
+                                self.say_bubble("导出配置失败", err, None, None, 4.5);
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.config_export_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = self.config_import_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.config_import_rx = None;
+                    if let Some(src) = picked {
+                        match crate::config::import_config_bundle_from_path(&src) {
+                            Ok((imported, local_cal)) => {
+                                let backup_path =
+                                    crate::config::backup_current_settings_before_import(now);
+                                self.apply_imported_config(ctx, imported, local_cal, now);
+                                let msg = if backup_path.is_some() {
+                                    "已导入配置并立即生效（旧配置已自动备份）"
+                                } else {
+                                    "已导入配置并立即生效"
+                                };
+                                self.settings_ui.set_save_feedback(true, msg);
+                                self.say_bubble("配置已导入", msg, None, None, 4.0);
+                            }
+                            Err(err) => {
+                                self.settings_ui
+                                    .set_save_feedback(false, format!("导入失败：{err}"));
+                                self.say_bubble("导入配置失败", err, None, None, 4.8);
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.config_import_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    fn apply_imported_config(
+        &mut self,
+        ctx: &egui::Context,
+        mut imported: Settings,
+        local_calendar_json: Option<serde_json::Value>,
+        now: chrono::DateTime<Local>,
+    ) {
+        // 跨设备角色包路径自动重匹配：若原设备角色路径在本机不存在，按包文件夹名在已安装角色中自动绑定，否则回退内置进宝。
+        if !imported.active_petpack_dir.is_empty()
+            && !std::path::Path::new(&imported.active_petpack_dir).is_dir()
+        {
+            let target_name = std::path::Path::new(&imported.active_petpack_dir)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            let remapped = target_name.and_then(|want| {
+                crate::app::petpacks::discover_installed_packs()
+                    .into_iter()
+                    .filter_map(|pack| pack.pack_dir)
+                    .find(|dir| {
+                        dir.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase() == want)
+                    })
+                    .map(|dir| dir.to_string_lossy().into_owned())
+            });
+            imported.active_petpack_dir = remapped.unwrap_or_default();
+        }
+
+        if let Some(cal_val) = local_calendar_json {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&cal_val) {
+                let cal_path = crate::config::config_dir().join("local-calendar.json");
+                let _ = pawkit_core::fs_util::atomic_write(&cal_path, &bytes);
+            }
+        }
+
+        let prev_petpack = self.settings.active_petpack_dir.clone();
+        self.settings = imported;
+        self.settings_ui.sync_drafts_from_settings(&self.settings);
+        self.save_settings_with_feedback();
+
+        // 同步桌宠舞台状态与行为参数
+        self.stage.behavior.automatic = self.settings.auto_schedule && !self.settings.office_mode;
+        self.stage.behavior.set_use_bed_prop(self.settings.show_bed_when_sleeping);
+        self.stage.behavior.set_compact_mode(self.settings.compact_mode);
+        self.stage.behavior.set_edge_peek(self.settings.edge_dock.is_some());
+        if self.settings.active_petpack_dir != prev_petpack {
+            self.petpack_loader
+                .request(self.settings.active_petpack_dir.clone(), ctx);
+        }
+
+        // 同步全部领域服务与插件状态
+        self.weather_svc.sync_config_with_positions(
+            self.settings.weather_enabled && !self.settings.disabled_plugins.contains("weather"),
+            &self.settings.office_city,
+            self.settings.office_position.clone(),
+            &self.settings.home_city,
+            self.settings.home_position.clone(),
+        );
+        let mut mail_cfg = self.settings.mail_otp.clone();
+        if self.settings.disabled_plugins.contains("mail-otp") {
+            mail_cfg.enabled = false;
+        }
+        self.mail_svc.sync_config(mail_cfg);
+        self.clip_svc.set_enabled(
+            self.settings.safe_clipboard_enabled
+                && !self.settings.disabled_plugins.contains("clipboard"),
+        );
+        let mut ai_q_cfg = self.settings.ai_quota.clone();
+        if self.settings.disabled_plugins.contains("ai-quota") {
+            ai_q_cfg.enabled = false;
+        }
+        self.ai_quota_svc.sync_config(ai_q_cfg);
+        let effective_ai_sessions = self.effective_ai_sessions_config();
+        self.ai_sessions_svc.sync(&effective_ai_sessions);
+        if !effective_ai_sessions.enabled {
+            self.notify_queue.clear_category(NotifyCategory::AiSession);
+            self.sync_bubble_from_queue();
+            self.renderer.paw_panel.set_ai_sessions_snapshot(None);
+            self.settings_ui.ai_sessions_snap = Default::default();
+        }
+        let mut stock_cfg = self.settings.stock_watch.clone();
+        if self.settings.disabled_plugins.contains("stock-watch") {
+            stock_cfg.enabled = false;
+        }
+        self.stock_svc.update_config(stock_cfg);
+        self.bt_svc.sync_enabled(
+            !self.settings.disabled_plugins.contains("device-hud")
+                && (self.settings.bluetooth_battery_remind
+                    || self.settings.bluetooth_connection_remind
+                    || (self.settings.capsule_show_wireless
+                        && !self.settings.capsule_wireless_pinned.is_empty())),
+        );
+        self.sync_lyrics_and_calendar_configs_if_changed();
+        self.calendar_svc.refresh_now();
+        self.sync_plugins_and_themes_if_changed(ctx);
+        self.push_plugin_and_theme_snapshots();
+        self.apply_active_theme_pack(ctx);
+        self.sync_backdrop_luma_sampler(ctx);
+        self.execute_command(
+            now,
+            StageCommand::ApplyPawTabPreset(self.settings.effective_paw_enabled_tabs()),
+        );
+        ctx.request_repaint();
+    }
+
     fn sync_backdrop_luma_sampler(&mut self, ctx: &egui::Context) {
-        let now = Local::now();
+        let now = crate::shell::system_clock::local_now();
         let minute = (now.hour() * 60 + now.minute()) as u16;
         let skin = crate::ui::theme::resolve_effective_desktop_skin(
             ctx,

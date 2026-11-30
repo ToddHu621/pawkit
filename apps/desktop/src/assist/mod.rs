@@ -398,6 +398,94 @@ pub fn spawn_pick_folder(
         .map(|_| rx)
 }
 
+/// 异步原生单文件保存选择器（在独立 STA 后台线程运行 `IFileSaveDialog`，不阻塞界面绘制）。
+pub fn spawn_save_single_file(
+    title: &'static str,
+    default_file_name: String,
+    default_ext: &'static str,
+    filter_name: &'static str,
+    filter_spec: &'static str,
+    on_done: impl FnOnce() + Send + 'static,
+) -> Option<mpsc::Receiver<Option<PathBuf>>> {
+    let (tx, rx) = mpsc::channel();
+    FILE_DIALOG
+        .spawn(move || {
+            let picked = save_single_path_blocking_sta(
+                title,
+                &default_file_name,
+                default_ext,
+                filter_name,
+                filter_spec,
+            );
+            let _ = tx.send(picked);
+            on_done();
+        })
+        .map(|_| rx)
+}
+
+fn save_single_path_blocking_sta(
+    title: &str,
+    default_file_name: &str,
+    default_ext: &str,
+    filter_name: &str,
+    filter_spec: &str,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+        use windows::Win32::UI::Shell::*;
+
+        let com_inited =
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let out = (|| -> Option<PathBuf> {
+            let dialog =
+                CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
+            let opts = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT;
+            let _ = dialog.SetOptions(opts);
+            let _ = dialog.SetTitle(&HSTRING::from(title));
+            let _ = dialog.SetFileName(&HSTRING::from(default_file_name));
+            let _ = dialog.SetDefaultExtension(&HSTRING::from(default_ext));
+            let h_name = HSTRING::from(filter_name);
+            let h_spec = HSTRING::from(filter_spec);
+            let all_name = HSTRING::from("所有文件");
+            let all_spec = HSTRING::from("*.*");
+            let filters = [
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(h_name.as_ptr()),
+                    pszSpec: PCWSTR(h_spec.as_ptr()),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(all_name.as_ptr()),
+                    pszSpec: PCWSTR(all_spec.as_ptr()),
+                },
+            ];
+            let _ = dialog.SetFileTypes(&filters);
+            if dialog.Show(None).is_err() {
+                return None;
+            }
+            let item = dialog.GetResult().ok()?;
+            let ptr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = ptr.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(ptr.0 as _));
+            path
+        })();
+        if com_inited {
+            CoUninitialize();
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, default_file_name, default_ext, filter_name, filter_spec);
+        None
+    }
+}
+
 /// 异步原生单文件选择器（支持扩展名筛选，如 `.ics` 日历文件）。
 pub fn spawn_pick_single_file(
     title: &'static str,
