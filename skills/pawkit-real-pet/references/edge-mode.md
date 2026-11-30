@@ -19,6 +19,6 @@ Pawkit 在 `crates/pawkit-pet/src/jb6_book.rs` 的 `EdgePeekSprite::load` 加载
 
 ## 合成与验收
 
-- 运行时 `src/ui/stage_view/edge_blink.rs` 用原纹理在眼周局部收合再展开，保留脸、耳、爪和透明外轮廓。应有自然的睁眼、半闭、闭眼和回开，不等间距触发，空闲时只为下一次眨眼安排刷新。镜像右侧时随图映射眼位和命中。开启「减弱动态效果」时验证贴边保持稳定。
+- 运行时 `apps/desktop/src/ui/stage_view/edge_blink.rs` 用原纹理在眼周局部收合再展开，保留脸、耳、爪和透明外轮廓。应有自然的睁眼、半闭、闭眼和回开，不等间距触发，空闲时只为下一次眨眼安排刷新。镜像右侧时随图映射眼位和命中。开启「减弱动态效果」时验证贴边保持稳定。
 - 同一角色贴左、右、底边，分别等到完整眨眼周期。以实际桌面尺寸在亮暗背景、65% 和 100% 缩放下观察。检查瞳孔闭合完整，眼外没有错位、硬贴片或毛边闪动，可见头爪能拖，透明区域可点到桌面。
 - 验证沿边拖动和主动拖离，拖出后恢复完整角色。再试办公切入贴边、贴边回桌面，以及任务栏和副屏布局。可参考 `blink_closes_reopens_and_sleeps_between_events`、`edge_peek_dock_modes_transform_petting_and_non_occluding_bubbles` 与 `edge_drag_lifts_full_pet_before_release`。独立角色的左右和底边标注用 [角色包预检](pawkit-petpack.md) 检查。

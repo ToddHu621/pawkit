@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart TB
-    Host["宿主应用门面 (pawkit / src/)<br/>外壳窗口 · 百宝袋/设置/舞台模块化 UI · src/assist 门面"]
+    Host["宿主应用门面 (apps/desktop)<br/>外壳窗口 · 百宝袋/设置/舞台模块化 UI · assist 门面"]
     Core["微内核 SDK 与基础运行时 (crates/pawkit-core)<br/>PawkitPlugin · PluginRegistry · WidgetTree · PawThemePack · PetTypes · Lane"]
     Pet["桌宠独立动画/行为引擎 (crates/pawkit-pet)<br/>五枢纽姿态状态机 · JB6 关键帧图集 · 触碰微形变 · 舞台评估器"]
     Ext["外部扩展运行时 (crates/pawkit-ext)<br/>插件扫描 · JSON IPC 沙箱执行 · 主题包扫描与色板映射"]
@@ -35,14 +35,14 @@ flowchart TB
 | **桌宠独立引擎** | `crates/pawkit-pet` | 纯 Rust 桌宠行为状态机 `behavior`、画格图集解码 `jb6_book`、特征点 `landmarks`、办公道具 `office`、抚摸互动 `petting` 与触碰形变 `touch_deform`，与宿主窗口/UI 零耦合 |
 | **外部扩展运行时** | `crates/pawkit-ext` | 扫描 `%APPDATA%\Peeko\plugins\` 与 `%APPDATA%\Peeko\themes\`；通过 `PawkitPlugin` 适配器托管外部可执行程序，执行 Win32 Job Object 隔离、超时熔断与单行 JSON 协议编解码；校验并加载 `.pawtheme.json` 主题包 |
 | **内置独立插件（10 个）** | `plugins/*` | 10 个独立领域 Rust Crate，仅依赖 `pawkit-core` 与各自必需协议库，零 UI 耦合、可独立运行单元测试 |
-| **宿主门面** | `src/`（含 `src/assist/`） | 装配桌宠引擎、内置插件与外部扩展，把 `PluginRegistrySnapshot` 零锁渲染到模块化百宝袋面板与桌面胶囊，并消费 `NoticeRequest` 与 `PetSignal` 驱动桌宠反馈 |
+| **宿主门面** | `apps/desktop/src/`（含 `assist/`） | 装配桌宠引擎、内置插件与外部扩展，把 `PluginRegistrySnapshot` 零锁渲染到模块化百宝袋面板与桌面胶囊，并消费 `NoticeRequest` 与 `PetSignal` 驱动桌宠反馈 |
 
 ### 角色包与办公渲染
 
 - `pawkit-core::PetProfile` 提供宿主与角色包共用的宠物档案。
-- `pawkit-pet::petpack` 管理清单、校验、发现及动作素材加载，宿主 `src/app/petpacks.rs` 负责设置入口、目录选择和后台调度。
-- 办公渲染集中在 `src/ui/office/`，分享卡片渲染位于 `src/ui/share_card.rs`。
-- 仓库中的 `assets/petpacks/` 随发行脚本部署到程序同级的 `petpacks/`。用户导入的角色使用原有用户资料目录。
+- `pawkit-pet::petpack` 管理清单、校验、发现及动作素材加载，宿主 `apps/desktop/src/app/petpacks.rs` 负责设置入口、目录选择和后台调度。
+- 办公渲染集中在 `apps/desktop/src/ui/office/`，分享卡片渲染位于 `apps/desktop/src/ui/share_card.rs`。
+- 仓库中的 `resources/petpacks/` 随发行脚本部署到程序同级的 `petpacks/`。用户导入的角色使用原有用户资料目录。
 
 ### 10 个内置独立插件 Crate 清单
 
@@ -216,7 +216,7 @@ impl PawkitPlugin for DemoPlugin {
 └── run.ps1        # 入口脚本或可执行文件（由 plugin.json 的 entry/args 指定）
 ```
 
-> 官方完整示例见 [examples/plugins/hello-status/](../examples/plugins/hello-status/)。
+> 官方完整示例见 [samples/plugins/hello-status/](../samples/plugins/hello-status/)。
 
 ### 3.2 `plugin.json` 清单规范
 
@@ -355,7 +355,7 @@ Pawkit 支持通过纯声明式 JSON 文件扩展百宝袋与桌面胶囊的视�
 %APPDATA%\Peeko\themes\<id>.pawtheme.json
 ```
 
-> 官方暗色暖琥珀主题示例见 [examples/themes/midnight-amber.pawtheme.json](../examples/themes/midnight-amber.pawtheme.json)。
+> 官方暗色暖琥珀主题示例见 [samples/themes/midnight-amber.pawtheme.json](../samples/themes/midnight-amber.pawtheme.json)。
 
 ### 4.2 清单结构与校验规则（`PawThemePack`）
 

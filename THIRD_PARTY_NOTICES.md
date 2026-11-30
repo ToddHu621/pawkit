@@ -36,17 +36,17 @@ Pawkit uses these crates unmodified from crates.io. In accordance with MPL-2.0 �
 
 ---
 
-## 2. Modified Vendored Crates (`vendor/`, Apache-2.0 §4(b) Notice)
+## 2. Modified Vendored Crates (`third_party/`, Apache-2.0 §4(b) Notice)
 
-Pawkit includes local patches under `vendor/` (wired via `[patch.crates-io]` in `Cargo.toml`) to upstream MIT/Apache-2.0 crates:
+Pawkit includes local patches under `third_party/` (wired via `[patch.crates-io]` in `Cargo.toml`) to upstream MIT/Apache-2.0 crates:
 
-- **`vendor/eframe` (based on `eframe` 0.31.1, MIT OR Apache-2.0)**:
+- **`third_party/eframe` (based on `eframe` 0.31.1, MIT OR Apache-2.0)**:
   - Modified by Pawkit Contributors to support independent root-viewport DPI scaling (`set_root_viewport_scale`, `scale_root_input`, `scale_root_output`) without scaling secondary settings viewports, plus Windows transparent layered stage compatibility adjustments.
-- **`vendor/egui` (based on `egui` 0.31.1, MIT OR Apache-2.0)**:
+- **`third_party/egui` (based on `egui` 0.31.1, MIT OR Apache-2.0)**:
   - Vendored and adjusted by Pawkit Contributors for Pawkit desktop UI rendering consistency.
-- **`vendor/imap` (based on `imap` 2.4.1, MIT OR Apache-2.0)**:
+- **`third_party/imap` (based on `imap` 2.4.1, MIT OR Apache-2.0)**:
   - Modified by Pawkit Contributors to track stream desynchronization (`desynced` flag on `Connection`) and return `Error::ConnectionLost` instead of panicking via `assert_eq!` when a tagged response mismatches after an interrupted read.
-- **`vendor/imap-proto` (based on `imap-proto` 0.10.2, MIT OR Apache-2.0)** & **`vendor/ureq` (based on `ureq` 2.12.1, MIT OR Apache-2.0)**:
+- **`third_party/imap-proto` (based on `imap-proto` 0.10.2, MIT OR Apache-2.0)** & **`third_party/ureq` (based on `ureq` 2.12.1, MIT OR Apache-2.0)**:
   - Vendored alongside the workspace for deterministic offline builds and transport compatibility.
 
 ---

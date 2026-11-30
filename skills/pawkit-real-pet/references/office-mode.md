@@ -14,7 +14,7 @@
 3. **把柔化限在爪根与胸毛的重叠区。** 由胸毛渐接到前臂，腕部和趾尖保持清晰。使用透明贴图或网格着色时，沿用渲染器的预乘透明度约定。Pawkit 当前 egui 爪网格用 `Color32::WHITE.gamma_multiply` 等比衰减颜色和透明度。用亮、暗背景分别观察，接缝发白或出现黑边时先核对这一步。趾尖仍应有可见落点与轻微接触阴影。
 4. **让动作和命中沿用同一套位置。** 让肩胸带动爪根，用已有的键帽和鼠标接触点驱动爪尖，换键时抬腕、移动并落下。检查鼠标跨到键盘、相邻键、远键及左右爪同时工作时的过渡。渲染、命中与窗口范围共用更新后的爪形，检查根部透明区、键鼠间缝隙和趴睡接管时的点击。
 
-进宝的运行时入口在 `src/ui/office/desk.rs`。查 `DeskLayout::paw_placement` 确认落点，查 `jinbao_paw_bands` 和 `paint_front_paw` 确认前臂曲线及爪根混合。复核 `foreleg` 的绘制与命中调用，以及 `moving_paw_opacity` 在入睡时交接两套爪。独立角色包先核对其素材和采样入口。
+进宝的运行时入口在 `apps/desktop/src/ui/office/desk.rs`。查 `DeskLayout::paw_placement` 确认落点，查 `jinbao_paw_bands` 和 `paint_front_paw` 确认前臂曲线及爪根混合。复核 `foreleg` 的绘制与命中调用，以及 `moving_paw_opacity` 在入睡时交接两套爪。独立角色包先核对其素材和采样入口。
 
 ## 画格与合成
 
@@ -26,7 +26,7 @@
 
 | 路径 | 文件与运行时 |
 | --- | --- |
-| 内置进宝 | `assets/office-poses/` 里的 `jinbao-office-upright.png`、`jinbao-office-bow-strip.png`（8 × 256×256）、`jinbao-office-nap-strip.png`（12 × 256×256）和两张 `jinbao-office-paw-*.png` 通过 `include_bytes!` 编译进程序。该案例低头与入睡分别用两条图条，共享低头末姿。修改这些文件后必须重新构建。 |
+| 内置进宝 | `resources/office-poses/` 里的 `jinbao-office-upright.png`、`jinbao-office-bow-strip.png`（8 × 256×256）、`jinbao-office-nap-strip.png`（12 × 256×256）和两张 `jinbao-office-paw-*.png` 通过 `include_bytes!` 编译进程序。该案例低头与入睡分别用两条图条，共享低头末姿。修改这些文件后必须重新构建。 |
 | 独立角色包 | `pet-manifest.json` 的可选 `office_file` 指向包内办公清单。当前读取逐帧低头和双爪采样。趴睡会取该角色自己的 `blink` 姿态作回退，完整进宝式趴睡、单独正脸和爪纹理需要目标运行时另行支持。 |
 
 独立包的办公清单在 `crates/pawkit-pet/src/office.rs` 定义。当前字段如下：
@@ -43,4 +43,4 @@
 - 在指定 Release 中跑「鼠标驻留 → 双爪打字并低头 → 连续打字中的短停 → 抬头 → 闲置入睡 → 键盘唤醒」和「入睡到一半用鼠标打断」。当前进宝办公入睡门槛是系统空闲约 60 秒。用鼠标移动、左右键与滚轮分别唤醒，检查旧的鼠标接触状态不会复活。
 - 改前爪时，至少取抬头搭爪、低头按键、换键抬爪三个姿态定位接缝，再连播检查腕部走向与落点。涉及入睡时补看独立活动爪交接到睡姿自带爪的那几帧。尽量用同背景、缩放和输入顺序对比修复前后。用真实渲染代码生成的逐帧预览也能排查接缝，交付时注明哪些姿态在发布程序窗口实际看到。
 - 在 65% 与 100% 桌宠缩放下看胸部点击、按住拖动、键盘鼠标接触和减弱动态效果。输入隐私模式按产品预期检查，测试用无敏感内容的键位。
-- 前爪回归可从 `office_jinbao_paws_blend_at_the_keyboard_rim_and_land_on_target` 验证低位爪根、爪尖落点和过渡颜色，再跑 `office_foreleg_seam_and_napping_head_are_always_selectable` 及改动相关的键鼠、低头和趴睡测试。需要验证包的实际素材加载时，找到 `src/ui/office/desk.rs` 的 `office_selected_pack_smoke`，按其跳过提示指定新包目录，再用 Release 运行该测试。
+- 前爪回归可从 `office_jinbao_paws_blend_at_the_keyboard_rim_and_land_on_target` 验证低位爪根、爪尖落点和过渡颜色，再跑 `office_foreleg_seam_and_napping_head_are_always_selectable` 及改动相关的键鼠、低头和趴睡测试。需要验证包的实际素材加载时，找到 `apps/desktop/src/ui/office/desk.rs` 的 `office_selected_pack_smoke`，按其跳过提示指定新包目录，再用 Release 运行该测试。

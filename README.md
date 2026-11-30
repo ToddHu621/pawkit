@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/pawkit-logo.png" alt="小兜 Pawkit Logo" width="88" height="88" />
+<img src="resources/pawkit-logo.png" alt="小兜 Pawkit Logo" width="88" height="88" />
 
 # 小兜 · Pawkit
 
@@ -181,18 +181,20 @@ cargo test --locked --workspace
 cargo build --locked --release --bin pawkit --target x86_64-pc-windows-msvc
 
 # 一键打包图形安装包（Setup.exe）+ 绿色便携包（.zip）+ SHA256SUMS.txt
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build\package.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tooling\build\package.ps1
 ```
 
 <details>
 <summary><b>📂 仓库架构与插件扩展说明（点击展开）</b></summary>
 
-- `src/`：宿主窗口、透明舞台、百宝袋面板、设置中心与 Windows 壳层/托盘服务
+- `apps/desktop/`：宿主桌面客户端（窗口壳层、透明舞台、百宝袋面板、设置中心与系统托盘服务）
 - `crates/`：`pawkit-core`（微内核 SDK）、`pawkit-pet`（桌宠动画引擎）、`pawkit-ext`（外部插件与主题运行时）
 - `plugins/`：10 个内置独立领域插件 Crate（架构详见 [docs/plugin-architecture.md](docs/plugin-architecture.md)）
-- `assets/petpacks/`：随包内置角色包（橘虎斑、暹罗猫、柴犬）
+- `resources/`：品牌图标、默认桌宠素材与随包内置角色包（`resources/petpacks/`：橘虎斑、暹罗猫、柴犬）
+- `samples/`：官方外部插件示例与 `.pawtheme.json` 主题包示例
 - `skills/pawkit-real-pet/`：真实宠物桌宠制作 AI Agent Skill（含动作/办公/贴边规范与 `check_petpack.py` 质检脚本）
-- `scripts/`：打包校验、NSIS 安装包脚本与美术导出工具
+- `tooling/`：打包校验、NSIS 安装包脚本与美术导出工具
+- `third_party/`：随工作区维护的少量开源依赖本地补丁（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）
 - **双轨扩展**：支持在 `%APPDATA%\Peeko\plugins\` 放置外部进程 JSON IPC 插件、在 `%APPDATA%\Peeko\themes\` 放置 `.pawtheme.json` 主题包，或启用 `127.0.0.1` Notice API 让本地脚本/AI Agent 向小兜推送提醒。
 
 </details>

@@ -12,9 +12,11 @@ __pycache__/
 /docs/*-implementation-plan.md
 /petpacks/**/*.zip
 /assets/petpacks/**/*.zip
+/resources/petpacks/**/*.zip
 # Exclude proprietary HarmonyOS Sans font files from public MIT git repository
 # (Pawkit automatically falls back to Windows Segoe UI / Microsoft YaHei UI when absent)
 /assets/fonts/
+/resources/fonts/
 *.log
 *.pdb
 *.dmp

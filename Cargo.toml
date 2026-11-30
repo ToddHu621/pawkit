@@ -1,31 +1,7 @@
-[package]
-name = "pawkit"
-version = "0.1.1"
-edition = "2021"
-license = "MIT"
-description = "小兜 · Pawkit：真宠桌面陪伴与轻提醒客户端"
-default-run = "pawkit"
-
-[lib]
-name = "pawkit"
-path = "src/lib.rs"
-
-[[bin]]
-name = "pawkit"
-path = "src/main.rs"
-
-[features]
-art-tools = []
-
-[[example]]
-name = "export_action_videos"
-path = "scripts/art/export_action_videos.rs"
-required-features = ["art-tools"]
-
 [workspace]
 resolver = "2"
 members = [
-    ".",
+    "apps/desktop",
     "crates/pawkit-core",
     "crates/pawkit-ext",
     "crates/pawkit-pet",
@@ -40,91 +16,20 @@ members = [
     "plugins/messenger",
     "plugins/stock-watch",
 ]
-default-members = ["."]
-exclude = ["vendor"]
+default-members = ["apps/desktop"]
+exclude = ["third_party"]
+
+[workspace.package]
+version = "0.1.1"
+edition = "2021"
+license = "MIT"
 
 [patch.crates-io]
-imap = { path = "vendor/imap" }
-imap-proto = { path = "vendor/imap-proto" }
-eframe = { path = "vendor/eframe" }
-egui = { path = "vendor/egui" }
-ureq = { path = "vendor/ureq" }
-
-[dependencies]
-pawkit-core = { path = "crates/pawkit-core" }
-pawkit-ext = { path = "crates/pawkit-ext" }
-pawkit-pet = { path = "crates/pawkit-pet" }
-pawkit-plugin-mail-otp = { path = "plugins/mail-otp" }
-pawkit-plugin-calendar = { path = "plugins/calendar" }
-pawkit-plugin-ai-quota = { path = "plugins/ai-quota" }
-pawkit-plugin-ai-sessions = { path = "plugins/ai-sessions" }
-pawkit-plugin-clipboard = { path = "plugins/safe-clipboard" }
-pawkit-plugin-lyrics = { path = "plugins/lyrics" }
-pawkit-plugin-bluetooth = { path = "plugins/bluetooth" }
-pawkit-plugin-weather = { path = "plugins/weather" }
-pawkit-plugin-messenger = { path = "plugins/messenger" }
-pawkit-plugin-stock-watch = { path = "plugins/stock-watch" }
-eframe = { version = "0.31", default-features = false, features = ["glow", "wgpu", "default_fonts"] }
-egui_extras = { version = "0.31", default-features = false, features = ["svg", "image"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
-raw-window-handle = "0.6"
-ab_glyph = "0.2"
-chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
-ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
-
-[target.'cfg(windows)'.dependencies]
-wgpu = { version = "24", default-features = false, features = ["dx12"] }
-memmap2 = "0.9.12"
-windows = { version = "0.58", features = [
-  "Win32_Foundation",
-  "Win32_Graphics_Gdi",
-  "Win32_Graphics_Dwm",
-  "Win32_System_LibraryLoader",
-  "Win32_System_Memory",
-  "Win32_System_Com",
-  "Win32_System_WinRT",
-  "Win32_System_WinRT_Composition",
-  "UI_Composition",
-  "UI_Composition_Desktop",
-  "System",
-  "Foundation_Numerics",
-  "Win32_System_DataExchange",
-  "Win32_System_Power",
-  "Win32_System_Registry",
-  "Win32_System_SystemInformation",
-  "Win32_System_Threading",
-  "Win32_System_RemoteDesktop",
-  "Win32_System_Diagnostics_ToolHelp",
-  "Win32_System_Diagnostics_Debug",
-  "Win32_Storage_FileSystem",
-  "Win32_Storage_Packaging_Appx",
-  "Win32_Media_Audio",
-  "Win32_Media_Audio_Endpoints",
-  "Win32_UI_Input_KeyboardAndMouse",
-  "Win32_UI_Accessibility",
-  "Win32_UI_HiDpi",
-  "Win32_UI_Shell",
-  "Win32_UI_Shell_Common",
-  "Win32_UI_Shell_PropertiesSystem",
-  "Win32_UI_WindowsAndMessaging",
-  "Win32_System_Ole",
-  "Win32_Security",
-  "Win32_Devices_DeviceAndDriverInstallation",
-  "Win32_Devices_Properties",
-  "Devices_Bluetooth",
-  "Devices_Enumeration",
-  "Networking_Connectivity",
-  "Media_Control",
-  "Storage_Streams",
-  "Foundation",
-  "Foundation_Collections",
-  "ApplicationModel",
-  "UI_Notifications",
-  "UI_Notifications_Management",
-] }
+imap = { path = "third_party/imap" }
+imap-proto = { path = "third_party/imap-proto" }
+eframe = { path = "third_party/eframe" }
+egui = { path = "third_party/egui" }
+ureq = { path = "third_party/ureq" }
 
 [profile.dev.package.pawkit-pet]
 opt-level = 2

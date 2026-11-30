@@ -59,7 +59,7 @@ impl PetProfile {
     }
 }
 
-/// 解析素材路径：支持安装目录 `assets/`、外部链接指针 `assets_path.txt`、本地 `assets/` 及工作区根资产目录。
+/// 解析素材路径：支持安装目录 `assets/` / `resources/`、外部链接指针 `assets_path.txt`、本地及工作区根资源目录。
 #[derive(Clone, Debug)]
 pub struct AssetPaths {
     pub motion_jb6: Option<PathBuf>,
@@ -83,6 +83,7 @@ impl AssetPaths {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(exe_dir) = exe.parent() {
                 roots.push(exe_dir.join("assets"));
+                roots.push(exe_dir.join("resources"));
                 if let Ok(ptr) = std::fs::read_to_string(exe_dir.join("assets_path.txt")) {
                     let trimmed = ptr.trim();
                     if !trimmed.is_empty() {
@@ -93,6 +94,7 @@ impl AssetPaths {
                 let mut cur = Some(exe_dir);
                 for _ in 0..5 {
                     if let Some(d) = cur {
+                        roots.push(d.join("resources"));
                         roots.push(d.join("assets"));
                         cur = d.parent();
                     }
@@ -101,14 +103,17 @@ impl AssetPaths {
         }
         if let Ok(cwd) = std::env::current_dir() {
             for ancestor in cwd.ancestors().take(4) {
+                roots.push(ancestor.join("resources"));
                 roots.push(ancestor.join("assets"));
             }
         }
         #[cfg(any(debug_assertions, test))]
         {
             let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            roots.push(manifest_dir.join("resources"));
             roots.push(manifest_dir.join("assets"));
             if let Some(ws_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+                roots.push(ws_root.join("resources"));
                 roots.push(ws_root.join("assets"));
             }
         }

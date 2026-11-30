@@ -7,12 +7,12 @@ Thank you for your interest in contributing to **小兜 · Pawkit**!
 1. **Rust Toolchain**: Rust `1.81+` (Edition 2021) with the `x86_64-pc-windows-msvc` target (`rustup target add x86_64-pc-windows-msvc`).
 2. **Visual Studio Build Tools / Windows 10 or 11 SDK**:
    - MSVC C++ linker (`link.exe`).
-   - Windows Resource Compiler (`rc.exe`), used by `build.rs` to embed `app.rc` (`assets/pawkit.ico`, `pawkit.manifest`, and `VERSIONINFO`).
-3. **NSIS 3.13** *(optional, for building `Pawkit-Setup-*.exe`)*: install locally or let `scripts/build/package.ps1` fetch and SHA-256-verify NSIS into `target/tools/`.
+   - Windows Resource Compiler (`rc.exe`), used by `apps/desktop/build.rs` to embed `app.rc` (`resources/pawkit.ico`, `pawkit.manifest`, and `VERSIONINFO`).
+3. **NSIS 3.13** *(optional, for building `Pawkit-Setup-*.exe`)*: install locally or let `tooling/build/package.ps1` fetch and SHA-256-verify NSIS into `target/tools/`.
 
 ## Workspace Structure (14 Crates)
 
-- `.` (`pawkit`): Host desktop shell, Win32 transparent layered stage, tray, Paw Panel, Settings UI.
+- `apps/desktop` (`pawkit`): Host desktop shell, Win32 transparent layered stage, tray, Paw Panel, Settings UI.
 - `crates/pawkit-core`: Microkernel plugin SDK (`PawkitPlugin`, `PluginRegistry`, `WidgetTree`), shared pet types, atomic persistence, network proxy helpers.
 - `crates/pawkit-pet`: Pure-Rust pet behavior state machine, keyframe/JB6 atlas loader, petting & touch deformation engine.
 - `crates/pawkit-ext`: External JSON-IPC plugin runner & `.pawtheme.json` theme pack loader.
@@ -37,7 +37,7 @@ cargo build --locked --release --bin pawkit --target x86_64-pc-windows-msvc
 Package a portable ZIP and Windows installer:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build\package.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tooling\build\package.ps1
 ```
 
 ## Code Quality & Pull Request Checklist
