@@ -36,6 +36,9 @@ struct CapsuleExtras<'a> {
 
 const AI_SESSION_COMPLETED_RECENT_SECS: i64 = 900;
 const AI_SESSION_MAX_VISIBLE_ORBS: usize = 2;
+const MAX_CAPSULE_AI_QUOTA_RINGS: usize = 4;
+const AI_QUOTA_RING_SLOT_W: f32 = 23.0;
+const AI_QUOTA_RING_GAP: f32 = 5.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum AiProviderOrbKind {
@@ -60,6 +63,22 @@ struct AiSessionCapsuleStrip {
     overflow_providers: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AiSessionCapsuleLayout {
+    /// 与顶部已展示的 AI 额度环同品牌的会话状态：分别直接挂载到各自品牌的额度圆环上（零重复图标、零额外占宽）。
+    merged_on_quota: Vec<AiProviderCapsuleOrb>,
+    /// 未在额度环展示的品牌（或未开启额度环时），在右侧以「品牌图标 + 活体波形」药丸形态独立呈现。
+    standalone: Option<AiSessionCapsuleStrip>,
+}
+
+impl AiSessionCapsuleLayout {
+    fn merged_for(&self, provider: AiProvider) -> Option<&AiProviderCapsuleOrb> {
+        self.merged_on_quota
+            .iter()
+            .find(|orb| agent_provider_to_ai_provider(orb.provider) == Some(provider))
+    }
+}
+
 fn agent_provider_to_ai_provider(
     provider: crate::assist::ai_sessions::AgentProvider,
 ) -> Option<crate::assist::AiProvider> {
@@ -82,18 +101,25 @@ fn agent_provider_sort_rank(provider: crate::assist::ai_sessions::AgentProvider)
     }
 }
 
-fn resolve_ai_session_capsule_strip(
+fn resolve_ai_session_capsule_layout(
     settings: &Settings,
     snap: Option<&crate::assist::ai_sessions::AgentSessionSnapshot>,
     acked_completed: Option<&std::collections::HashMap<String, i64>>,
+    shown_quota_providers: &[crate::assist::AiProvider],
     now_ts: i64,
-) -> Option<AiSessionCapsuleStrip> {
+) -> AiSessionCapsuleLayout {
     use crate::assist::ai_sessions::{AgentProvider, SessionPhase};
 
+    let empty = AiSessionCapsuleLayout {
+        merged_on_quota: Vec::new(),
+        standalone: None,
+    };
     if !super::ai_sessions_is_active(settings) || !settings.ai_sessions.show_capsule_indicator {
-        return None;
+        return empty;
     }
-    let snap = snap?;
+    let Some(snap) = snap else {
+        return empty;
+    };
     let ref_ts = snap.last_scan_ts.unwrap_or(now_ts);
 
     let mut buckets: Vec<AiProviderCapsuleOrb> = Vec::new();
@@ -151,7 +177,7 @@ fn resolve_ai_session_capsule_strip(
     }
 
     if buckets.is_empty() {
-        return None;
+        return empty;
     }
 
     for entry in &mut buckets {
@@ -164,7 +190,28 @@ fn resolve_ai_session_capsule_strip(
         };
     }
 
-    buckets.sort_by(|a, b| {
+    // 同品牌智能合一：凡胶囊已展示对应品牌的额度圆环，直接挂载到该品牌的额度环上，零重复图标；
+    // 其余未配置额度环的品牌才在右侧独立渲染药丸。
+    let mut merged_on_quota = Vec::new();
+    let mut remaining = Vec::new();
+    for bucket in buckets {
+        let on_quota_ring = agent_provider_to_ai_provider(bucket.provider)
+            .is_some_and(|p| shown_quota_providers.contains(&p));
+        if on_quota_ring {
+            merged_on_quota.push(bucket);
+        } else {
+            remaining.push(bucket);
+        }
+    }
+
+    if remaining.is_empty() {
+        return AiSessionCapsuleLayout {
+            merged_on_quota,
+            standalone: None,
+        };
+    }
+
+    remaining.sort_by(|a, b| {
         a.kind
             .cmp(&b.kind)
             .then_with(|| (b.unread_completed_count > 0).cmp(&(a.unread_completed_count > 0)))
@@ -172,30 +219,237 @@ fn resolve_ai_session_capsule_strip(
             .then_with(|| agent_provider_sort_rank(a.provider).cmp(&agent_provider_sort_rank(b.provider)))
     });
 
-    let total = buckets.len();
+    let total = remaining.len();
     let overflow_providers = total.saturating_sub(AI_SESSION_MAX_VISIBLE_ORBS);
-    buckets.truncate(AI_SESSION_MAX_VISIBLE_ORBS);
-    Some(AiSessionCapsuleStrip {
-        orbs: buckets,
-        overflow_providers,
-    })
+    remaining.truncate(AI_SESSION_MAX_VISIBLE_ORBS);
+    AiSessionCapsuleLayout {
+        merged_on_quota,
+        standalone: Some(AiSessionCapsuleStrip {
+            orbs: remaining,
+            overflow_providers,
+        }),
+    }
+}
+
+fn ai_session_pill_width(orb: &AiProviderCapsuleOrb, s: f32) -> f32 {
+    let count_num = match orb.kind {
+        AiProviderOrbKind::Blocked => orb.blocked_count,
+        AiProviderOrbKind::Running => orb.active_count,
+        AiProviderOrbKind::Completed => 0,
+    };
+    let base = match orb.kind {
+        AiProviderOrbKind::Running => 32.0 * s,
+        AiProviderOrbKind::Blocked | AiProviderOrbKind::Completed => 29.0 * s,
+    };
+    if count_num > 1 {
+        base + 8.5 * s
+    } else {
+        base
+    }
 }
 
 fn ai_session_capsule_strip_width(strip: &AiSessionCapsuleStrip, s: f32) -> f32 {
     if strip.orbs.is_empty() {
         return 0.0;
     }
-    let orb_d = 21.5 * s;
-    let orb_gap = 4.5 * s;
-    let mut w = strip.orbs.len() as f32 * orb_d
-        + strip.orbs.len().saturating_sub(1) as f32 * orb_gap
-        + 2.0 * s;
+    let gap = 4.0 * s;
+    let mut w = strip
+        .orbs
+        .iter()
+        .map(|o| ai_session_pill_width(o, s))
+        .sum::<f32>()
+        + strip.orbs.len().saturating_sub(1) as f32 * gap;
     if strip.overflow_providers > 0 {
         w += 3.5 * s + 16.0 * s;
     }
     w
 }
 
+/// 绘制 3 根迷你活体波形竖条（区别于圆形进度环，一眼识别「AI 正在干活」）。
+fn paint_mini_ai_wave_bars(
+    painter: &egui::Painter,
+    center: Pos2,
+    bar_w: f32,
+    heights: [f32; 3],
+    gap: f32,
+    col: Color32,
+) {
+    let total_w = bar_w * 3.0 + gap * 2.0;
+    let start_x = center.x - total_w * 0.5;
+    for (idx, h) in heights.into_iter().enumerate() {
+        let bx = start_x + idx as f32 * (bar_w + gap);
+        let r = Rect::from_min_size(Pos2::new(bx, center.y - h * 0.5), Vec2::new(bar_w, h));
+        painter.rect_filled(r, bar_w * 0.5, col);
+    }
+}
+
+fn paint_mini_done_badge(
+    painter: &egui::Painter,
+    center: Pos2,
+    r: f32,
+    cutout_col: Color32,
+    done_blue: Color32,
+    detail_alpha: f32,
+    s: f32,
+) {
+    painter.circle_filled(center, r + 1.15 * s, cutout_col);
+    painter.circle_filled(center, r, linear_scale_alpha(done_blue, detail_alpha));
+    let mark_col = linear_scale_alpha(Color32::WHITE, detail_alpha);
+    let sw = (1.3 * s).max(1.1);
+    let p0 = center + Vec2::new(-1.85 * s, 0.1 * s);
+    let p1 = center + Vec2::new(-0.35 * s, 1.6 * s);
+    let p2 = center + Vec2::new(2.05 * s, -1.5 * s);
+    painter.line_segment([p0, p1], Stroke::new(sw, mark_col));
+    painter.line_segment([p1, p2], Stroke::new(sw, mark_col));
+}
+
+fn paint_mini_blocked_badge(
+    painter: &egui::Painter,
+    center: Pos2,
+    r: f32,
+    cutout_col: Color32,
+    coral: Color32,
+    detail_alpha: f32,
+    s: f32,
+) {
+    painter.circle_filled(center, r + 1.15 * s, cutout_col);
+    painter.circle_filled(center, r, linear_scale_alpha(coral, detail_alpha));
+    let mark_col = linear_scale_alpha(Color32::WHITE, detail_alpha);
+    let sw = (1.35 * s).max(1.1);
+    painter.line_segment(
+        [
+            center + Vec2::new(0.0, -2.05 * s),
+            center + Vec2::new(0.0, 0.5 * s),
+        ],
+        Stroke::new(sw, mark_col),
+    );
+    painter.circle_filled(center + Vec2::new(0.0, 1.95 * s), (0.72 * s).max(0.65), mark_col);
+}
+
+/// 将同品牌的 AI 会话状态融合叠加到已有的 AI 额度圆环上（零重复图标）。
+fn paint_ai_quota_session_overlay(
+    painter: &egui::Painter,
+    ring_c: Pos2,
+    orb: &AiProviderCapsuleOrb,
+    has_low_quota_dot: bool,
+    skin: &DesktopSkinPalette,
+    detail_alpha: f32,
+    s: f32,
+) {
+    let cutout_col = linear_scale_alpha(skin.surface, detail_alpha);
+    let done_blue = if skin.is_dark {
+        Color32::from_rgb(0x38, 0x9B, 0xFF)
+    } else {
+        Color32::from_rgb(0x1D, 0x76, 0xE8)
+    };
+    let br_center = ring_c + Vec2::new(7.4 * s, 6.8 * s);
+    let badge_r = 4.4 * s;
+
+    match orb.kind {
+        AiProviderOrbKind::Blocked => {
+            if orb.blocked_count > 1 {
+                let txt = if orb.blocked_count > 9 {
+                    "!9+".to_owned()
+                } else {
+                    format!("!{}", orb.blocked_count)
+                };
+                let mut font = tfont_w(Surface::Capsule, TypeRole::Axis, Weight::Semibold, s);
+                font.size = (8.0 * s).max(7.4);
+                let g = painter.layout_no_wrap(txt, font, Color32::WHITE);
+                let ph = 9.2 * s;
+                let pw = (g.size().x + 4.4 * s).max(ph);
+                let pr = Rect::from_center_size(br_center, Vec2::new(pw, ph));
+                painter.rect_filled(pr.expand(1.0 * s), (ph + 2.0 * s) * 0.5, cutout_col);
+                painter.rect_filled(pr, ph * 0.5, linear_scale_alpha(skin.coral, detail_alpha));
+                paint_crisp_galley(
+                    painter,
+                    pr.center() - g.mesh_bounds.center().to_vec2(),
+                    g,
+                    linear_scale_alpha(Color32::WHITE, detail_alpha),
+                );
+            } else {
+                paint_mini_blocked_badge(
+                    painter,
+                    br_center,
+                    badge_r,
+                    cutout_col,
+                    skin.coral,
+                    detail_alpha,
+                    s,
+                );
+            }
+        }
+        AiProviderOrbKind::Running => {
+            // 右下角：单会话画翡翠绿活体波形标；多会话画翡翠绿计数胶囊
+            if orb.active_count > 1 {
+                let txt = if orb.active_count > 9 {
+                    "9+".to_owned()
+                } else {
+                    orb.active_count.to_string()
+                };
+                let mut font = tfont_w(Surface::Capsule, TypeRole::Axis, Weight::Semibold, s);
+                font.size = (8.2 * s).max(7.6);
+                let g = painter.layout_no_wrap(txt, font, Color32::WHITE);
+                let ph = 9.2 * s;
+                let pw = (g.size().x + 4.4 * s).max(ph);
+                let pr = Rect::from_center_size(br_center, Vec2::new(pw, ph));
+                painter.rect_filled(pr.expand(1.0 * s), (ph + 2.0 * s) * 0.5, cutout_col);
+                painter.rect_filled(pr, ph * 0.5, linear_scale_alpha(skin.sage, detail_alpha));
+                paint_crisp_galley(
+                    painter,
+                    pr.center() - g.mesh_bounds.center().to_vec2(),
+                    g,
+                    linear_scale_alpha(Color32::WHITE, detail_alpha),
+                );
+            } else {
+                painter.circle_filled(br_center, badge_r + 1.15 * s, cutout_col);
+                painter.circle_filled(
+                    br_center,
+                    badge_r,
+                    linear_scale_alpha(skin.sage, detail_alpha),
+                );
+                paint_mini_ai_wave_bars(
+                    painter,
+                    br_center,
+                    (1.15 * s).max(1.0),
+                    [2.6 * s, 4.8 * s, 3.2 * s],
+                    (0.95 * s).max(0.8),
+                    linear_scale_alpha(Color32::WHITE, detail_alpha),
+                );
+            }
+            // 同品牌「A 跑完、B 还在跑」：右上角（低额度红点占位时自动避让到左下角）挂蓝 ✓ 未读完成标
+            if orb.unread_completed_count > 0 {
+                let done_c = if has_low_quota_dot {
+                    ring_c + Vec2::new(-7.4 * s, 6.8 * s)
+                } else {
+                    ring_c + Vec2::new(7.4 * s, -7.0 * s)
+                };
+                paint_mini_done_badge(
+                    painter,
+                    done_c,
+                    4.1 * s,
+                    cutout_col,
+                    done_blue,
+                    detail_alpha,
+                    s,
+                );
+            }
+        }
+        AiProviderOrbKind::Completed => {
+            paint_mini_done_badge(
+                painter,
+                br_center,
+                badge_r,
+                cutout_col,
+                done_blue,
+                detail_alpha,
+                s,
+            );
+        }
+    }
+}
+
+/// 异品牌或未开额度环时的独立右侧微标：圆角药丸 `[品牌图标 + 活体波形/状态标]`，与左侧进度圆环造型彻底区隔。
 #[allow(clippy::too_many_arguments)]
 fn paint_ai_session_capsule_strip(
     painter: &egui::Painter,
@@ -209,88 +463,56 @@ fn paint_ai_session_capsule_strip(
     s: f32,
 ) -> Option<Rect> {
     let strip_w = ai_session_capsule_strip_width(strip, s);
-    let strip_h = 22.0 * s;
+    let pill_h = 19.5 * s;
     if strip_w <= 0.0 || right_limit - strip_w < content_start + 22.0 * s {
         return None;
     }
 
     let strip_r = Rect::from_min_size(
-        Pos2::new(right_limit - strip_w, cy - strip_h * 0.5),
-        Vec2::new(strip_w, strip_h),
+        Pos2::new(right_limit - strip_w, cy - pill_h * 0.5),
+        Vec2::new(strip_w, pill_h),
     );
     let hov = interact_pos.is_some_and(|p| strip_r.expand(2.0).contains(p));
-    if hov {
-        let halo_col = linear_scale_alpha(
-            linear_premul(skin.text_primary, if skin.is_dark { 0.11 } else { 0.08 }),
-            detail_alpha,
-        );
-        painter.rect_filled(strip_r.expand2(Vec2::new(1.5 * s, 0.5 * s)), strip_h * 0.5, halo_col);
-    }
-
-    let orb_d = 21.5 * s;
-    let orb_gap = 4.5 * s;
-    let ring_r = 9.5 * s;
-    let logo_sz = 11.4 * s;
     let cutout_col = linear_scale_alpha(skin.surface, detail_alpha);
     let done_blue = if skin.is_dark {
         Color32::from_rgb(0x38, 0x9B, 0xFF)
     } else {
         Color32::from_rgb(0x1D, 0x76, 0xE8)
     };
-    let mut cursor_x = strip_r.left() + 1.0 * s;
+    let gap = 4.0 * s;
+    let logo_sz = 11.4 * s;
+    let mut cursor_x = strip_r.left();
 
     for orb in &strip.orbs {
-        let center = Pos2::new(cursor_x + orb_d * 0.5, cy);
-        let (accent, fill_a, ring_frac, ring_stroke): (Color32, f32, f32, f32) = match orb.kind {
-            AiProviderOrbKind::Blocked => (
-                skin.coral,
-                if skin.is_dark { 0.22 } else { 0.13 },
-                1.0,
-                1.85 * s,
-            ),
-            AiProviderOrbKind::Running => (
-                skin.sage,
-                if skin.is_dark { 0.16 } else { 0.10 },
-                0.72,
-                1.80 * s,
-            ),
-            AiProviderOrbKind::Completed => (
-                done_blue,
-                if skin.is_dark { 0.17 } else { 0.11 },
-                1.0,
-                1.70 * s,
-            ),
+        let pw = ai_session_pill_width(orb, s);
+        let pill_r = Rect::from_min_size(Pos2::new(cursor_x, cy - pill_h * 0.5), Vec2::new(pw, pill_h));
+        let (accent, fill_a): (Color32, f32) = match orb.kind {
+            AiProviderOrbKind::Blocked => (skin.coral, if skin.is_dark { 0.24 } else { 0.14 }),
+            AiProviderOrbKind::Running => (skin.sage, if skin.is_dark { 0.20 } else { 0.12 }),
+            AiProviderOrbKind::Completed => (done_blue, if skin.is_dark { 0.20 } else { 0.12 }),
         };
-        let disc_fill = linear_scale_alpha(
-            linear_premul(accent, if hov { (fill_a + 0.07).min(0.38) } else { fill_a }),
+        let fill = linear_scale_alpha(
+            linear_premul(accent, if hov { (fill_a + 0.08).min(0.40) } else { fill_a }),
             detail_alpha,
         );
-        painter.circle_filled(center, ring_r - 0.4 * s, disc_fill);
-
-        let track_col = linear_scale_alpha(
-            linear_premul(accent, if skin.is_dark { 0.26 } else { 0.22 }),
+        let border = linear_scale_alpha(
+            mix_rgb(skin.surface, accent, if hov { 0.56 } else { 0.40 }),
             detail_alpha,
         );
-        let arc_col = linear_scale_alpha(accent, detail_alpha);
-        island_paint::paint_progress_ring(
-            painter,
-            center,
-            ring_r,
-            ring_stroke,
-            -FRAC_PI_2,
-            TAU,
-            ring_frac,
-            track_col,
-            arc_col,
-            arc_col,
-            0.0,
+        painter.rect_filled(pill_r, pill_h * 0.5, fill);
+        painter.rect_stroke(
+            pill_r,
+            pill_h * 0.5,
+            Stroke::new((1.0 * s).max(1.0), border),
+            StrokeKind::Inside,
         );
 
+        let logo_c = Pos2::new(pill_r.left() + 5.0 * s + logo_sz * 0.5, cy);
         let logo_painted = agent_provider_to_ai_provider(orb.provider).is_some_and(|ai_prov| {
             super::ai_quota_tab::paint_pixel_snapped_logo_tinted(
                 painter,
                 painter.ctx(),
-                center,
+                logo_c,
                 logo_sz,
                 ai_prov,
                 skin.text_primary,
@@ -300,79 +522,101 @@ fn paint_ai_session_capsule_strip(
         if !logo_painted {
             super::tab_helpers::paint_sparkle_4pt(
                 painter,
-                center,
-                4.2 * s,
+                logo_c,
+                4.1 * s,
                 linear_scale_alpha(skin.text_primary, detail_alpha),
             );
         }
 
-        // 右上角微状态角标：待操作显示珊瑚红 `!`；已完成或「运行中且存在已完成未读」显示蓝色 `✓`
-        let badge_c = center + Vec2::new(7.0 * s, -6.6 * s);
-        let badge_r = 4.2 * s;
-        if orb.kind == AiProviderOrbKind::Blocked {
-            painter.circle_filled(badge_c, badge_r + 1.15 * s, cutout_col);
-            painter.circle_filled(badge_c, badge_r, linear_scale_alpha(skin.coral, detail_alpha));
-            let mark_col = linear_scale_alpha(Color32::WHITE, detail_alpha);
-            let sw = (1.35 * s).max(1.1);
-            painter.line_segment(
-                [
-                    badge_c + Vec2::new(0.0, -2.1 * s),
-                    badge_c + Vec2::new(0.0, 0.55 * s),
-                ],
-                Stroke::new(sw, mark_col),
-            );
-            painter.circle_filled(badge_c + Vec2::new(0.0, 2.0 * s), (0.72 * s).max(0.65), mark_col);
-        } else if orb.kind == AiProviderOrbKind::Completed || orb.unread_completed_count > 0 {
-            painter.circle_filled(badge_c, badge_r + 1.15 * s, cutout_col);
-            painter.circle_filled(badge_c, badge_r, linear_scale_alpha(done_blue, detail_alpha));
-            let mark_col = linear_scale_alpha(Color32::WHITE, detail_alpha);
-            let sw = (1.3 * s).max(1.1);
-            let p0 = badge_c + Vec2::new(-1.9 * s, 0.1 * s);
-            let p1 = badge_c + Vec2::new(-0.4 * s, 1.65 * s);
-            let p2 = badge_c + Vec2::new(2.1 * s, -1.55 * s);
-            painter.line_segment([p0, p1], Stroke::new(sw, mark_col));
-            painter.line_segment([p1, p2], Stroke::new(sw, mark_col));
+        let indicator_x = logo_c.x + logo_sz * 0.5 + 3.5 * s;
+        let accent_vis = linear_scale_alpha(
+            ensure_contrast_over(accent, mix_rgb(skin.surface, accent, fill_a), 3.6),
+            detail_alpha,
+        );
+        match orb.kind {
+            AiProviderOrbKind::Running => {
+                let wave_c = Pos2::new(indicator_x + 4.2 * s, cy);
+                paint_mini_ai_wave_bars(
+                    painter,
+                    wave_c,
+                    (1.6 * s).max(1.3),
+                    [4.2 * s, 8.2 * s, 5.6 * s],
+                    (1.3 * s).max(1.0),
+                    accent_vis,
+                );
+                if orb.active_count > 1 {
+                    let txt = if orb.active_count > 9 {
+                        "9+".to_owned()
+                    } else {
+                        orb.active_count.to_string()
+                    };
+                    let mut font = tfont_w(Surface::Capsule, TypeRole::Axis, Weight::Semibold, s);
+                    font.size = (9.2 * s).max(8.5);
+                    let g = painter.layout_no_wrap(txt, font, accent_vis);
+                    paint_crisp_galley(
+                        painter,
+                        Pos2::new(wave_c.x + 5.8 * s, cy - g.mesh_bounds.center().y),
+                        g,
+                        accent_vis,
+                    );
+                }
+                // 同品牌「A 跑完、B 还在跑」：右上角挂蓝 ✓ 未读完成标
+                if orb.unread_completed_count > 0 {
+                    paint_mini_done_badge(
+                        painter,
+                        Pos2::new(pill_r.right() - 2.0 * s, pill_r.top() + 2.0 * s),
+                        4.0 * s,
+                        cutout_col,
+                        done_blue,
+                        detail_alpha,
+                        s,
+                    );
+                }
+            }
+            AiProviderOrbKind::Blocked => {
+                let mark_c = Pos2::new(indicator_x + 3.0 * s, cy);
+                let sw = (1.6 * s).max(1.3);
+                painter.line_segment(
+                    [
+                        mark_c + Vec2::new(0.0, -3.2 * s),
+                        mark_c + Vec2::new(0.0, 0.7 * s),
+                    ],
+                    Stroke::new(sw, accent_vis),
+                );
+                painter.circle_filled(
+                    mark_c + Vec2::new(0.0, 2.7 * s),
+                    (0.9 * s).max(0.8),
+                    accent_vis,
+                );
+                if orb.blocked_count > 1 {
+                    let txt = if orb.blocked_count > 9 {
+                        "9+".to_owned()
+                    } else {
+                        orb.blocked_count.to_string()
+                    };
+                    let mut font = tfont_w(Surface::Capsule, TypeRole::Axis, Weight::Semibold, s);
+                    font.size = (9.2 * s).max(8.5);
+                    let g = painter.layout_no_wrap(txt, font, accent_vis);
+                    paint_crisp_galley(
+                        painter,
+                        Pos2::new(mark_c.x + 3.8 * s, cy - g.mesh_bounds.center().y),
+                        g,
+                        accent_vis,
+                    );
+                }
+            }
+            AiProviderOrbKind::Completed => {
+                let mark_c = Pos2::new(indicator_x + 3.4 * s, cy);
+                let sw = (1.55 * s).max(1.25);
+                let p0 = mark_c + Vec2::new(-2.6 * s, 0.2 * s);
+                let p1 = mark_c + Vec2::new(-0.5 * s, 2.3 * s);
+                let p2 = mark_c + Vec2::new(2.8 * s, -2.1 * s);
+                painter.line_segment([p0, p1], Stroke::new(sw, accent_vis));
+                painter.line_segment([p1, p2], Stroke::new(sw, accent_vis));
+            }
         }
 
-        // 右下角会话数角标：同一品牌同时运行或待操作超过 1 个时才显示紧凑数字
-        let count_num = match orb.kind {
-            AiProviderOrbKind::Blocked => orb.blocked_count,
-            AiProviderOrbKind::Running => orb.active_count,
-            AiProviderOrbKind::Completed => 0,
-        };
-        if count_num > 1 {
-            let count_txt = if count_num > 9 {
-                "9+".to_owned()
-            } else {
-                count_num.to_string()
-            };
-            let mut count_font = tfont_w(Surface::Capsule, TypeRole::Axis, Weight::Semibold, s);
-            count_font.size = (8.2 * s).max(7.6);
-            let cg = painter.layout_no_wrap(count_txt, count_font, Color32::WHITE);
-            let pill_h = 9.0 * s;
-            let pill_w = (cg.size().x + 4.2 * s).max(pill_h);
-            let pill_c = center + Vec2::new(7.0 * s, 6.7 * s);
-            let pill_r = Rect::from_center_size(pill_c, Vec2::new(pill_w, pill_h));
-            let pill_bg = if skin.is_dark {
-                Color32::from_rgb(0x2A, 0x31, 0x3C)
-            } else {
-                Color32::from_rgb(0x1E, 0x26, 0x33)
-            };
-            painter.rect_filled(pill_r.expand(0.95 * s), (pill_h + 1.9 * s) * 0.5, cutout_col);
-            painter.rect_filled(
-                pill_r,
-                pill_h * 0.5,
-                linear_scale_alpha(pill_bg, detail_alpha),
-            );
-            paint_crisp_galley(
-                painter,
-                pill_r.center() - cg.mesh_bounds.center().to_vec2(),
-                cg,
-                linear_scale_alpha(Color32::WHITE, detail_alpha),
-            );
-        }
-
-        cursor_x += orb_d + orb_gap;
+        cursor_x += pw + gap;
     }
 
     if strip.overflow_providers > 0 {
@@ -382,7 +626,7 @@ fn paint_ai_session_capsule_strip(
         let fg = linear_scale_alpha(skin.text_secondary, detail_alpha);
         let mg = painter.layout_no_wrap(more_txt, more_font, fg);
         let more_r = Rect::from_min_size(
-            Pos2::new(strip_r.right() - 16.0 * s - 1.0 * s, cy - 7.0 * s),
+            Pos2::new(strip_r.right() - 16.0 * s, cy - 7.0 * s),
             Vec2::new(16.0 * s, 14.0 * s),
         );
         painter.rect_filled(
@@ -565,8 +809,9 @@ fn wireless_shows_pct(dev: &BtDevice, ring_only: bool) -> Option<u8> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct PrimaryAiQuotaRing {
+#[derive(Clone, Debug)]
+struct CapsuleAiQuotaRing {
+    account_id: String,
     frac: f32,
     arc_col: Color32,
     provider: AiProvider,
@@ -574,50 +819,105 @@ struct PrimaryAiQuotaRing {
     critical_low: bool,
 }
 
+fn pick_capsule_ai_quota_accounts<'a>(
+    settings: &'a Settings,
+) -> Vec<&'a crate::assist::ai_quota::AiAccount> {
+    if !settings.capsule_show_ai_quota || !settings.ai_quota.enabled {
+        return Vec::new();
+    }
+    let enabled = settings.ai_quota.enabled_accounts();
+    if enabled.len() <= MAX_CAPSULE_AI_QUOTA_RINGS {
+        return enabled;
+    }
+    let mut picked: Vec<&crate::assist::ai_quota::AiAccount> = enabled
+        .iter()
+        .copied()
+        .take(MAX_CAPSULE_AI_QUOTA_RINGS)
+        .collect();
+    if !settings.ai_quota.selected_account_id.is_empty()
+        && !picked
+            .iter()
+            .any(|a| a.id == settings.ai_quota.selected_account_id)
+    {
+        if let Some(selected) = enabled
+            .iter()
+            .copied()
+            .find(|a| a.id == settings.ai_quota.selected_account_id)
+        {
+            if let Some(last) = picked.last_mut() {
+                *last = selected;
+            }
+        }
+    }
+    picked
+}
+
+fn capsule_ai_quota_rings_width(count: usize, s: f32) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    count as f32 * AI_QUOTA_RING_SLOT_W * s
+        + count.saturating_sub(1) as f32 * AI_QUOTA_RING_GAP * s
+}
+
+fn capsule_ai_quota_rings(
+    settings: &Settings,
+    snap: Option<&crate::assist::ai_quota::AiQuotaStateSnapshot>,
+    acked: Option<&std::collections::HashMap<String, Option<i64>>>,
+    skin: &DesktopSkinPalette,
+) -> Vec<CapsuleAiQuotaRing> {
+    let thresh = settings.ai_quota.low_quota_threshold_pct as f32;
+    pick_capsule_ai_quota_accounts(settings)
+        .into_iter()
+        .map(|acc| {
+            let acc_snap = snap
+                .and_then(|s| s.statuses.get(&acc.id))
+                .and_then(|st| st.snapshot());
+            let raw_rem_pct = acc_snap
+                .and_then(|s| s.primary_remaining_pct(acc.target_balance))
+                .map(|p| p.clamp(0.0, 100.0));
+            let rem_pct = raw_rem_pct.unwrap_or(100.0);
+            let cur_reset_ts = acc_snap.and_then(super::ai_account_critical_reset_ts);
+            let is_acked = acked.is_some_and(|map| {
+                super::is_ai_low_quota_acked_in_map(map, &acc.id, cur_reset_ts)
+            });
+            let show_alert_dot = settings.ai_quota.low_quota_remind
+                && !is_acked
+                && raw_rem_pct.is_some_and(|rem| rem <= thresh);
+            let used_pct = (100.0 - rem_pct).clamp(0.0, 100.0);
+            let critical_low =
+                raw_rem_pct.is_some_and(|rem| rem <= 10.0 || (100.0 - rem) >= 90.0);
+            let frac = match settings.ai_quota.display_mode {
+                AiDisplayMode::Remaining => rem_pct / 100.0,
+                AiDisplayMode::Used => used_pct / 100.0,
+            };
+            let arc_col =
+                super::ai_quota_tab::quota_semantic_color(used_pct, acc.effective_rgb(), skin);
+            CapsuleAiQuotaRing {
+                account_id: acc.id.clone(),
+                frac: frac.clamp(0.0, 1.0),
+                arc_col,
+                provider: acc.provider,
+                show_alert_dot,
+                critical_low,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn primary_ai_quota_ring(
     settings: &Settings,
     snap: Option<&crate::assist::ai_quota::AiQuotaStateSnapshot>,
     acked: Option<&std::collections::HashMap<String, Option<i64>>>,
     skin: &DesktopSkinPalette,
-) -> Option<PrimaryAiQuotaRing> {
-    if !settings.capsule_show_ai_quota || !settings.ai_quota.enabled {
-        return None;
-    }
-    let enabled = settings.ai_quota.enabled_accounts();
-    let acc = enabled
+) -> Option<CapsuleAiQuotaRing> {
+    let rings = capsule_ai_quota_rings(settings, snap, acked, skin);
+    rings
         .iter()
-        .copied()
-        .find(|a| a.id == settings.ai_quota.selected_account_id)
-        .or_else(|| enabled.first().copied())?;
-    let acc_snap = snap
-        .and_then(|s| s.statuses.get(&acc.id))
-        .and_then(|st| st.snapshot());
-    let raw_rem_pct = acc_snap
-        .and_then(|s| s.primary_remaining_pct(acc.target_balance))
-        .map(|p| p.clamp(0.0, 100.0));
-    let rem_pct = raw_rem_pct.unwrap_or(100.0);
-    let cur_reset_ts = acc_snap.and_then(super::ai_account_critical_reset_ts);
-    let is_acked = acked.is_some_and(|map| {
-        super::is_ai_low_quota_acked_in_map(map, &acc.id, cur_reset_ts)
-    });
-    let thresh = settings.ai_quota.low_quota_threshold_pct as f32;
-    let show_alert_dot = settings.ai_quota.low_quota_remind
-        && !is_acked
-        && raw_rem_pct.is_some_and(|rem| rem <= thresh);
-    let used_pct = (100.0 - rem_pct).clamp(0.0, 100.0);
-    let critical_low = raw_rem_pct.is_some_and(|rem| rem <= 10.0 || (100.0 - rem) >= 90.0);
-    let frac = match settings.ai_quota.display_mode {
-        AiDisplayMode::Remaining => rem_pct / 100.0,
-        AiDisplayMode::Used => used_pct / 100.0,
-    };
-    let arc_col = super::ai_quota_tab::quota_semantic_color(used_pct, acc.effective_rgb(), skin);
-    Some(PrimaryAiQuotaRing {
-        frac: frac.clamp(0.0, 1.0),
-        arc_col,
-        provider: acc.provider,
-        show_alert_dot,
-        critical_low,
-    })
+        .find(|r| r.account_id == settings.ai_quota.selected_account_id)
+        .cloned()
+        .or_else(|| rings.into_iter().next())
 }
 
 fn paint_widget_alert_dot(
@@ -972,21 +1272,24 @@ fn compute_modular_capsule_width(
         .then(|| extras.weather.office.as_ref().or(extras.weather.home.as_ref()))
         .flatten();
     let sys_bat = settings.capsule_show_battery.then_some(extras.sys_bat).flatten();
-    let ai_active = settings.capsule_show_ai_quota
-        && settings.ai_quota.enabled
-        && !settings.ai_quota.enabled_accounts().is_empty();
+    let ai_accounts = pick_capsule_ai_quota_accounts(settings);
+    let shown_quota_providers: Vec<AiProvider> = ai_accounts.iter().map(|a| a.provider).collect();
+    let ai_ring_count = ai_accounts.len();
+    let ai_active = ai_ring_count > 0;
     let wireless_devs = if settings.capsule_show_wireless {
         pick_capsule_wireless_devices(extras.bt_devices, &settings.capsule_wireless_pinned, settings.capsule_wireless_only_selected)
     } else {
         Vec::new()
     };
     let plugin_cap = active_plugin_capsule(extras.plugin_capsules);
-    let ai_session_strip = resolve_ai_session_capsule_strip(
+    let ai_session_layout = resolve_ai_session_capsule_layout(
         settings,
         extras.ai_sessions_snapshot,
         extras.ai_session_completed_acked,
+        &shown_quota_providers,
         now.timestamp(),
     );
+    let ai_session_strip = ai_session_layout.standalone.as_ref();
     let stock_pill = resolve_capsule_stock(settings, extras.stock_snapshot);
     let has_extra_widgets = sys_bat.is_some()
         || weather_city.is_some()
@@ -1091,7 +1394,9 @@ fn compute_modular_capsule_width(
                         .x;
                     18.5 * s + 2.5 * s + tw + 4.0 * s
                 }),
-                CapsuleWidget::AiQuota => ai_active.then_some(23.0 * s),
+                CapsuleWidget::AiQuota => {
+                    ai_active.then_some(capsule_ai_quota_rings_width(ai_ring_count, s))
+                }
                 CapsuleWidget::Wireless => (!wireless_devs.is_empty()).then(|| {
                     let mut ww = 0.0_f32;
                     for (i, dev) in wireless_devs.iter().enumerate() {
@@ -1181,7 +1486,7 @@ fn compute_modular_capsule_width(
             item_count += 1;
         }
 
-        if let Some(ref strip) = ai_session_strip {
+        if let Some(strip) = ai_session_strip {
             if item_count > 0 {
                 total_w += 6.0 * s;
             }
@@ -1499,6 +1804,34 @@ fn compute_compact_live_notice_width(
 }
 
 impl PawPanelState {
+    fn open_ai_quota_from_capsule_hit(
+        &mut self,
+        settings: &Settings,
+        arg: Option<&str>,
+        commands: &mut Vec<StageCommand>,
+    ) {
+        if let Some(arg) = arg {
+            if let Some(acc_id) = arg.strip_prefix("sessions:") {
+                if !acc_id.is_empty() && settings.ai_quota.selected_account_id != acc_id {
+                    commands.push(StageCommand::SelectAiQuotaAccount(acc_id.to_owned()));
+                }
+                self.open_ai_sessions_tab();
+            } else if arg == "sessions" {
+                self.open_ai_sessions_tab();
+            } else {
+                if let Some(acc_id) = arg.strip_prefix("quota:") {
+                    if !acc_id.is_empty() && settings.ai_quota.selected_account_id != acc_id {
+                        commands.push(StageCommand::SelectAiQuotaAccount(acc_id.to_owned()));
+                    }
+                }
+                self.open_ai_quota_tab();
+            }
+        } else {
+            self.open_ai_quota_tab();
+        }
+        commands.push(StageCommand::SetPawTab(PawTab::AiQuota));
+    }
+
     /// 在独立顶部透明视口（`TopFixed` / `FreeStay` 模式 `"PawkitTopPaw"`）中渲染灵动胶囊、避让细线与展开面板。
     pub fn render_top_fixed(
         &mut self,
@@ -2268,9 +2601,11 @@ impl PawPanelState {
                                                     .push(StageCommand::SetPawTab(PawTab::Stock));
                                             }
                                         } else if target_tab == PawTab::AiQuota {
-                                            self.open_ai_quota_tab();
-                                            out.commands
-                                                .push(StageCommand::SetPawTab(PawTab::AiQuota));
+                                            self.open_ai_quota_from_capsule_hit(
+                                                input.settings,
+                                                arg_clone.as_deref(),
+                                                &mut out.commands,
+                                            );
                                         } else {
                                             self.open_with_tab(
                                                 Some(target_tab),
@@ -2563,8 +2898,11 @@ impl PawPanelState {
                                             out.commands.push(StageCommand::SetPawTab(PawTab::Stock));
                                         }
                                     } else if target_tab == PawTab::AiQuota {
-                                        self.open_ai_quota_tab();
-                                        out.commands.push(StageCommand::SetPawTab(PawTab::AiQuota));
+                                        self.open_ai_quota_from_capsule_hit(
+                                            input.settings,
+                                            focus_clone.as_deref(),
+                                            &mut out.commands,
+                                        );
                                     } else {
                                         self.open_with_tab(
                                             Some(target_tab),
@@ -4663,16 +5001,17 @@ fn paint_top_island_capsule_with_surface(
     let weather_city = (!pure_capsule_mode && settings.capsule_show_weather && settings.weather_enabled)
         .then(|| extras.weather.office.as_ref().or(extras.weather.home.as_ref()))
         .flatten();
-    let ai_ring = if pure_capsule_mode {
-        None
+    let ai_rings = if pure_capsule_mode {
+        Vec::new()
     } else {
-        primary_ai_quota_ring(
+        capsule_ai_quota_rings(
             settings,
             extras.ai_quota_snapshot,
             extras.ai_low_quota_acked,
             skin,
         )
     };
+    let shown_quota_providers: Vec<AiProvider> = ai_rings.iter().map(|r| r.provider).collect();
     let wireless_devs = if !pure_capsule_mode && settings.capsule_show_wireless {
         pick_capsule_wireless_devices(extras.bt_devices, &settings.capsule_wireless_pinned, settings.capsule_wireless_only_selected)
     } else {
@@ -4683,16 +5022,21 @@ fn paint_top_island_capsule_with_surface(
     } else {
         active_plugin_capsule(extras.plugin_capsules)
     };
-    let ai_session_strip = if pure_capsule_mode {
-        None
+    let ai_session_layout = if pure_capsule_mode {
+        AiSessionCapsuleLayout {
+            merged_on_quota: Vec::new(),
+            standalone: None,
+        }
     } else {
-        resolve_ai_session_capsule_strip(
+        resolve_ai_session_capsule_layout(
             settings,
             extras.ai_sessions_snapshot,
             extras.ai_session_completed_acked,
+            &shown_quota_providers,
             now.timestamp(),
         )
     };
+    let ai_session_strip = ai_session_layout.standalone.as_ref();
     let stock_pill = if pure_capsule_mode {
         None
     } else {
@@ -4700,7 +5044,7 @@ fn paint_top_island_capsule_with_surface(
     };
     let has_extra_widgets = sys_bat.is_some()
         || weather_city.is_some()
-        || ai_ring.is_some()
+        || !ai_rings.is_empty()
         || !wireless_devs.is_empty()
         || stock_pill.is_some()
         || plugin_cap.is_some()
@@ -4810,7 +5154,7 @@ fn paint_top_island_capsule_with_surface(
                 || focusing
                 || sys_bat.is_some()
                 || weather_city.is_some()
-                || ai_ring.is_some()
+                || !ai_rings.is_empty()
                 || !wireless_devs.is_empty()
                 || stock_pill.is_some();
             let min_mid = if has_center_widget { 20.0 * s } else { -2.0 * s };
@@ -4865,7 +5209,7 @@ fn paint_top_island_capsule_with_surface(
                 right_limit = pill_r.min.x - 6.0 * s;
             }
         }
-        if let Some(ref strip) = ai_session_strip {
+        if let Some(strip) = ai_session_strip {
             if let Some(strip_r) = paint_ai_session_capsule_strip(
                 painter,
                 strip,
@@ -4894,7 +5238,7 @@ fn paint_top_island_capsule_with_surface(
                 CapsuleWidget::Battery => sys_bat.is_some(),
                 CapsuleWidget::Clock => settings.capsule_show_clock,
                 CapsuleWidget::Weather => weather_city.is_some(),
-                CapsuleWidget::AiQuota => ai_ring.is_some(),
+                CapsuleWidget::AiQuota => !ai_rings.is_empty(),
                 CapsuleWidget::Wireless => !wireless_devs.is_empty(),
                 CapsuleWidget::Music => playing_media.is_some(),
                 CapsuleWidget::Focus => focusing,
@@ -4999,7 +5343,7 @@ fn paint_top_island_capsule_with_surface(
                     0.0
                 }
             }
-            CapsuleWidget::AiQuota => 23.0 * s,
+            CapsuleWidget::AiQuota => capsule_ai_quota_rings_width(ai_rings.len(), s),
             CapsuleWidget::Wireless => {
                 let mut total = 0.0_f32;
                 for (i, dev) in wireless_devs.iter().enumerate() {
@@ -5229,10 +5573,20 @@ fn paint_top_island_capsule_with_surface(
                 }
             }
             CapsuleWidget::AiQuota => {
-                if let Some(ring) = ai_ring {
+                let mut dx = x;
+                let ring_slot_w = AI_QUOTA_RING_SLOT_W * s;
+                let ring_gap = AI_QUOTA_RING_GAP * s;
+                let mut attached_providers: Vec<AiProvider> = Vec::new();
+                for (ri, ring) in ai_rings.iter().enumerate() {
+                    if ri > 0 {
+                        dx += ring_gap;
+                    }
+                    if dx + ring_slot_w > right_limit + 1.0 {
+                        break;
+                    }
                     let hit_r = Rect::from_min_size(
-                        Pos2::new(x, cy - 12.0 * s),
-                        Vec2::new(slot_w, 24.0 * s),
+                        Pos2::new(dx, cy - 12.0 * s),
+                        Vec2::new(ring_slot_w, 24.0 * s),
                     );
                     let ring_c = hit_r.center();
                     if interact_pos.is_some_and(|p| hit_r.contains(p)) {
@@ -5254,6 +5608,47 @@ fn paint_top_island_capsule_with_surface(
                     } else {
                         ring.frac
                     };
+                    // 同品牌存在多个账号时，优先把该品牌的实时会话角标挂到选中账号，否则挂到第一枚，绝不重复挂两份。
+                    let merged_orb = if attached_providers.contains(&ring.provider) {
+                        None
+                    } else {
+                        let prefer_later_selected =
+                            ring.account_id != settings.ai_quota.selected_account_id
+                                && ai_rings.iter().skip(ri + 1).any(|other| {
+                                    other.provider == ring.provider
+                                        && other.account_id == settings.ai_quota.selected_account_id
+                                });
+                        if prefer_later_selected {
+                            None
+                        } else {
+                            let found = ai_session_layout.merged_for(ring.provider);
+                            if found.is_some() {
+                                attached_providers.push(ring.provider);
+                            }
+                            found
+                        }
+                    };
+                    if let Some(merged_orb) = merged_orb {
+                        let aura_col = match merged_orb.kind {
+                            AiProviderOrbKind::Blocked => skin.coral,
+                            AiProviderOrbKind::Running => skin.sage,
+                            AiProviderOrbKind::Completed => {
+                                if skin.is_dark {
+                                    Color32::from_rgb(0x38, 0x9B, 0xFF)
+                                } else {
+                                    Color32::from_rgb(0x1D, 0x76, 0xE8)
+                                }
+                            }
+                        };
+                        painter.circle_filled(
+                            ring_c,
+                            10.6 * s,
+                            linear_scale_alpha(
+                                linear_premul(aura_col, if skin.is_dark { 0.14 } else { 0.09 }),
+                                detail_alpha,
+                            ),
+                        );
+                    }
                     island_paint::paint_progress_ring(
                         painter,
                         ring_c,
@@ -5293,7 +5688,26 @@ fn paint_top_island_capsule_with_surface(
                             detail_alpha,
                         );
                     }
-                    zones.widget_hits.push((hit_r, PawTab::AiQuota, None));
+                    if let Some(merged_orb) = merged_orb {
+                        paint_ai_quota_session_overlay(
+                            painter,
+                            ring_c,
+                            merged_orb,
+                            ring.show_alert_dot,
+                            skin,
+                            detail_alpha,
+                            s,
+                        );
+                    }
+                    let hit_arg = if merged_orb.is_some() {
+                        format!("sessions:{}", ring.account_id)
+                    } else {
+                        format!("quota:{}", ring.account_id)
+                    };
+                    zones
+                        .widget_hits
+                        .push((hit_r, PawTab::AiQuota, Some(hit_arg)));
+                    dx += ring_slot_w;
                 }
             }
             CapsuleWidget::Wireless => {
@@ -9999,9 +10413,9 @@ mod tests {
         let (full_blocked, _, blocked_rect) =
             run_step(&mut panel, &settings, &mut daily, None, None, 0.25);
         assert!(
-            blocked_rect.width() > base_rect.width() + 18.0
-                && blocked_rect.width() < base_rect.width() + 44.0,
-            "单品牌极简图标微标应紧凑增宽胶囊: base={:.1}, blocked={:.1}",
+            blocked_rect.width() > base_rect.width() + 24.0
+                && blocked_rect.width() < base_rect.width() + 52.0,
+            "未开额度环时单品牌药丸微标应紧凑增宽胶囊: base={:.1}, blocked={:.1}",
             base_rect.width(),
             blocked_rect.width()
         );
@@ -10011,22 +10425,24 @@ mod tests {
         }
         assert!(
             !blocked_texts.iter().any(|(t, _)| t == "待操作" || t == "AI 运行"),
-            "胶囊应改用极简品牌图标微标，不再渲染宽文字徽章: {:?}",
+            "胶囊应改用极简品牌药丸微标，不再渲染宽文字徽章: {:?}",
             blocked_texts
         );
-        let strip = resolve_ai_session_capsule_strip(
+        let layout = resolve_ai_session_capsule_layout(
             &settings,
             panel.ai_sessions_snapshot.as_deref(),
             Some(&panel.ai_session_completed_acked),
+            &[],
             ts,
-        )
-        .expect("blocked strip");
+        );
+        assert!(layout.merged_on_quota.is_empty());
+        let strip = layout.standalone.expect("blocked standalone strip");
         assert_eq!(strip.orbs.len(), 1);
         assert_eq!(strip.orbs[0].provider, AgentProvider::Codex);
         assert_eq!(strip.orbs[0].kind, AiProviderOrbKind::Blocked);
 
-        // Click right-hand AI activity orb slot inside the capsule
-        let click_pos = Pos2::new(blocked_rect.right() - 18.0, blocked_rect.center().y);
+        // Click right-hand AI activity pill slot inside the capsule
+        let click_pos = Pos2::new(blocked_rect.right() - 22.0, blocked_rect.center().y);
         let _ = run_step(&mut panel, &settings, &mut daily, Some(click_pos), Some(true), 0.30);
         let (_, click_out, _) =
             run_step(&mut panel, &settings, &mut daily, Some(click_pos), Some(false), 0.35);
@@ -10071,7 +10487,7 @@ mod tests {
         settings.ai_sessions.enabled = true;
         settings.ai_sessions.show_capsule_indicator = true;
 
-        // 1. 同一 AI 多会话：Codex A 已完成（未读）+ Codex B 仍在运行 -> 单枚 Codex 绿环且保留 unread_completed=1
+        // 1. 同一 AI 多会话：Codex A 已完成（未读）+ Codex B 仍在运行 -> 未开额度环时展示单枚 Codex 药丸且保留 unread_completed=1
         let mut panel = PawPanelState::default();
         let mixed_codex = Arc::new(AgentSessionSnapshot {
             enabled: true,
@@ -10087,12 +10503,14 @@ mod tests {
             ..Default::default()
         });
         panel.set_ai_sessions_snapshot(Some(Arc::clone(&mixed_codex)));
-        let strip = resolve_ai_session_capsule_strip(
+        let strip = resolve_ai_session_capsule_layout(
             &settings,
             panel.ai_sessions_snapshot.as_deref(),
             Some(&panel.ai_session_completed_acked),
+            &[],
             ts,
         )
+        .standalone
         .expect("mixed codex strip");
         assert_eq!(strip.orbs.len(), 1);
         assert_eq!(strip.orbs[0].provider, AgentProvider::Codex);
@@ -10100,15 +10518,36 @@ mod tests {
         assert_eq!(strip.orbs[0].active_count, 1);
         assert_eq!(strip.orbs[0].unread_completed_count, 1);
 
-        // 2. 打开会话页验收后：codex-a 未读蓝✓角标立即消除，但 codex-b 的运行绿环继续保留
-        panel.open_ai_sessions_tab();
-        assert!(panel.is_ai_session_completed_acked("codex:codex-a", ts - 10));
-        let strip_after_ack = resolve_ai_session_capsule_strip(
+        // 1b. 同品牌智能合一：左侧已显示 Codex 额度环时，Codex 运行+未读完成直接合并到额度环，右侧不重复画第二个 OpenAI 图标！
+        let merged = resolve_ai_session_capsule_layout(
             &settings,
             panel.ai_sessions_snapshot.as_deref(),
             Some(&panel.ai_session_completed_acked),
+            &[crate::assist::AiProvider::Codex],
+            ts,
+        );
+        let merged_orb = merged
+            .merged_for(crate::assist::AiProvider::Codex)
+            .expect("Codex 应直接合一到 Codex 额度环");
+        assert_eq!(merged_orb.provider, AgentProvider::Codex);
+        assert_eq!(merged_orb.kind, AiProviderOrbKind::Running);
+        assert_eq!(merged_orb.unread_completed_count, 1);
+        assert!(
+            merged.standalone.is_none(),
+            "同品牌合一后右侧不得再重复生成第二个同品牌图标"
+        );
+
+        // 2. 打开会话页验收后：codex-a 未读蓝✓角标立即消除，但 codex-b 的运行态继续保留
+        panel.open_ai_sessions_tab();
+        assert!(panel.is_ai_session_completed_acked("codex:codex-a", ts - 10));
+        let strip_after_ack = resolve_ai_session_capsule_layout(
+            &settings,
+            panel.ai_sessions_snapshot.as_deref(),
+            Some(&panel.ai_session_completed_acked),
+            &[],
             ts,
         )
+        .standalone
         .expect("still running strip");
         assert_eq!(strip_after_ack.orbs.len(), 1);
         assert_eq!(strip_after_ack.orbs[0].kind, AiProviderOrbKind::Running);
@@ -10129,16 +10568,18 @@ mod tests {
             ..Default::default()
         });
         panel.set_ai_sessions_snapshot(Some(codex_a_new_turn));
-        let strip_retriggered = resolve_ai_session_capsule_strip(
+        let strip_retriggered = resolve_ai_session_capsule_layout(
             &settings,
             panel.ai_sessions_snapshot.as_deref(),
             Some(&panel.ai_session_completed_acked),
+            &[],
             ts + 45,
         )
+        .standalone
         .expect("retriggered strip");
         assert_eq!(strip_retriggered.orbs[0].unread_completed_count, 1);
 
-        // 4. 多 AI 并行：Codex 运行 2 个 + Claude Code 待操作 1 个 -> 2 枚并排且高危 Claude 排前
+        // 4. 多 AI 并行：Codex 运行 2 个 + Claude Code 待操作 1 个
         let multi_ai = Arc::new(AgentSessionSnapshot {
             enabled: true,
             sessions: vec![
@@ -10154,7 +10595,9 @@ mod tests {
             last_scan_ts: Some(ts),
             ..Default::default()
         });
-        let multi_strip = resolve_ai_session_capsule_strip(&settings, Some(&multi_ai), None, ts)
+        // 4a. 无额度环时：2 枚药丸并排且高危 Claude 排前
+        let multi_strip = resolve_ai_session_capsule_layout(&settings, Some(&multi_ai), None, &[], ts)
+            .standalone
             .expect("multi provider strip");
         assert_eq!(multi_strip.orbs.len(), 2);
         assert_eq!(multi_strip.overflow_providers, 0);
@@ -10164,7 +10607,56 @@ mod tests {
         assert_eq!(multi_strip.orbs[1].kind, AiProviderOrbKind::Running);
         assert_eq!(multi_strip.orbs[1].active_count, 2);
 
-        // 5. 3 家及以上 AI 并行：最多展示 2 枚微标 + overflow_providers=1 (+1)
+        // 4b. 左侧仅展示 Codex + Kiro 额度环时：Codex 合一到 Codex 环，右侧仅展示未配置额度环的 Claude Code 药丸
+        let multi_merged_partial = resolve_ai_session_capsule_layout(
+            &settings,
+            Some(&multi_ai),
+            None,
+            &[crate::assist::AiProvider::Codex, crate::assist::AiProvider::Kiro],
+            ts,
+        );
+        let m_codex = multi_merged_partial
+            .merged_for(crate::assist::AiProvider::Codex)
+            .expect("Codex merged");
+        assert_eq!(m_codex.provider, AgentProvider::Codex);
+        assert_eq!(m_codex.active_count, 2);
+        assert!(multi_merged_partial
+            .merged_for(crate::assist::AiProvider::Kiro)
+            .is_none());
+        let m_right = multi_merged_partial.standalone.expect("Claude standalone");
+        assert_eq!(m_right.orbs.len(), 1);
+        assert_eq!(m_right.orbs[0].provider, AgentProvider::ClaudeCode);
+        assert_eq!(m_right.orbs[0].kind, AiProviderOrbKind::Blocked);
+
+        // 4c. 左侧同时展示 Codex + Claude 额度环时：各自直接挂载到自己的品牌圆环上，右侧零重复图标！
+        let multi_merged_both = resolve_ai_session_capsule_layout(
+            &settings,
+            Some(&multi_ai),
+            None,
+            &[crate::assist::AiProvider::Codex, crate::assist::AiProvider::Claude],
+            ts,
+        );
+        assert_eq!(multi_merged_both.merged_on_quota.len(), 2);
+        assert_eq!(
+            multi_merged_both
+                .merged_for(crate::assist::AiProvider::Codex)
+                .expect("Codex merged")
+                .active_count,
+            2
+        );
+        assert_eq!(
+            multi_merged_both
+                .merged_for(crate::assist::AiProvider::Claude)
+                .expect("Claude merged")
+                .kind,
+            AiProviderOrbKind::Blocked
+        );
+        assert!(
+            multi_merged_both.standalone.is_none(),
+            "所有活跃 AI 均已在各自额度环上挂载运行态时，右侧不得再重复生成独立药丸"
+        );
+
+        // 5. 3 家及以上 AI 并行（无额度环合并）：最多展示 2 枚药丸 + overflow_providers=1 (+1)
         let three_ai = Arc::new(AgentSessionSnapshot {
             enabled: true,
             sessions: vec![
@@ -10180,10 +10672,208 @@ mod tests {
             last_scan_ts: Some(ts),
             ..Default::default()
         });
-        let three_strip = resolve_ai_session_capsule_strip(&settings, Some(&three_ai), None, ts)
+        let three_strip = resolve_ai_session_capsule_layout(&settings, Some(&three_ai), None, &[], ts)
+            .standalone
             .expect("three provider strip");
         assert_eq!(three_strip.orbs.len(), 2);
         assert_eq!(three_strip.overflow_providers, 1);
+    }
+
+    #[test]
+    fn capsule_shows_all_enabled_ai_quota_rings_and_routes_clicks_per_ring() {
+        use crate::assist::ai_quota::{AiAccount, AiProvider};
+        use crate::assist::ai_sessions::{
+            AgentProvider, AgentSession, AgentSessionSnapshot, PhaseSource, SessionKey,
+            SessionOrigin, SessionPhase,
+        };
+        use std::sync::Arc;
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts_and_theme(&ctx);
+        let now = Local::now();
+        let ts = now.timestamp();
+        let weather = WeatherPairSnapshot::default();
+        let clip_svc = SafeClipboardService::start(false, || {});
+        let mut daily = DailyState::default();
+
+        let mut settings = make_ai_quota_test_settings("acc-codex", 20, true);
+        settings.ai_sessions.enabled = true;
+        settings.ai_sessions.show_capsule_indicator = true;
+        settings.ai_quota.accounts.push(AiAccount {
+            id: "acc-kiro".into(),
+            provider: AiProvider::Kiro,
+            alias: "Kiro".into(),
+            ..AiAccount::default()
+        });
+
+        let skin = active_desktop_skin(&ctx);
+        let rings = capsule_ai_quota_rings(&settings, None, None, &skin);
+        assert_eq!(rings.len(), 2, "启用 2 个 AI 额度账号时，胶囊应并排展示 2 枚额度环");
+        assert_eq!(rings[0].account_id, "acc-codex");
+        assert_eq!(rings[0].provider, AiProvider::Codex);
+        assert_eq!(rings[1].account_id, "acc-kiro");
+        assert_eq!(rings[1].provider, AiProvider::Kiro);
+        assert!(
+            (capsule_ai_quota_rings_width(2, 1.0) - (23.0 * 2.0 + 5.0)).abs() < 0.01,
+            "2 枚 AI 额度环总宽应精确等于 2*23 + 5 = 51pt"
+        );
+
+        let mut panel = PawPanelState::default();
+        panel.top_capsule_morph_t = Some(1.0);
+        panel.set_ai_sessions_snapshot(Some(Arc::new(AgentSessionSnapshot {
+            enabled: true,
+            sessions: vec![AgentSession {
+                key: SessionKey::new(AgentProvider::Codex, "cx-live"),
+                origin: SessionOrigin::Desktop,
+                title: "Refactor capsule".into(),
+                cwd: Some(r"D:\work\pawkit".to_owned()),
+                project_name: "pawkit".to_owned(),
+                phase: SessionPhase::Running,
+                phase_source: PhaseSource::Rollout,
+                blocked_reason: None,
+                active_turn_id: None,
+                started_at_ts: ts - 30,
+                updated_at_ts: ts - 2,
+                can_jump: true,
+                is_stale_running: false,
+            }],
+            active_count: 1,
+            blocked_count: 0,
+            completed_recent_count: 0,
+            codex_root_present: true,
+            last_scan_ts: Some(ts),
+            ..Default::default()
+        })));
+
+        // 渲染折叠态胶囊并探测所有 AI 额度环命中区
+        let _ = run_ai_quota_top_frame(
+            &ctx, &mut panel, &settings, &mut daily, now, &weather, &clip_svc, None, None, 0.05,
+        );
+        let _ = run_ai_quota_top_frame(
+            &ctx, &mut panel, &settings, &mut daily, now, &weather, &clip_svc, None, None, 0.10,
+        );
+        let cap_rect = panel.top_last_paw_rect.expect("collapsed capsule rect");
+        let style = PawCushionStyle::from_preset(settings.paw_preset, settings.paw_custom_color);
+        let cap_s = stage_ui_scale(settings.stage_scale).min(1.06);
+        let empty_bag = PawBagSummary {
+            icon: PawBagIcon::Paw,
+            has_more_dot: false,
+            hover_tooltip: String::new(),
+            items: Vec::new(),
+        };
+        let extras = CapsuleExtras {
+            weather: &weather,
+            bt_devices: &[],
+            sys_bat: None,
+            ai_quota_snapshot: panel.ai_quota_snapshot.as_ref(),
+            ai_low_quota_acked: Some(&panel.ai_low_quota_acked),
+            ai_sessions_snapshot: panel.ai_sessions_snapshot.as_deref(),
+            ai_session_completed_acked: Some(&panel.ai_session_completed_acked),
+            stock_snapshot: panel.stock_snapshot.as_deref(),
+            plugin_capsules: &[],
+        };
+        let probe_ctx = egui::Context::default();
+        crate::ui::theme::install_fonts_and_theme(&probe_ctx);
+        let mut zones = TopCapsuleZones::default();
+        let _ = probe_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 400.0))),
+                time: Some(0.12),
+                ..Default::default()
+            },
+            |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                zones = paint_top_island_capsule(
+                    &painter,
+                    cap_rect,
+                    &style,
+                    &skin,
+                    0.0,
+                    1.0,
+                    false,
+                    1.0,
+                    0.0,
+                    now,
+                    &settings,
+                    Pomodoro::Idle,
+                    None,
+                    None,
+                    None,
+                    &empty_bag,
+                    &extras,
+                    None,
+                    None,
+                    0.0,
+                    None,
+                    0.0,
+                    false,
+                    cap_s,
+                );
+            },
+        );
+        assert!(
+            zones.ai_session_hit.is_none(),
+            "Codex 运行态已挂载到 Codex 额度环上，右侧不得出现重复的独立 AI 胶囊药丸"
+        );
+        let ai_hits: Vec<(Rect, Option<String>)> = zones
+            .widget_hits
+            .iter()
+            .filter(|(_, tab, _)| *tab == PawTab::AiQuota)
+            .map(|(r, _, arg)| (*r, arg.clone()))
+            .collect();
+        assert_eq!(ai_hits.len(), 2, "胶囊命中表应包含 2 枚独立的 AI 额度环");
+        assert_eq!(ai_hits[0].1.as_deref(), Some("sessions:acc-codex"));
+        assert_eq!(ai_hits[1].1.as_deref(), Some("quota:acc-kiro"));
+        assert!(
+            ai_hits[0].0.right() < ai_hits[1].0.left(),
+            "2 枚 AI 额度环命中区应左右无重叠排布"
+        );
+
+        // 1. 点击空闲的 Kiro 环 -> 打开 Quota 子页并精准切到 acc-kiro
+        let kiro_pt = ai_hits[1].0.center();
+        let _ = run_ai_quota_top_frame(
+            &ctx, &mut panel, &settings, &mut daily, now, &weather, &clip_svc, Some(kiro_pt),
+            Some(true), 0.15,
+        );
+        let (_, kiro_out) = run_ai_quota_top_frame(
+            &ctx, &mut panel, &settings, &mut daily, now, &weather, &clip_svc, Some(kiro_pt),
+            Some(false), 0.20,
+        );
+        assert!(panel.open);
+        assert_eq!(panel.ai_subtab, AiSubTab::Quota);
+        assert!(
+            kiro_out.commands.iter().any(|c| matches!(
+                c,
+                StageCommand::SelectAiQuotaAccount(id) if id == "acc-kiro"
+            )),
+            "点击 Kiro 额度环应发出 SelectAiQuotaAccount(acc-kiro): {:?}",
+            kiro_out.commands
+        );
+
+        // 2. 收起后点击正在运行的 Codex 环 -> 直达 Sessions 子页
+        panel.close();
+        let _ = run_ai_quota_top_frame(
+            &ctx, &mut panel, &settings, &mut daily, now, &weather, &clip_svc, None, None, 0.25,
+        );
+        let codex_pt = ai_hits[0].0.center();
+        let _ = run_ai_quota_top_frame(
+            &ctx, &mut panel, &settings, &mut daily, now, &weather, &clip_svc, Some(codex_pt),
+            Some(true), 0.30,
+        );
+        let (_, codex_out) = run_ai_quota_top_frame(
+            &ctx, &mut panel, &settings, &mut daily, now, &weather, &clip_svc, Some(codex_pt),
+            Some(false), 0.35,
+        );
+        assert!(panel.open);
+        assert_eq!(
+            panel.ai_subtab,
+            AiSubTab::Sessions,
+            "点击挂有实时运行角标的 Codex 环应直达 AI 会话子页"
+        );
+        assert!(codex_out
+            .commands
+            .iter()
+            .any(|c| matches!(c, StageCommand::SetPawTab(PawTab::AiQuota))));
     }
 
     fn count_capsule_red_dots(shapes: &[egui::epaint::ClippedShape]) -> usize {

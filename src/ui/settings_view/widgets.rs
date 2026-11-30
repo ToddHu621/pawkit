@@ -3183,7 +3183,7 @@ struct PreviewCapsuleModel<'a> {
     sys_bat: (u8, bool),
     clock: PreviewClockModel,
     weather: PreviewWeatherModel,
-    ai_ring: PreviewAiRingModel,
+    ai_rings: Vec<PreviewAiRingModel>,
     wireless: Vec<&'a BtDevice>,
     stock: PreviewStockModel,
     focus_secs: u32,
@@ -3268,38 +3268,70 @@ fn build_preview_capsule_model<'a>(
             temp_c: 24.0,
             is_day: true,
         });
-    let ai_ring = {
+    let ai_rings = {
+        const MAX_PREVIEW_AI_RINGS: usize = 4;
         let enabled = s.ai_quota.enabled_accounts();
-        let acc = enabled
+        let mut picked: Vec<&crate::assist::ai_quota::AiAccount> = enabled
             .iter()
             .copied()
-            .find(|a| a.id == s.ai_quota.selected_account_id)
-            .or_else(|| enabled.first().copied());
-        let live_rem = acc.and_then(|a| {
-            data.ai_quota
-                .statuses
-                .get(&a.id)
-                .and_then(|st| st.snapshot())
-                .and_then(|snap| snap.primary_remaining_pct(a.target_balance))
-                .map(|p| p.clamp(0.0, 100.0))
-        });
-        if let (Some(acc), Some(rem_pct)) = (acc, live_rem) {
-            let used_pct = (100.0 - rem_pct).clamp(0.0, 100.0);
-            let frac = match s.ai_quota.display_mode {
-                AiDisplayMode::Remaining => rem_pct / 100.0,
-                AiDisplayMode::Used => used_pct / 100.0,
+            .take(MAX_PREVIEW_AI_RINGS)
+            .collect();
+        if enabled.len() > MAX_PREVIEW_AI_RINGS
+            && !s.ai_quota.selected_account_id.is_empty()
+            && !picked.iter().any(|a| a.id == s.ai_quota.selected_account_id)
+        {
+            if let Some(selected) = enabled
+                .iter()
+                .copied()
+                .find(|a| a.id == s.ai_quota.selected_account_id)
+            {
+                if let Some(last) = picked.last_mut() {
+                    *last = selected;
+                }
             }
-            .clamp(0.0, 1.0);
-            PreviewAiRingModel {
-                frac,
-                arc_col: quota_semantic_color(used_pct, acc.effective_rgb(), skin),
-                provider: acc.provider,
-                critical_low: rem_pct <= 10.0 || used_pct >= 90.0,
-            }
-        } else {
-            let provider = acc.map_or(AiProvider::Codex, |a| a.provider);
-            let rgb = acc.map_or_else(|| provider.brand_rgb(), |a| a.effective_rgb());
-            PreviewAiRingModel {
+        }
+        let mut rings: Vec<PreviewAiRingModel> = picked
+            .into_iter()
+            .map(|acc| {
+                let live_rem = data
+                    .ai_quota
+                    .statuses
+                    .get(&acc.id)
+                    .and_then(|st| st.snapshot())
+                    .and_then(|snap| snap.primary_remaining_pct(acc.target_balance))
+                    .map(|p| p.clamp(0.0, 100.0));
+                if let Some(rem_pct) = live_rem {
+                    let used_pct = (100.0 - rem_pct).clamp(0.0, 100.0);
+                    let frac = match s.ai_quota.display_mode {
+                        AiDisplayMode::Remaining => rem_pct / 100.0,
+                        AiDisplayMode::Used => used_pct / 100.0,
+                    }
+                    .clamp(0.0, 1.0);
+                    PreviewAiRingModel {
+                        frac,
+                        arc_col: quota_semantic_color(used_pct, acc.effective_rgb(), skin),
+                        provider: acc.provider,
+                        critical_low: rem_pct <= 10.0 || used_pct >= 90.0,
+                    }
+                } else {
+                    let rgb = acc.effective_rgb();
+                    PreviewAiRingModel {
+                        frac: 0.76,
+                        arc_col: ensure_contrast_over(
+                            Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                            skin.surface,
+                            3.0,
+                        ),
+                        provider: acc.provider,
+                        critical_low: false,
+                    }
+                }
+            })
+            .collect();
+        if rings.is_empty() {
+            let provider = AiProvider::Codex;
+            let rgb = provider.brand_rgb();
+            rings.push(PreviewAiRingModel {
                 frac: 0.76,
                 arc_col: ensure_contrast_over(
                     Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
@@ -3308,8 +3340,9 @@ fn build_preview_capsule_model<'a>(
                 ),
                 provider,
                 critical_low: false,
-            }
+            });
         }
+        rings
     };
     let wireless = pick_capsule_wireless_devices(
         data.devices,
@@ -3385,7 +3418,7 @@ fn build_preview_capsule_model<'a>(
         sys_bat,
         clock,
         weather,
-        ai_ring,
+        ai_rings,
         wireless,
         stock,
         focus_secs: data.focus_secs.unwrap_or(25 * 60),
@@ -3470,7 +3503,10 @@ fn measure_preview_widget_width(
             );
             18.5 * s + 2.5 * s + g.size().x + 2.0 * s
         }
-        CapsuleWidget::AiQuota => 22.0 * s,
+        CapsuleWidget::AiQuota => {
+            let cnt = model.ai_rings.len().max(1);
+            cnt as f32 * 22.0 * s + cnt.saturating_sub(1) as f32 * 4.5 * s
+        }
         CapsuleWidget::Wireless => {
             if model.wireless.is_empty() {
                 let mut total = ring_d + 0.5 * s;
@@ -4513,44 +4549,50 @@ fn paint_overview_island_contents(
                 paint_crisp_galley(&cp, Pos2::new(x + 20.5 * s, temp_y), temp_g, ink);
             }
             CapsuleWidget::AiQuota => {
-                let ring = model.ai_ring;
-                let ring_c = Pos2::new(slot.slot_rect.center().x, cy);
-                let ai_track = if ring.critical_low {
-                    linear_scale_alpha(
-                        linear_premul(ring.arc_col, if skin.is_dark { 0.28 } else { 0.22 }),
+                let mut dx = slot.slot_rect.left();
+                for (ri, &ring) in model.ai_rings.iter().enumerate() {
+                    if ri > 0 {
+                        dx += 4.5 * s;
+                    }
+                    let ring_c = Pos2::new(dx + 11.0 * s, cy);
+                    let ai_track = if ring.critical_low {
+                        linear_scale_alpha(
+                            linear_premul(ring.arc_col, if skin.is_dark { 0.28 } else { 0.22 }),
+                            alpha,
+                        )
+                    } else {
+                        track_col
+                    };
+                    let draw_frac = if ring.frac > 0.0 && ring.frac < 0.035 {
+                        0.0
+                    } else {
+                        ring.frac
+                    };
+                    let arc_col = linear_scale_alpha(ring.arc_col, alpha);
+                    island_paint::paint_progress_ring(
+                        &cp,
+                        ring_c,
+                        10.0 * s,
+                        1.65 * s,
+                        -FRAC_PI_2,
+                        TAU,
+                        draw_frac,
+                        ai_track,
+                        arc_col,
+                        arc_col,
+                        0.0,
+                    );
+                    let _ = paint_pixel_snapped_logo_tinted(
+                        &cp,
+                        ctx,
+                        ring_c,
+                        12.0 * s,
+                        ring.provider,
+                        skin.text_primary,
                         alpha,
-                    )
-                } else {
-                    track_col
-                };
-                let draw_frac = if ring.frac > 0.0 && ring.frac < 0.035 {
-                    0.0
-                } else {
-                    ring.frac
-                };
-                let arc_col = linear_scale_alpha(ring.arc_col, alpha);
-                island_paint::paint_progress_ring(
-                    &cp,
-                    ring_c,
-                    10.0 * s,
-                    1.65 * s,
-                    -FRAC_PI_2,
-                    TAU,
-                    draw_frac,
-                    ai_track,
-                    arc_col,
-                    arc_col,
-                    0.0,
-                );
-                let _ = paint_pixel_snapped_logo_tinted(
-                    &cp,
-                    ctx,
-                    ring_c,
-                    12.0 * s,
-                    ring.provider,
-                    skin.text_primary,
-                    alpha,
-                );
+                    );
+                    dx += 22.0 * s;
+                }
             }
             CapsuleWidget::Wireless => {
                 if model.wireless.is_empty() {
