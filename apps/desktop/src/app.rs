@@ -860,6 +860,8 @@ impl CompanionApp {
         let seed = (now.timestamp_millis() as u64) ^ 0x5A17_BA01;
         let today_str = now.format("%Y-%m-%d").to_string();
         let daily = DailyState::load(&today_str);
+        let mut health = HealthAndCareRuntime::default();
+        health.restore_from_daily(&daily, &settings, now.timestamp());
 
         let mut behavior = Behavior::new(seed, settings.profile.personality);
         behavior.automatic = settings.auto_schedule && !settings.office_mode;
@@ -973,7 +975,7 @@ impl CompanionApp {
             daily,
             active_assets: paths,
             stage,
-            health: HealthAndCareRuntime::default(),
+            health,
             weather_svc,
             flash_svc,
             bt_svc,

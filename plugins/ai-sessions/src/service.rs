@@ -342,6 +342,17 @@ fn worker_main(
             if !was_cold_scanned {
                 snap_dirty = true;
             }
+            if !snap_dirty
+                && reconcile_completed_recent_dirty(
+                    &snapshot_slot,
+                    &engine,
+                    &claude_engine,
+                    &config,
+                    now_ts,
+                )
+            {
+                snap_dirty = true;
+            }
         } else if config.enabled
             && (engine.has_running_sessions() || claude_engine.has_running_sessions())
             && now_inst.saturating_duration_since(last_stale_check) >= STALE_TICK_INTERVAL
@@ -453,6 +464,23 @@ fn compute_next_wait(
         wait = wait.min(flush_rem);
     }
     wait.max(Duration::from_millis(10))
+}
+
+fn reconcile_completed_recent_dirty(
+    slot: &RwLock<Arc<AgentSessionSnapshot>>,
+    engine: &CodexSessionEngine,
+    claude_engine: &ClaudeCodeSessionEngine,
+    config: &AiSessionsConfig,
+    now_ts: i64,
+) -> bool {
+    let prev = slot
+        .read()
+        .map(|g| g.completed_recent_count)
+        .unwrap_or_else(|e| e.into_inner().completed_recent_count);
+    let claude_sessions = claude_engine.sessions_vec();
+    let fresh = engine.completed_recent_count(config, now_ts)
+        + count_completed_recent(&claude_sessions, now_ts);
+    fresh != prev
 }
 
 fn publish_snapshot(
@@ -773,5 +801,62 @@ mod tests {
 
         drop(svc2);
         assert_eq!(AI_SESSIONS.active(), 0);
+    }
+
+    #[test]
+    fn reconcile_marks_snapshot_dirty_when_completed_recent_window_expires() {
+        use crate::codex::COMPLETED_RECENT_SECS;
+
+        let t0 = 1_796_000_000i64;
+        let cfg = AiSessionsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut engine = CodexSessionEngine::new();
+        let claude_engine = ClaudeCodeSessionEngine::new();
+        let _ = engine.apply_hook_event(
+            SessionHookEvent {
+                key: SessionKey::new(AgentProvider::Codex, "thread-expire-1"),
+                turn_id: Some("t1".into()),
+                kind: SessionHookKind::TurnComplete,
+                title: Some("完成待过期会话".into()),
+                cwd: Some("D:/work/pawkit".into()),
+                reason: None,
+                timestamp_ts: t0,
+            },
+            true,
+        );
+
+        let slot = RwLock::new(Arc::new(AgentSessionSnapshot::default()));
+        publish_snapshot(&slot, &engine, &claude_engine, &cfg, t0 + 10, 1);
+        assert_eq!(slot.read().unwrap().completed_recent_count, 1);
+
+        // 在最近完成窗口内无变化 -> 无需重发快照
+        assert!(
+            !reconcile_completed_recent_dirty(
+                &slot,
+                &engine,
+                &claude_engine,
+                &cfg,
+                t0 + COMPLETED_RECENT_SECS,
+            ),
+            "within completed-recent window count stays 1"
+        );
+
+        // 超过最近完成窗口后，即使无文件变更也必须置脏并把 completed_recent_count 清零
+        let after_expiry = t0 + COMPLETED_RECENT_SECS + 1;
+        assert!(
+            reconcile_completed_recent_dirty(&slot, &engine, &claude_engine, &cfg, after_expiry),
+            "after completed-recent window expires reconcile must trigger snapshot republish"
+        );
+        publish_snapshot(&slot, &engine, &claude_engine, &cfg, after_expiry, 1);
+        assert_eq!(slot.read().unwrap().completed_recent_count, 0);
+        assert!(!reconcile_completed_recent_dirty(
+            &slot,
+            &engine,
+            &claude_engine,
+            &cfg,
+            after_expiry + 60,
+        ));
     }
 }

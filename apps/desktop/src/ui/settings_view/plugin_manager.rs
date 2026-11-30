@@ -338,7 +338,7 @@ impl SettingsBookUi {
                         egui::style::ScrollAnimation::none(),
                     );
                 }
-                let mut is_enabled = !settings.disabled_plugins.contains(&info.meta.id);
+                let mut is_enabled = settings.enabled_external_plugins.contains(&info.meta.id);
                 let effective_state = if is_enabled {
                     info.state
                 } else {
@@ -426,7 +426,7 @@ impl SettingsBookUi {
                             pal.caramel,
                             pal,
                         ) {
-                            apply_plugin_toggle(settings, flags, &info.meta.id, is_enabled);
+                            apply_external_plugin_toggle(settings, flags, &info.meta.id, is_enabled);
                         }
                     });
                 });
@@ -776,6 +776,26 @@ fn apply_plugin_toggle(
     flags.plugins_changed = true;
 }
 
+fn apply_external_plugin_toggle(
+    settings: &mut Settings,
+    flags: &mut SettingsSyncFlags,
+    plugin_id: &str,
+    enabled: bool,
+) {
+    if enabled {
+        settings.enabled_external_plugins.insert(plugin_id.to_owned());
+    } else {
+        settings.enabled_external_plugins.remove(plugin_id);
+    }
+    settings.disabled_plugins.remove(plugin_id);
+    flags.extra_commands.push(StageCommand::SetPluginEnabled {
+        plugin_id: plugin_id.to_owned(),
+        enabled,
+    });
+    flags.settings_changed = true;
+    flags.plugins_changed = true;
+}
+
 fn render_theme_pack_actions(
     ui: &mut egui::Ui,
     pal: &SettingsPalette,
@@ -1057,6 +1077,32 @@ mod tests {
         assert!(matches!(
             flags.extra_commands.last(),
             Some(StageCommand::SetPluginEnabled { plugin_id, enabled: true }) if plugin_id == "weather"
+        ));
+    }
+
+    #[test]
+    fn apply_external_plugin_toggle_uses_opt_in_allowlist_without_polluting_disabled_set() {
+        let mut settings = Settings::default();
+        let mut flags = SettingsSyncFlags::default();
+        assert!(!settings.enabled_external_plugins.contains("hello-status"));
+
+        settings.disabled_plugins.insert("hello-status".into());
+        apply_external_plugin_toggle(&mut settings, &mut flags, "hello-status", true);
+        assert!(settings.enabled_external_plugins.contains("hello-status"));
+        assert!(!settings.disabled_plugins.contains("hello-status"));
+        assert!(flags.settings_changed);
+        assert!(flags.plugins_changed);
+        assert!(matches!(
+            flags.extra_commands.last(),
+            Some(StageCommand::SetPluginEnabled { plugin_id, enabled: true }) if plugin_id == "hello-status"
+        ));
+
+        apply_external_plugin_toggle(&mut settings, &mut flags, "hello-status", false);
+        assert!(!settings.enabled_external_plugins.contains("hello-status"));
+        assert!(!settings.disabled_plugins.contains("hello-status"));
+        assert!(matches!(
+            flags.extra_commands.last(),
+            Some(StageCommand::SetPluginEnabled { plugin_id, enabled: false }) if plugin_id == "hello-status"
         ));
     }
 

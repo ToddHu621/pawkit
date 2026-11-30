@@ -33,7 +33,7 @@ const MAX_CLOSED_TURNS: usize = 32;
 const CACHE_SCHEMA_VERSION: u32 = 1;
 
 pub const STALE_RUNNING_SECS: i64 = 600;
-pub const COMPLETED_RECENT_SECS: i64 = 900;
+pub const COMPLETED_RECENT_SECS: i64 = 300;
 const FRESH_COMPLETE_FALLBACK_SECS: i64 = 300;
 
 const ROLLOUT_EVENT_NEEDLES: [&[u8]; 15] = [
@@ -1052,6 +1052,20 @@ impl CodexSessionEngine {
         self.sessions
             .values()
             .any(|r| r.session.phase == SessionPhase::Running)
+    }
+
+    pub(crate) fn completed_recent_count(&self, config: &AiSessionsConfig, now_ts: i64) -> usize {
+        self.sessions
+            .values()
+            .filter(|r| {
+                (config.show_non_desktop_sessions
+                    || r.session.origin == SessionOrigin::Desktop
+                    || r.session.phase_source == PhaseSource::Hook
+                    || r.session.key.provider != AgentProvider::Codex)
+                    && r.session.phase == SessionPhase::Completed
+                    && now_ts.saturating_sub(r.session.updated_at_ts) <= COMPLETED_RECENT_SECS
+            })
+            .count()
     }
 
     pub fn snapshot(

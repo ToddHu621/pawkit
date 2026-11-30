@@ -56,7 +56,7 @@ flowchart TB
 | `plugins/mail-otp` | IMAP over TLS 邮箱验证码只读提取与防窥打码 | `efficiency` |
 | `plugins/messenger` | 微信/企微/飞书/钉钉/QQ 任务栏闪烁零侵入轻提醒 | `system_guard` |
 | `plugins/safe-clipboard` | 防隐私敏感剪贴板历史与密码管理器过滤 | `system_guard` |
-| `plugins/stock-watch` | A 股 / 港股 / 美股自选行情、持仓盈亏与分时/K 线面板（默认关闭按需启用） | `info` |
+| `plugins/stock-watch` | A 股（沪/深）与三大指数自选行情、持仓盈亏及分时/K 线面板（默认关闭按需启用；港股/美股为后续规划市场） | `info` |
 | `plugins/weather` | 双城实时天气、日出日落天象与空气质量监测 | `info` |
 
 > 用户数据根目录默认位于 `%APPDATA%\Peeko`（升级时沿用既有数据），可通过环境变量 `PEEKO_DATA_DIR`（兼容 `JINBAO_DATA_DIR`）覆盖。

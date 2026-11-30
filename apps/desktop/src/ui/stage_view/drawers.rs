@@ -1841,11 +1841,19 @@ fn render_yarn_drawer(
                                 } else {
                                     item.sender.trim()
                                 };
-                                let subject = if item.subject.trim().is_empty() {
+                                let raw_subject = if item.subject.trim().is_empty() {
                                     "(无主题)"
                                 } else {
                                     item.subject.trim()
                                 };
+                                let subject =
+                                    crate::ui::paw_panel::mail_tab::mask_mail_subject_for_display(
+                                        raw_subject,
+                                        item.otp_code.as_deref(),
+                                        item.received_unix,
+                                        &mail_snap.recent_otps,
+                                        now.timestamp(),
+                                    );
                                 let rel = format_rel(item.received_unix);
                                 egui::Frame::NONE
                                     .fill(skin.stage_card)
@@ -1871,12 +1879,7 @@ fn render_yarn_drawer(
                                             },
                                             |ui| {
                                                 if let Some(code) = item.otp_code.as_deref() {
-                                                    if chip_button(
-                                                        ui,
-                                                        &format!("复制 {code}"),
-                                                        true,
-                                                    )
-                                                    .clicked()
+                                                    if chip_button(ui, "复制验证码", true).clicked()
                                                     {
                                                         commands.push(StageCommand::CopyOtp(
                                                             code.to_owned(),

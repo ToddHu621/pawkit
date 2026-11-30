@@ -64,7 +64,7 @@ mod desktop;
 mod focus_theme;
 mod icons;
 mod layout;
-mod mail_tab;
+pub(crate) mod mail_tab;
 mod music_empty;
 mod music_tab;
 mod music_theme;

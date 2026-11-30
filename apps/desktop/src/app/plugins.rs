@@ -268,12 +268,47 @@ pub(super) fn theme_search_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// 在插件中心启停插件时同步 `settings.disabled_plugins`，并桥接对应内置模块的功能开关。
+/// 判断给定插件 ID 是否属于宿主内置插件（17 项核心能力）。
+pub(crate) fn is_builtin_plugin_id(plugin_id: &str) -> bool {
+    matches!(
+        plugin_id,
+        "music"
+            | "todo"
+            | "water"
+            | "focus"
+            | "sedentary"
+            | "weather"
+            | "calendar"
+            | "shelf"
+            | "clipboard"
+            | "mail-otp"
+            | "ai-quota"
+            | "pet-care"
+            | "messenger"
+            | "device-hud"
+            | "offwork"
+            | "stock-watch"
+            | "ai-sessions"
+    )
+}
+
+/// 在插件中心启停插件时同步持久化状态：
+/// - 内置插件维护 `settings.disabled_plugins` 并桥接对应内置模块的功能开关；
+/// - 外部插件严格维护显式白名单 `settings.enabled_external_plugins`，并保持 `disabled_plugins` 干净。
 pub(super) fn apply_builtin_plugin_toggle(
     settings: &mut Settings,
     plugin_id: &str,
     enabled: bool,
 ) {
+    if !is_builtin_plugin_id(plugin_id) {
+        if enabled {
+            settings.enabled_external_plugins.insert(plugin_id.to_string());
+        } else {
+            settings.enabled_external_plugins.remove(plugin_id);
+        }
+        settings.disabled_plugins.remove(plugin_id);
+        return;
+    }
     sync_builtin_disabled_entry(settings, plugin_id, enabled);
     match plugin_id {
         "mail-otp" => settings.mail_otp.enabled = enabled,
@@ -393,12 +428,16 @@ impl CompanionApp {
             return;
         }
         let ctx = self.egui_ctx.clone();
-        let host = ExternalPluginHost::start(plugin_search_roots(), move || {
-            ctx.request_repaint();
-        });
-        host.sync_state(
-            self.settings.disabled_plugins.clone(),
-            self.settings.plugin_configs.clone(),
+        let host = ExternalPluginHost::start_with_enabled(
+            plugin_search_roots(),
+            self.settings.enabled_external_plugins.clone(),
+            move || {
+                ctx.request_repaint();
+            },
+        );
+        host.sync_state_if_changed(
+            &self.settings.enabled_external_plugins,
+            &self.settings.plugin_configs,
         );
         self.external_plugins = Some(host);
     }
@@ -505,13 +544,14 @@ impl CompanionApp {
             self.plugin_registry
                 .sync_configs(&self.settings.plugin_configs);
             self.plugin_registry.sync_disabled_set(&cur_disabled);
-            if let Some(host) = &self.external_plugins {
-                host.sync_state(
-                    self.settings.disabled_plugins.clone(),
-                    self.settings.plugin_configs.clone(),
-                );
-            }
             self.last_plugin_sync_sig = (cur_disabled, self.settings.plugin_configs.clone());
+        }
+
+        if let Some(host) = &self.external_plugins {
+            host.sync_state_if_changed(
+                &self.settings.enabled_external_plugins,
+                &self.settings.plugin_configs,
+            );
         }
 
         if self.settings.custom_theme_pack_id != self.last_theme_pack_id {
@@ -740,9 +780,11 @@ mod tests {
         assert_eq!(reg.len(), 17);
         for info in &snap.plugins {
             assert_eq!(info.meta.origin, PluginOrigin::Builtin);
+            assert!(is_builtin_plugin_id(&info.meta.id));
             assert!(!info.meta.name.trim().is_empty());
             assert!(!info.meta.description.trim().is_empty());
         }
+        assert!(!is_builtin_plugin_id("external-demo"));
 
         // 默认配置下 calendar、mail-otp、stock-watch 与 ai-sessions 处于停用态，其余 13 项处于启用态
         assert!(!reg.is_enabled("calendar"));
@@ -835,12 +877,21 @@ mod tests {
         apply_builtin_plugin_toggle(&mut s, "offwork", false);
         assert!(!s.offwork_remind_enabled);
 
+        assert!(s.enabled_external_plugins.is_empty());
+        s.disabled_plugins.insert("my-external-plugin".into());
+        apply_builtin_plugin_toggle(&mut s, "my-external-plugin", true);
+        assert!(s.enabled_external_plugins.contains("my-external-plugin"));
+        assert!(
+            !s.disabled_plugins.contains("my-external-plugin"),
+            "外部插件走显式白名单，不得残留在 disabled_plugins"
+        );
         apply_builtin_plugin_toggle(&mut s, "my-external-plugin", false);
-        assert!(s.disabled_plugins.contains("my-external-plugin"));
+        assert!(!s.enabled_external_plugins.contains("my-external-plugin"));
+        assert!(!s.disabled_plugins.contains("my-external-plugin"));
 
         let eff = effective_disabled_plugins(&s);
         assert!(eff.contains("device-hud"));
-        assert!(eff.contains("my-external-plugin"));
+        assert!(!eff.contains("my-external-plugin"));
         assert!(!eff.contains("calendar"));
         assert!(!eff.contains("mail-otp"));
 

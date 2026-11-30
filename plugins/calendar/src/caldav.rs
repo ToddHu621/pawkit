@@ -192,20 +192,106 @@ pub fn is_configured_and_enabled() -> bool {
 pub mod secrets {
     use super::{CalDavProvider, CREDENTIAL_SERVICE};
 
-    pub fn credential_key(provider: CalDavProvider, username: &str) -> String {
-        format!("{}:{}", provider.key(), username.trim().to_ascii_lowercase())
+    /// 将 CalDAV 服务器地址规范化为 `<scheme>://<host>:<port>` 范围键，用于按服务器严格隔离凭据。
+    pub fn normalize_endpoint_scope(provider: CalDavProvider, server_url: &str) -> String {
+        let trimmed = server_url.trim();
+        let raw = if trimmed.is_empty() && !provider.custom_server() {
+            provider.default_server().trim()
+        } else {
+            trimmed
+        };
+        if raw.is_empty() {
+            return String::new();
+        }
+        let with_scheme = if let Some(idx) = raw.find("://") {
+            let scheme = &raw[..idx];
+            let rest = &raw[idx + 3..];
+            if scheme.eq_ignore_ascii_case("webcal")
+                || scheme.eq_ignore_ascii_case("caldav")
+                || scheme.eq_ignore_ascii_case("caldavs")
+            {
+                format!("https://{rest}")
+            } else {
+                raw.to_string()
+            }
+        } else {
+            format!("https://{raw}")
+        };
+        let Ok(url) = url::Url::parse(&with_scheme) else {
+            return String::new();
+        };
+        if !url.username().is_empty() || url.password().is_some() {
+            return String::new();
+        }
+        let scheme = url.scheme().to_ascii_lowercase();
+        if scheme != "https" && scheme != "http" {
+            return String::new();
+        }
+        let host = match url.host() {
+            Some(url::Host::Domain(domain)) => {
+                let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+                if normalized.is_empty() {
+                    return String::new();
+                }
+                normalized
+            }
+            Some(url::Host::Ipv4(ip)) => ip.to_string(),
+            Some(url::Host::Ipv6(ip)) => format!("[{ip}]"),
+            None => return String::new(),
+        };
+        let port = url
+            .port_or_known_default()
+            .unwrap_or(if scheme == "http" { 80 } else { 443 });
+        format!("{scheme}://{host}:{port}")
+    }
+
+    pub fn credential_key(provider: CalDavProvider, server_url: &str, username: &str) -> String {
+        let scope = normalize_endpoint_scope(provider, server_url);
+        format!(
+            "{}:{}:{}",
+            provider.key(),
+            scope,
+            username.trim().to_ascii_lowercase()
+        )
+    }
+
+    /// 兼容历史不带服务器地址的凭据键：仅限内置固定官方主机且目标主机未偏离默认主机时允许回退；
+    /// 自定义 CalDAV 严禁回退。
+    pub fn legacy_credential_key(
+        provider: CalDavProvider,
+        server_url: &str,
+        username: &str,
+    ) -> Option<String> {
+        let default_url = provider.default_server();
+        if provider.custom_server() || default_url.is_empty() {
+            return None;
+        }
+        let default_scope = normalize_endpoint_scope(provider, default_url);
+        let actual_scope = normalize_endpoint_scope(provider, server_url);
+        if default_scope.is_empty() || actual_scope != default_scope {
+            return None;
+        }
+        let user = username.trim().to_ascii_lowercase();
+        if user.is_empty() {
+            return None;
+        }
+        Some(format!("{}:{user}", provider.key()))
     }
 
     #[cfg(windows)]
     pub fn save_password(
         provider: CalDavProvider,
+        server_url: &str,
         username: &str,
         password: &str,
     ) -> Result<(), String> {
         if username.trim().is_empty() {
             return Err("请先填写用户名".into());
         }
-        let key = credential_key(provider, username);
+        if normalize_endpoint_scope(provider, server_url).is_empty() {
+            return Err("请先填写有效的日历服务器地址".into());
+        }
+        let key = credential_key(provider, server_url, username);
         let entry = keyring::Entry::new(CREDENTIAL_SERVICE, &key)
             .map_err(|e| format!("Windows 凭据管理器不可用：{e}"))?;
         entry
@@ -214,35 +300,61 @@ pub mod secrets {
     }
 
     #[cfg(windows)]
-    pub fn load_password(provider: CalDavProvider, username: &str) -> Result<String, String> {
+    pub fn load_password(
+        provider: CalDavProvider,
+        server_url: &str,
+        username: &str,
+    ) -> Result<String, String> {
         if username.trim().is_empty() {
             return Err("未填写用户名".into());
         }
-        let key = credential_key(provider, username);
+        if normalize_endpoint_scope(provider, server_url).is_empty() {
+            return Err("未填写有效的日历服务器地址".into());
+        }
+        let key = credential_key(provider, server_url, username);
         let entry = keyring::Entry::new(CREDENTIAL_SERVICE, &key)
             .map_err(|e| format!("Windows 凭据管理器不可用：{e}"))?;
-        entry
-            .get_password()
-            .map_err(|_| "未找到已保存的日历密码".to_string())
+        if let Ok(password) = entry.get_password() {
+            if !password.is_empty() {
+                return Ok(password);
+            }
+        }
+        if let Some(legacy_key) = legacy_credential_key(provider, server_url, username) {
+            if let Ok(legacy_entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &legacy_key) {
+                if let Ok(password) = legacy_entry.get_password() {
+                    if !password.is_empty() {
+                        return Ok(password);
+                    }
+                }
+            }
+        }
+        Err("未找到已保存的日历密码".to_string())
     }
 
     #[cfg(windows)]
-    pub fn delete_password(provider: CalDavProvider, username: &str) {
+    pub fn delete_password(provider: CalDavProvider, server_url: &str, username: &str) {
         if username.trim().is_empty() {
             return;
         }
-        let key = credential_key(provider, username);
-        if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &key) {
-            let _ = entry.delete_credential();
+        if !normalize_endpoint_scope(provider, server_url).is_empty() {
+            let key = credential_key(provider, server_url, username);
+            if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &key) {
+                let _ = entry.delete_credential();
+            }
+        }
+        if let Some(legacy_key) = legacy_credential_key(provider, server_url, username) {
+            if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &legacy_key) {
+                let _ = entry.delete_credential();
+            }
         }
     }
 
     #[cfg(windows)]
-    pub fn has_password(provider: CalDavProvider, username: &str) -> bool {
+    pub fn has_password(provider: CalDavProvider, server_url: &str, username: &str) -> bool {
         if username.trim().is_empty() {
             return false;
         }
-        load_password(provider, username)
+        load_password(provider, server_url, username)
             .map(|p| !p.is_empty())
             .unwrap_or(false)
     }
@@ -250,6 +362,7 @@ pub mod secrets {
     #[cfg(not(windows))]
     pub fn save_password(
         _provider: CalDavProvider,
+        _server_url: &str,
         _username: &str,
         _password: &str,
     ) -> Result<(), String> {
@@ -257,15 +370,19 @@ pub mod secrets {
     }
 
     #[cfg(not(windows))]
-    pub fn load_password(_provider: CalDavProvider, _username: &str) -> Result<String, String> {
+    pub fn load_password(
+        _provider: CalDavProvider,
+        _server_url: &str,
+        _username: &str,
+    ) -> Result<String, String> {
         Err("仅 Windows 支持系统凭据管理器".into())
     }
 
     #[cfg(not(windows))]
-    pub fn delete_password(_provider: CalDavProvider, _username: &str) {}
+    pub fn delete_password(_provider: CalDavProvider, _server_url: &str, _username: &str) {}
 
     #[cfg(not(windows))]
-    pub fn has_password(_provider: CalDavProvider, _username: &str) -> bool {
+    pub fn has_password(_provider: CalDavProvider, _server_url: &str, _username: &str) -> bool {
         false
     }
 }
@@ -1498,6 +1615,91 @@ END:VCALENDAR]]></c:calendar-data>
         assert_eq!(CalDavProvider::Custom.default_server(), "");
         assert!(CalDavProvider::Custom.custom_server());
         assert!(!CalDavProvider::Feishu.custom_server());
+    }
+
+    #[test]
+    fn credential_keys_isolate_custom_servers_and_normalize_equivalent_urls() {
+        let key_a_1 = secrets::credential_key(
+            CalDavProvider::Custom,
+            "HTTPS://Cal.Example.COM/",
+            "Alice@Corp.Test",
+        );
+        let key_a_2 = secrets::credential_key(
+            CalDavProvider::Custom,
+            "https://cal.example.com:443/dav",
+            " alice@corp.test ",
+        );
+        let key_a_dot = secrets::credential_key(
+            CalDavProvider::Custom,
+            "caldavs://cal.example.com./calendars/",
+            "alice@corp.test",
+        );
+        let key_b = secrets::credential_key(
+            CalDavProvider::Custom,
+            "https://cal.other.test/dav",
+            "alice@corp.test",
+        );
+        let key_a_port = secrets::credential_key(
+            CalDavProvider::Custom,
+            "https://cal.example.com:8443/dav",
+            "alice@corp.test",
+        );
+
+        assert_eq!(
+            secrets::normalize_endpoint_scope(CalDavProvider::Custom, "HTTPS://Cal.Example.COM/"),
+            "https://cal.example.com:443"
+        );
+        assert_eq!(key_a_1, key_a_2);
+        assert_eq!(key_a_1, key_a_dot);
+        assert_ne!(key_a_1, key_b, "不同主机绝不能复用同一 CalDAV 凭据键");
+        assert_ne!(key_a_1, key_a_port, "不同端口绝不能复用同一 CalDAV 凭据键");
+
+        assert_eq!(
+            secrets::normalize_endpoint_scope(
+                CalDavProvider::Custom,
+                "https://[2001:0db8::1]/dav"
+            ),
+            secrets::normalize_endpoint_scope(
+                CalDavProvider::Custom,
+                "https://[2001:db8::1]:443/other"
+            )
+        );
+        assert_eq!(
+            secrets::normalize_endpoint_scope(CalDavProvider::Custom, "http://127.0.0.1/dav"),
+            "http://127.0.0.1:80"
+        );
+        assert_ne!(
+            secrets::normalize_endpoint_scope(CalDavProvider::Custom, "http://127.0.0.1:80/dav"),
+            secrets::normalize_endpoint_scope(CalDavProvider::Custom, "http://127.0.0.1:5232/dav")
+        );
+
+        // 自定义服务器严禁回退到不带主机的旧凭据键
+        assert_eq!(
+            secrets::legacy_credential_key(
+                CalDavProvider::Custom,
+                "https://cal.example.com/dav",
+                "alice@corp.test"
+            ),
+            None
+        );
+        // 固定官方主机服务商仅在命中官方默认主机时允许旧凭据键回退
+        assert_eq!(
+            secrets::normalize_endpoint_scope(CalDavProvider::ICloud, ""),
+            "https://caldav.icloud.com:443"
+        );
+        assert_eq!(
+            secrets::legacy_credential_key(CalDavProvider::ICloud, "", "Alice@iCloud.com")
+                .as_deref(),
+            Some("icloud:alice@icloud.com")
+        );
+        assert_eq!(
+            secrets::legacy_credential_key(
+                CalDavProvider::ICloud,
+                "https://evil.example.com/",
+                "Alice@iCloud.com"
+            ),
+            None
+        );
     }
 
     #[test]

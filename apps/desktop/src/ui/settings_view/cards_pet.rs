@@ -5,7 +5,10 @@ use super::{
     responsive_two_cols, setting_control_row, setting_switch_row, settings_card, SettingsBookUi,
     SettingsSyncFlags,
 };
-use crate::app::petpacks::InstalledPetPackList;
+use crate::app::petpacks::{
+    is_removable_user_petpack, remove_user_petpack, InstalledPetPackList, PetPackDownloadOutcome,
+    PetPackDownloadProgress, RemotePetPackEntry, OFFICIAL_DOWNLOADABLE_PETPACKS,
+};
 use crate::assist::open_file_or_reveal;
 use crate::config::{Activity, EdgeDock, Personality, PetDisplayMode, Settings, SittingAction};
 use crate::pet::petpack::{export_manifest_template, user_petpacks_dir};
@@ -17,6 +20,65 @@ use crate::ui::theme::{
 };
 use chrono::NaiveDate;
 use eframe::egui::{self, CornerRadius, Stroke, Vec2};
+
+struct InstalledOfficialMatch {
+    pack_dir: std::path::PathBuf,
+    dir_str: String,
+    removable: bool,
+}
+
+fn is_active_petpack_dir(current_dir: &str, candidate_dir: &std::path::Path) -> bool {
+    if current_dir.is_empty() {
+        return false;
+    }
+    let current_path = std::path::Path::new(current_dir);
+    if current_path == candidate_dir
+        || current_dir.eq_ignore_ascii_case(&candidate_dir.to_string_lossy())
+    {
+        return true;
+    }
+    match (
+        current_path.file_name().and_then(|n| n.to_str()),
+        candidate_dir.file_name().and_then(|n| n.to_str()),
+    ) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+fn render_official_petpack_info(
+    ui: &mut egui::Ui,
+    pal: &SettingsPalette,
+    entry: &RemotePetPackEntry,
+    show_size_tag: bool,
+    size_tag: &str,
+) {
+    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+        ui.label(
+            egui::RichText::new(entry.name)
+                .font(sfont_w(TypeRole::Body, Weight::Medium))
+                .color(pal.text),
+        );
+        ui.label(
+            egui::RichText::new(format!("· {}", entry.breed))
+                .font(sfont(TypeRole::Footnote))
+                .color(pal.muted),
+        );
+        if show_size_tag {
+            status_pill(ui, size_tag, pal.muted, pal.subtle_bg);
+        }
+    });
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(entry.description)
+                .font(sfont(TypeRole::Footnote))
+                .color(pal.muted),
+        )
+        .wrap(),
+    );
+}
 
 impl SettingsBookUi {
     pub(super) fn body_pet_identity(
@@ -324,10 +386,28 @@ impl SettingsBookUi {
         flags: &mut SettingsSyncFlags,
         show_installed_badge: bool,
     ) {
+        if let Some(outcome) = self.petpack_downloader.poll(ui.ctx()) {
+            match outcome {
+                PetPackDownloadOutcome::Ok { name, .. } => {
+                    self.petpacks = InstalledPetPackList::default();
+                    let _ = self.petpacks.refresh_when_visible(ui.ctx());
+                    self.petpack_notice =
+                        format!("已下载并安装「{name}」，可在上方切换使用~");
+                }
+                PetPackDownloadOutcome::Err { name, error, .. } => {
+                    self.petpack_notice = format!("下载「{name}」失败：{error}");
+                }
+            }
+        }
+
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             let current_dir = settings.active_petpack_dir.trim().to_string();
-            let (pack_count, mut pack_opts): (usize, Vec<(String, String)>) = {
+            let (pack_count, mut pack_opts, official_matches): (
+                usize,
+                Vec<(String, String)>,
+                Vec<Option<InstalledOfficialMatch>>,
+            ) = {
                 let packs = self.petpacks.refresh_when_visible(ui.ctx());
                 let opts = packs
                     .iter()
@@ -340,7 +420,30 @@ impl SettingsBookUi {
                         (val, p.display_title())
                     })
                     .collect();
-                (packs.len().max(1), opts)
+                let matches = OFFICIAL_DOWNLOADABLE_PETPACKS
+                    .iter()
+                    .map(|entry| {
+                        packs.iter().find_map(|p| {
+                            let dir = p.pack_dir.as_ref()?;
+                            let id_matches =
+                                p.manifest.id.trim().eq_ignore_ascii_case(entry.id);
+                            let dir_matches = dir
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(entry.dir_name));
+                            if id_matches || dir_matches {
+                                Some(InstalledOfficialMatch {
+                                    dir_str: dir.to_string_lossy().to_string(),
+                                    removable: is_removable_user_petpack(dir),
+                                    pack_dir: dir.clone(),
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .collect();
+                (packs.len().max(1), opts, matches)
             };
             let mut picked_dir = current_dir.clone();
             if pack_opts.is_empty() {
@@ -418,16 +521,186 @@ impl SettingsBookUi {
                 }
             });
             if !self.petpack_notice.is_empty() {
+                let notice_color = if self.petpack_notice.contains("失败") {
+                    pal.coral
+                } else {
+                    pal.sage
+                };
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(&self.petpack_notice)
                             .font(sfont_w(TypeRole::Footnote, Weight::Medium))
-                            .color(pal.sage),
+                            .color(notice_color),
                     )
                     .wrap(),
                 );
             }
+
+            card_divider(ui, pal);
+            ui.label(
+                egui::RichText::new("官方扩展角色（按需下载）")
+                    .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                    .color(pal.text),
+            );
+            for (entry, installed) in OFFICIAL_DOWNLOADABLE_PETPACKS
+                .iter()
+                .zip(official_matches)
+            {
+                self.render_official_petpack_row(
+                    ui,
+                    pal,
+                    entry,
+                    installed.as_ref(),
+                    &current_dir,
+                    flags,
+                );
+            }
         });
+    }
+
+    fn render_official_petpack_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        entry: &'static RemotePetPackEntry,
+        installed: Option<&InstalledOfficialMatch>,
+        current_dir: &str,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        let size_tag = format!("{:.1} MB", entry.size_bytes as f64 / 1_048_576.0);
+
+        ui.push_id(("official_petpack", entry.id), |ui| {
+            egui::Frame::NONE
+                .fill(pal.card_bg)
+                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(0.85_f32, pal.border))
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    let row_w = ui.available_width().max(120.0);
+                    ui.set_width(row_w);
+                    if row_w < 360.0 {
+                        ui.vertical(|ui| {
+                            render_official_petpack_info(
+                                ui,
+                                pal,
+                                entry,
+                                installed.is_none(),
+                                &size_tag,
+                            );
+                            ui.add_space(4.0);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    self.render_official_petpack_actions(
+                                        ui,
+                                        pal,
+                                        entry,
+                                        installed,
+                                        current_dir,
+                                        flags,
+                                    );
+                                },
+                            );
+                        });
+                    } else {
+                        let right_reserve = 128.0_f32;
+                        let left_w = (row_w - right_reserve - 10.0).max(120.0);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(left_w);
+                                ui.set_max_width(left_w);
+                                render_official_petpack_info(
+                                    ui,
+                                    pal,
+                                    entry,
+                                    installed.is_none(),
+                                    &size_tag,
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    self.render_official_petpack_actions(
+                                        ui,
+                                        pal,
+                                        entry,
+                                        installed,
+                                        current_dir,
+                                        flags,
+                                    );
+                                },
+                            );
+                        });
+                    }
+                });
+        });
+    }
+
+    fn render_official_petpack_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        entry: &'static RemotePetPackEntry,
+        installed: Option<&InstalledOfficialMatch>,
+        current_dir: &str,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if let Some(inst) = installed {
+            let is_active = is_active_petpack_dir(current_dir, &inst.pack_dir);
+            if inst.removable && themed_chip_button(ui, "删除", false, pal).clicked() {
+                if is_active {
+                    flags
+                        .extra_commands
+                        .push(StageCommand::SwitchPetPack(String::new()));
+                }
+                match remove_user_petpack(&inst.pack_dir) {
+                    Ok(()) => {
+                        self.petpacks = InstalledPetPackList::default();
+                        let _ = self.petpacks.refresh_when_visible(ui.ctx());
+                        self.petpack_notice = format!("已删除扩展角色「{}」", entry.name);
+                    }
+                    Err(err) => {
+                        self.petpack_notice = format!("删除「{}」失败：{err}", entry.name);
+                    }
+                }
+            }
+            if is_active {
+                status_pill(ui, "使用中", pal.sage, pal.sage_soft);
+            } else if themed_chip_button(ui, "切换", false, pal).clicked() {
+                flags
+                    .extra_commands
+                    .push(StageCommand::SwitchPetPack(inst.dir_str.clone()));
+            }
+        } else if let Some(progress) = self.petpack_downloader.progress_for(entry.id) {
+            match progress {
+                PetPackDownloadProgress::Downloading { received, total } => {
+                    let pct = if total > 0 {
+                        (received.saturating_mul(100) / total).min(100)
+                    } else {
+                        0
+                    };
+                    let label = format!("下载中 {pct}%");
+                    status_pill(ui, &label, pal.caramel, pal.caramel_soft);
+                }
+                PetPackDownloadProgress::VerifyingAndExtracting => {
+                    status_pill(ui, "校验解压中…", pal.sapphire, pal.sapphire_soft);
+                }
+            }
+        } else {
+            let busy = self.petpack_downloader.is_busy();
+            let resp = ui
+                .add_enabled_ui(!busy, |ui| themed_chip_button(ui, "下载", !busy, pal))
+                .inner;
+            if !busy && resp.clicked() {
+                self.petpack_downloader.start_download(entry, ui.ctx());
+                self.petpack_notice = format!(
+                    "正在下载「{}」（约 {:.1} MB）…",
+                    entry.name,
+                    entry.size_bytes as f64 / 1_048_576.0
+                );
+            }
+        }
     }
 
     #[allow(dead_code)]

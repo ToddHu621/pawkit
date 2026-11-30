@@ -833,6 +833,15 @@ impl CompanionApp {
             self.execute_command(now, cmd);
         }
         self.sync_stock_watch_visibility(now);
+        if self.daily.sync_health_timers(
+            self.health.sedentary_secs,
+            self.health.water_elapsed_secs,
+            now.timestamp(),
+            30.0,
+            sync_flags.window_closed,
+        ) {
+            self.daily.save();
+        }
         let pending = self.settings_save_at;
         if sync_flags.save_now
             || pending.is_some_and(|at| sync_flags.window_closed || Instant::now() >= at)

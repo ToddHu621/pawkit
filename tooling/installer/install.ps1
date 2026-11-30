@@ -31,7 +31,8 @@ if (-not (Test-Path -LiteralPath $localProjectAssets -PathType Container)) {
 }
 if (-not $SourceAssetsDir -and
     (Test-Path -LiteralPath (Join-Path $localProjectAssets 'keys')) -and
-    (Test-Path -LiteralPath (Join-Path $localProjectAssets 'props.png'))) {
+    ((Test-Path -LiteralPath (Join-Path $localProjectAssets 'props.webp')) -or
+     (Test-Path -LiteralPath (Join-Path $localProjectAssets 'props.png')))) {
     $SourceAssetsDir = $localProjectAssets
 }
 $petPacksRoot = Join-Path $sourceRoot 'petpacks'
@@ -84,45 +85,83 @@ foreach ($doc in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
 foreach ($script in @('uninstall.ps1', 'petpacks.ps1')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $script) -Destination $installDir -Force
 }
-Copy-PawkitBundledPetPacks -Packs $petPacks -Destination (Join-Path $installDir 'petpacks')
+$destPetPacks = [IO.Path]::GetFullPath((Join-Path $installDir 'petpacks'))
+foreach ($pack in $petPacks) {
+    $targetPack = [IO.Path]::GetFullPath((Join-Path $destPetPacks $pack.Name))
+    if ([IO.Path]::GetFullPath($pack.FullName).TrimEnd('\') -ieq $targetPack.TrimEnd('\')) {
+        continue
+    }
+    $existingPack = Get-Item -LiteralPath $targetPack -Force -ErrorAction SilentlyContinue
+    if ($existingPack -and $existingPack.PSIsContainer -and
+        $existingPack.Parent.FullName -eq $destPetPacks -and
+        -not ($existingPack.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $existingPack.FullName -Recurse -Force
+    }
+}
+Copy-PawkitBundledPetPacks -Packs $petPacks -Destination $destPetPacks
 
 # 同步品牌图标与默认内置宠物（进宝）资产到独立客户端目录，使客户端完全自包含运行
+$destAssetsFull = [System.IO.Path]::GetFullPath($destAssets)
 foreach ($iconName in @('pawkit.ico', 'pawkit-logo.png', 'landmarks.json', 'water_bowl.png')) {
     $p = Join-Path $localProjectAssets $iconName
-    if (Test-Path -LiteralPath $p) {
-        Copy-Item -LiteralPath $p -Destination (Join-Path $destAssets $iconName) -Force
+    $dstIcon = Join-Path $destAssets $iconName
+    if ((Test-Path -LiteralPath $p) -and
+        ([System.IO.Path]::GetFullPath($p).TrimEnd('\') -ine [System.IO.Path]::GetFullPath($dstIcon).TrimEnd('\'))) {
+        Copy-Item -LiteralPath $p -Destination $dstIcon -Force
     }
 }
 
 if ($SourceAssetsDir -and (Test-Path -LiteralPath $SourceAssetsDir)) {
     $srcAssetsFull = [System.IO.Path]::GetFullPath($SourceAssetsDir)
-    foreach ($f in @('props.png', 'landmarks.json', 'water_bowl.png')) {
-        $fp = Join-Path $srcAssetsFull $f
-        $dstF = Join-Path $destAssets $f
-        if (Test-Path -LiteralPath $fp) {
-            if (Test-Path -LiteralPath $dstF) { Remove-Item -LiteralPath $dstF -Force }
-            Copy-Item -LiteralPath $fp -Destination $dstF -Force
-        }
-    }
-    $srcKeys = Join-Path $srcAssetsFull 'keys'
-    if (Test-Path -LiteralPath $srcKeys) {
-        $destKeys = Join-Path $destAssets 'keys'
-        if (Test-Path -LiteralPath $destKeys) {
-            Remove-Item -Path (Join-Path $destKeys '*.png') -Force -ErrorAction SilentlyContinue
+    if ($srcAssetsFull.TrimEnd('\') -ine $destAssetsFull.TrimEnd('\')) {
+        # props 优先采用 props.webp，兼容旧版 props.png，升级时清理残留的旧格式 sibling 文件
+        $srcPropsWebp = Join-Path $srcAssetsFull 'props.webp'
+        $srcPropsPng = Join-Path $srcAssetsFull 'props.png'
+        $srcProps = if (Test-Path -LiteralPath $srcPropsWebp -PathType Leaf) {
+            $srcPropsWebp
+        } elseif (Test-Path -LiteralPath $srcPropsPng -PathType Leaf) {
+            $srcPropsPng
         } else {
-            New-Item -ItemType Directory -Path $destKeys -Force | Out-Null
+            $null
         }
-        Copy-Item -Path (Join-Path $srcKeys '*') -Destination $destKeys -Recurse -Force
-    }
-    $srcActions = Join-Path $srcAssetsFull 'actions'
-    if (Test-Path -LiteralPath $srcActions) {
-        $destActions = Join-Path $destAssets 'actions'
-        if (Test-Path -LiteralPath $destActions) {
-            Remove-Item -Path (Join-Path $destActions '*.gif') -Force -ErrorAction SilentlyContinue
-        } else {
-            New-Item -ItemType Directory -Path $destActions -Force | Out-Null
+        if ($srcProps) {
+            foreach ($staleProps in @('props.png', 'props.webp')) {
+                $stalePath = Join-Path $destAssets $staleProps
+                if (Test-Path -LiteralPath $stalePath) {
+                    Remove-Item -LiteralPath $stalePath -Force
+                }
+            }
+            Copy-Item -LiteralPath $srcProps -Destination (Join-Path $destAssets (Split-Path $srcProps -Leaf)) -Force
         }
-        Copy-Item -Path (Join-Path $srcActions '*.gif') -Destination $destActions -Force
+        foreach ($f in @('landmarks.json', 'water_bowl.webp', 'water_bowl.png')) {
+            $fp = Join-Path $srcAssetsFull $f
+            $dstF = Join-Path $destAssets $f
+            if (Test-Path -LiteralPath $fp -PathType Leaf) {
+                if (Test-Path -LiteralPath $dstF) { Remove-Item -LiteralPath $dstF -Force }
+                Copy-Item -LiteralPath $fp -Destination $dstF -Force
+            }
+        }
+        $srcKeys = Join-Path $srcAssetsFull 'keys'
+        if (Test-Path -LiteralPath $srcKeys) {
+            $destKeys = Join-Path $destAssets 'keys'
+            if (Test-Path -LiteralPath $destKeys) {
+                Remove-Item -Path (Join-Path $destKeys '*.png') -Force -ErrorAction SilentlyContinue
+                Remove-Item -Path (Join-Path $destKeys '*.webp') -Force -ErrorAction SilentlyContinue
+            } else {
+                New-Item -ItemType Directory -Path $destKeys -Force | Out-Null
+            }
+            Copy-Item -Path (Join-Path $srcKeys '*') -Destination $destKeys -Recurse -Force
+        }
+        $srcActions = Join-Path $srcAssetsFull 'actions'
+        if (Test-Path -LiteralPath $srcActions) {
+            $destActions = Join-Path $destAssets 'actions'
+            if (Test-Path -LiteralPath $destActions) {
+                Remove-Item -Path (Join-Path $destActions '*.gif') -Force -ErrorAction SilentlyContinue
+            } else {
+                New-Item -ItemType Directory -Path $destActions -Force | Out-Null
+            }
+            Copy-Item -Path (Join-Path $srcActions '*.gif') -Destination $destActions -Force
+        }
     }
     # 移除旧版 280MB 光流文件，全面采用清晰原动图帧序列
     $dstMotion = Join-Path $destAssets 'motion.jb6'

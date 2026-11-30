@@ -25,6 +25,21 @@ pub(super) struct MailConnectionDraft {
     response: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     error: Option<String>,
     just_opened: bool,
+    saved_cred_cache: Option<(String, bool)>,
+}
+
+impl MailConnectionDraft {
+    fn has_saved_secret(&mut self) -> bool {
+        let key = self.config.credential_key();
+        if let Some((cached_key, cached_val)) = &self.saved_cred_cache {
+            if cached_key == &key {
+                return *cached_val;
+            }
+        }
+        let val = has_mail_secret(&self.config);
+        self.saved_cred_cache = Some((key, val));
+        val
+    }
 }
 
 impl SettingsBookUi {
@@ -1004,11 +1019,11 @@ impl SettingsBookUi {
                 status_pill(ui, &badge, fg, bg);
                 if has_email {
                     let host = if settings.mail_otp.provider == MailProvider::Custom {
-                        let h = settings.mail_otp.custom_host.trim();
+                        let (h, port) = settings.mail_otp.normalized_server_scope();
                         if h.is_empty() {
                             "未填写服务器".to_owned()
                         } else {
-                            format!("{h}:{}", settings.mail_otp.custom_port)
+                            format!("{h}:{port}")
                         }
                     } else {
                         format!("{}:993", settings.mail_otp.provider.default_host())
@@ -1046,6 +1061,7 @@ impl SettingsBookUi {
                         response: None,
                         error: None,
                         just_opened: false,
+                        saved_cred_cache: None,
                     });
                 }
             }
@@ -1074,6 +1090,7 @@ impl SettingsBookUi {
                                 response: None,
                                 error: None,
                                 just_opened: true,
+                                saved_cred_cache: None,
                             });
                         }
                     }
@@ -1087,6 +1104,7 @@ impl SettingsBookUi {
                             response: None,
                             error: None,
                             just_opened: true,
+                            saved_cred_cache: None,
                         });
                     }
                 }
@@ -1107,6 +1125,9 @@ impl SettingsBookUi {
                 {
                     delete_mail_secret(&settings.mail_otp);
                     self.mail_saved_cred_cache = None;
+                    if let Some(draft) = self.mail_connection.as_mut() {
+                        draft.saved_cred_cache = None;
+                    }
                     flags.mail_changed = true;
                 }
             });
@@ -1245,6 +1266,7 @@ impl SettingsBookUi {
                         ) {
                             self.mail_password_draft.clear();
                             draft.error = None;
+                            draft.saved_cred_cache = None;
                         }
                     });
                     setting_control_row(ui, "邮箱地址", "", pal, |ui| {
@@ -1259,6 +1281,7 @@ impl SettingsBookUi {
                         {
                             self.mail_password_draft.clear();
                             draft.error = None;
+                            draft.saved_cred_cache = None;
                             if draft.config.provider != MailProvider::Custom {
                                 if let Some(provider) =
                                     MailProvider::infer_from_email(&draft.config.email)
@@ -1269,24 +1292,31 @@ impl SettingsBookUi {
                         }
                     });
 
-                    let saved = self.cached_has_mail_secret(&draft.config);
-                    setting_control_row(ui, "邮箱授权码", "", pal, |ui| {
-                        let label = if self.show_mail_password { "隐藏" } else { "显示" };
-                        if themed_chip_button(ui, label, self.show_mail_password, pal).clicked() {
-                            self.show_mail_password = !self.show_mail_password;
-                        }
-                        let w = (ui.available_width() - 4.0).clamp(110.0, 210.0);
-                        ui.add_sized(
-                            [w, 26.0],
-                            egui::TextEdit::singleline(&mut self.mail_password_draft)
-                                .password(!self.show_mail_password)
-                                .hint_text(if saved {
-                                    "留空使用已保存的授权码"
-                                } else {
-                                    "输入客户端授权码"
-                                }),
-                        );
-                    });
+                    let saved = draft.has_saved_secret();
+                    setting_control_row(
+                        ui,
+                        "邮箱授权码",
+                        if saved { "已保存" } else { "" },
+                        pal,
+                        |ui| {
+                            let label = if self.show_mail_password { "隐藏" } else { "显示" };
+                            if themed_chip_button(ui, label, self.show_mail_password, pal).clicked()
+                            {
+                                self.show_mail_password = !self.show_mail_password;
+                            }
+                            let w = (ui.available_width() - 4.0).clamp(110.0, 210.0);
+                            ui.add_sized(
+                                [w, 26.0],
+                                egui::TextEdit::singleline(&mut self.mail_password_draft)
+                                    .password(!self.show_mail_password)
+                                    .hint_text(if saved {
+                                        "留空使用已保存的授权码"
+                                    } else {
+                                        "输入客户端授权码"
+                                    }),
+                            );
+                        },
+                    );
                     egui::CollapsingHeader::new("配置帮助")
                         .id_salt("mail_inline_setup_guide")
                         .show(ui, |ui| {
@@ -1301,11 +1331,18 @@ impl SettingsBookUi {
                             .show(ui, |ui| {
                                 if draft.config.provider == MailProvider::Custom {
                                     ui.label("收件服务器（使用加密连接）");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut draft.config.custom_host)
-                                            .desired_width(ui.available_width())
-                                            .hint_text("imap.company.com"),
-                                    );
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut draft.config.custom_host)
+                                                .desired_width(ui.available_width())
+                                                .hint_text("imap.company.com"),
+                                        )
+                                        .changed()
+                                    {
+                                        draft.error = None;
+                                        draft.saved_cred_cache = None;
+                                        ui.ctx().request_repaint();
+                                    }
                                     setting_control_row(ui, "端口", "", pal, |ui| {
                                         let mut port = i32::from(draft.config.custom_port);
                                         if number_stepper(
@@ -1319,6 +1356,9 @@ impl SettingsBookUi {
                                             pal,
                                         ) {
                                             draft.config.custom_port = port as u16;
+                                            draft.error = None;
+                                            draft.saved_cred_cache = None;
+                                            ui.ctx().request_repaint();
                                         }
                                     });
                                 }

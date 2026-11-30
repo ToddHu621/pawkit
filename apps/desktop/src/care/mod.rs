@@ -112,6 +112,35 @@ impl Default for HealthAndCareRuntime {
 }
 
 impl HealthAndCareRuntime {
+    /// 启动时从 `DailyState` 无缝续接当日久坐与喝水倒计时进度（短重启/热更新不丢失计时，离开超 15 分钟自动重算连续久坐）。
+    pub fn restore_from_daily(
+        &mut self,
+        daily: &DailyState,
+        settings: &Settings,
+        now_unix: i64,
+    ) {
+        if daily.timers_saved_unix <= 0 || now_unix < daily.timers_saved_unix {
+            return;
+        }
+        let gap_secs = (now_unix - daily.timers_saved_unix) as f64;
+        let sed_limit = (settings.sedentary_mins.max(1) as f64) * 60.0;
+        let wat_limit = (settings.water_interval_mins.max(1) as f64) * 60.0;
+
+        if gap_secs <= 15.0 * 60.0 {
+            self.sedentary_secs = (daily.sedentary_secs.max(0.0) + gap_secs)
+                .min((sed_limit - 1.0).max(0.0));
+        } else {
+            self.sedentary_secs = 0.0;
+        }
+
+        if gap_secs <= 4.0 * 3600.0 {
+            self.water_elapsed_secs = (daily.water_elapsed_secs.max(0.0) + gap_secs.min(15.0 * 60.0))
+                .min((wat_limit - 1.0).max(0.0));
+        } else {
+            self.water_elapsed_secs = 0.0;
+        }
+    }
+
     pub fn start_focus(&mut self, mins: u32) {
         let secs = mins.clamp(1, 180) * 60;
         self.pomo = Pomodoro::Focusing {
@@ -184,8 +213,9 @@ impl HealthAndCareRuntime {
         daily.water_cups = daily.water_cups.saturating_add(1);
         let h = (now.hour() as usize).min(23);
         daily.water_hours[h] = daily.water_hours[h].saturating_add(1);
-        daily.save();
         self.water_elapsed_secs = 0.0;
+        daily.sync_health_timers(self.sedentary_secs, self.water_elapsed_secs, now.timestamp(), 0.0, true);
+        daily.save();
     }
 
     pub fn undo_drink(&mut self, daily: &mut DailyState, now: DateTime<Local>) -> bool {
@@ -205,6 +235,7 @@ impl HealthAndCareRuntime {
                 daily.water_hours[prev_h] -= 1;
             }
         }
+        daily.sync_health_timers(self.sedentary_secs, self.water_elapsed_secs, now.timestamp(), 0.0, true);
         daily.save();
         true
     }
@@ -212,8 +243,15 @@ impl HealthAndCareRuntime {
     pub fn record_stretch(&mut self, daily: &mut DailyState) {
         self.sedentary_stand_receipt = None;
         daily.stretch_breaks = daily.stretch_breaks.saturating_add(1);
-        daily.save();
         self.sedentary_secs = 0.0;
+        daily.sync_health_timers(
+            self.sedentary_secs,
+            self.water_elapsed_secs,
+            crate::shell::system_clock::local_now().timestamp(),
+            0.0,
+            true,
+        );
+        daily.save();
     }
 
     pub(crate) fn reset_sedentary_timer(&mut self) {
@@ -252,6 +290,13 @@ impl HealthAndCareRuntime {
 
         let mut updated = daily.clone();
         updated.stretch_breaks += 1;
+        updated.sync_health_timers(
+            0.0,
+            self.water_elapsed_secs,
+            crate::shell::system_clock::local_now().timestamp(),
+            0.0,
+            true,
+        );
         let mut reminders = Vec::new();
         updated.reminders.retain(|reminder| {
             if reminder.kind == PersistedReminderKind::Sedentary {
@@ -628,5 +673,33 @@ mod tests {
         assert_eq!(daily.water_cups, 0);
         assert_eq!(daily.water_hours[14], 0);
         assert!(!rt.undo_drink(&mut daily, now));
+    }
+
+    #[test]
+    fn health_timers_restore_across_quick_update_restart_without_losing_progress() {
+        let settings = Settings::default(); // sedentary=60min, water_interval=60min
+        let mut daily = DailyState {
+            today: "2026-11-30".into(),
+            water_cups: 4,
+            stretch_breaks: 2,
+            companion_days: 18,
+            ..Default::default()
+        };
+        assert!(daily.sync_health_timers(2400.0, 1800.0, 1_700_000_000, 30.0, true));
+
+        // 1. 模拟热更新重启耗时 20 秒：无缝续接久坐与喝水倒计时，所有今日计数完整保留
+        let mut rt = HealthAndCareRuntime::default();
+        rt.restore_from_daily(&daily, &settings, 1_700_000_020);
+        assert!((rt.sedentary_secs - 2420.0).abs() < 1e-3);
+        assert!((rt.water_elapsed_secs - 1820.0).abs() < 1e-3);
+        assert_eq!(daily.water_cups, 4);
+        assert_eq!(daily.stretch_breaks, 2);
+        assert_eq!(daily.companion_days, 18);
+
+        // 2. 模拟离席 30 分钟后重开：久坐计时自动清零，但当日喝水/起身计数不受影响
+        let mut rt_away = HealthAndCareRuntime::default();
+        rt_away.restore_from_daily(&daily, &settings, 1_700_001_800);
+        assert_eq!(rt_away.sedentary_secs, 0.0);
+        assert!(rt_away.water_elapsed_secs >= 1800.0);
     }
 }

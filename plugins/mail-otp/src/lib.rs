@@ -227,13 +227,7 @@ impl MailOtpConfig {
             return Err(MICROSOFT_OAUTH_NOTICE.into());
         }
         if self.provider == MailProvider::Custom {
-            let host = self
-                .custom_host
-                .trim()
-                .trim_start_matches("imaps://")
-                .trim_start_matches("imap://")
-                .trim_end_matches('/')
-                .to_ascii_lowercase();
+            let (host, _) = self.normalized_server_scope();
             if matches!(
                 host.as_str(),
                 "outlook.office365.com"
@@ -269,16 +263,82 @@ impl MailOtpConfig {
         }
     }
 
+    /// 返回规范化后的 `(host, port)` 服务器范围，用于凭据按服务器严格隔离。
+    pub fn normalized_server_scope(&self) -> (String, u16) {
+        if self.provider == MailProvider::Custom {
+            let trimmed = self.custom_host.trim();
+            let without_scheme = if trimmed
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"imaps://"))
+            {
+                &trimmed[8..]
+            } else if trimmed
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"imap://"))
+            {
+                &trimmed[7..]
+            } else {
+                trimmed
+            };
+            let host = without_scheme
+                .trim()
+                .trim_end_matches('/')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let port = if self.custom_port == 0 {
+                993
+            } else {
+                self.custom_port
+            };
+            (host, port)
+        } else {
+            (self.provider.default_host().to_ascii_lowercase(), 993)
+        }
+    }
+
     pub fn credential_key(&self) -> String {
+        let (host, port) = self.normalized_server_scope();
         format!(
-            "{}:{}",
+            "{}:{}:{}:{}",
             self.provider.label(),
+            host,
+            port,
             normalize_mail_email(&self.email).to_ascii_lowercase()
         )
     }
+
+    /// 兼容历史未绑定主机名的凭据键：仅允许固定官方域名的内置服务商回退，自定义 IMAP 严禁回退。
+    pub fn legacy_credential_key(&self) -> Option<String> {
+        if self.provider == MailProvider::Custom {
+            return None;
+        }
+        let email = normalize_mail_email(&self.email).to_ascii_lowercase();
+        if email.is_empty() {
+            return None;
+        }
+        Some(format!("{}:{email}", self.provider.label()))
+    }
+}
+
+#[cfg(windows)]
+fn read_keyring_mail_secret(provider: MailProvider, key: &str) -> Option<String> {
+    let entry = keyring::Entry::new(CREDENTIAL_SERVICE, key).ok()?;
+    entry
+        .get_password()
+        .ok()
+        .map(|s| normalize_mail_secret(provider, &s))
+        .filter(|s| !s.is_empty())
 }
 
 pub fn save_mail_secret(cfg: &MailOtpConfig, secret: &str) -> Result<(), String> {
+    if normalize_mail_email(&cfg.email).is_empty() {
+        return Err("请先填写完整的邮箱地址".into());
+    }
+    if cfg.provider == MailProvider::Custom && cfg.normalized_server_scope().0.is_empty() {
+        return Err("请先填写正确的自定义 IMAP 服务器域名".into());
+    }
     let cleaned = normalize_mail_secret(cfg.provider, secret);
     if cleaned.is_empty() {
         return Err("请先填写有效的客户端授权码".into());
@@ -299,14 +359,21 @@ pub fn save_mail_secret(cfg: &MailOtpConfig, secret: &str) -> Result<(), String>
 }
 
 pub fn load_mail_secret(cfg: &MailOtpConfig) -> Option<String> {
+    if normalize_mail_email(&cfg.email).is_empty() {
+        return None;
+    }
+    if cfg.provider == MailProvider::Custom && cfg.normalized_server_scope().0.is_empty() {
+        return None;
+    }
     #[cfg(windows)]
     {
-        let entry = keyring::Entry::new(CREDENTIAL_SERVICE, &cfg.credential_key()).ok()?;
-        entry
-            .get_password()
-            .ok()
-            .map(|s| normalize_mail_secret(cfg.provider, &s))
-            .filter(|s| !s.is_empty())
+        if let Some(secret) = read_keyring_mail_secret(cfg.provider, &cfg.credential_key()) {
+            return Some(secret);
+        }
+        if let Some(legacy_key) = cfg.legacy_credential_key() {
+            return read_keyring_mail_secret(cfg.provider, &legacy_key);
+        }
+        None
     }
     #[cfg(not(windows))]
     {
@@ -339,8 +406,15 @@ pub fn has_mail_secret(cfg: &MailOtpConfig) -> bool {
 
 pub fn delete_mail_secret(cfg: &MailOtpConfig) {
     #[cfg(windows)]
-    if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &cfg.credential_key()) {
-        let _ = entry.delete_credential();
+    {
+        if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &cfg.credential_key()) {
+            let _ = entry.delete_credential();
+        }
+        if let Some(legacy_key) = cfg.legacy_credential_key() {
+            if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &legacy_key) {
+                let _ = entry.delete_credential();
+            }
+        }
     }
     #[cfg(not(windows))]
     let _ = cfg;
@@ -3228,6 +3302,74 @@ mod tests {
             };
             assert!(cfg.endpoint().is_ok(), "合法自定义主机应放行: {ok_host:?}");
         }
+    }
+
+    #[test]
+    fn custom_mail_credential_keys_are_isolated_by_normalized_host_and_port() {
+        let server_a = MailOtpConfig {
+            enabled: true,
+            email: "Alice@Corp.Example".into(),
+            provider: MailProvider::Custom,
+            custom_host: "imap.a.test".into(),
+            custom_port: 993,
+            ..Default::default()
+        };
+        let server_a_variant = MailOtpConfig {
+            enabled: true,
+            email: " alice@corp.example ".into(),
+            provider: MailProvider::Custom,
+            custom_host: " IMAPS://IMAP.A.TEST./ ".into(),
+            custom_port: 0,
+            ..Default::default()
+        };
+        let server_b = MailOtpConfig {
+            custom_host: "imap.b.test".into(),
+            ..server_a.clone()
+        };
+        let server_a_alt_port = MailOtpConfig {
+            custom_port: 1993,
+            ..server_a.clone()
+        };
+
+        assert_eq!(
+            server_a.normalized_server_scope(),
+            ("imap.a.test".to_string(), 993)
+        );
+        assert_eq!(
+            server_a.credential_key(),
+            server_a_variant.credential_key(),
+            "同一自定义服务器的不同写法应规范化为相同凭据键"
+        );
+        assert_ne!(
+            server_a.credential_key(),
+            server_b.credential_key(),
+            "不同自定义 IMAP 主机绝不能复用同一凭据键"
+        );
+        assert_ne!(
+            server_a.credential_key(),
+            server_a_alt_port.credential_key(),
+            "不同自定义 IMAP 端口绝不能复用同一凭据键"
+        );
+        assert_eq!(
+            server_a.legacy_credential_key(),
+            None,
+            "自定义 IMAP 严禁回退至不带主机名的旧凭据键"
+        );
+
+        let qq = MailOtpConfig {
+            enabled: true,
+            email: "Demo@QQ.com".into(),
+            provider: MailProvider::Qq,
+            custom_host: "ignored.attacker.test".into(),
+            custom_port: 1993,
+            ..Default::default()
+        };
+        assert_eq!(qq.normalized_server_scope(), ("imap.qq.com".to_string(), 993));
+        assert_eq!(qq.credential_key(), "QQ 邮箱:imap.qq.com:993:demo@qq.com");
+        assert_eq!(
+            qq.legacy_credential_key().as_deref(),
+            Some("QQ 邮箱:demo@qq.com")
+        );
     }
 
     #[test]

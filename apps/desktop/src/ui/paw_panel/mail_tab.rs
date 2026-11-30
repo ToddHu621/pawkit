@@ -4,7 +4,7 @@ use super::tab_helpers::{
     fit_single_line_galley, island_pill_btn_role, paint_empty_illustration, EmptyIllustration,
 };
 use super::*;
-use crate::assist::mail_otp::{MailConnectionPhase, MailPreviewItem};
+use crate::assist::mail_otp::{mask_otp_code, MailConnectionPhase, MailPreviewItem};
 use crate::ui::island_paint;
 use crate::ui::settings_view::SettingsSection;
 use crate::ui::theme::{tfont, tfont_w, Surface, TypeRole};
@@ -65,6 +65,42 @@ fn format_mail_relative_time(received_unix: i64, now: DateTime<Local>) -> String
         }
     } else {
         String::new()
+    }
+}
+
+const MAIL_OTP_MASK_AFTER_SECS: i64 = 60;
+
+fn replace_otp_code_with_mask(text: &str, code: &str) -> String {
+    if code.is_empty() || !text.contains(code) {
+        return text.to_owned();
+    }
+    text.replace(code, &mask_otp_code(code))
+}
+
+/// 对最近邮件列表主题行应用与主验证码卡片一致的防窥打码策略：
+/// - 若 `recent_otps` 中存在同验证码的活跃记录，严格跟随其 `is_masked()`（已复制或到达满 60 秒）；
+/// - 否则按邮件收信时间是否已满 60 秒（或时间戳缺失）自动打码。
+pub(crate) fn mask_mail_subject_for_display(
+    subject: &str,
+    otp_code: Option<&str>,
+    received_unix: i64,
+    recent_otps: &[OtpDelivery],
+    now_ts: i64,
+) -> String {
+    let Some(code) = otp_code.map(str::trim).filter(|c| !c.is_empty()) else {
+        return subject.to_owned();
+    };
+    let should_mask = match recent_otps.iter().find(|otp| otp.code == code) {
+        Some(otp) => otp.is_masked(),
+        None => {
+            received_unix <= 0
+                || now_ts.saturating_sub(received_unix) >= MAIL_OTP_MASK_AFTER_SECS
+        }
+    };
+    if should_mask {
+        replace_otp_code_with_mask(subject, code)
+    } else {
+        subject.to_owned()
     }
 }
 
@@ -583,7 +619,12 @@ impl PawPanelState {
                                 },
                             );
 
-                            let subj = otp.subject.trim();
+                            let raw_subj = otp.subject.trim();
+                            let subj = if is_masked && !is_revealed {
+                                replace_otp_code_with_mask(raw_subj, &otp.code)
+                            } else {
+                                raw_subj.to_owned()
+                            };
                             let meta = if subj.is_empty() || subj == otp.sender.trim() {
                                 format!("{} · {}", otp.sender, otp.received_hhmm)
                             } else {
@@ -620,11 +661,18 @@ impl PawPanelState {
                         } else {
                             item.sender.trim()
                         };
-                        let subject = if item.subject.trim().is_empty() {
+                        let raw_subject = if item.subject.trim().is_empty() {
                             "(无主题)"
                         } else {
                             item.subject.trim()
                         };
+                        let subject = mask_mail_subject_for_display(
+                            raw_subject,
+                            item.otp_code.as_deref(),
+                            item.received_unix,
+                            body.recent_otps,
+                            body.now.timestamp(),
+                        );
 
                         egui::Frame::NONE
                             .fill(dom.card_bg)
@@ -665,11 +713,10 @@ impl PawPanelState {
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0 * s;
                                         if let Some(code) = item.otp_code.as_deref() {
-                                            let pill_lbl = format!("复制 {code}");
                                             if island_pill_btn_role(
                                                 ui,
                                                 ("mail_row_otp", item.uid, idx),
-                                                &pill_lbl,
+                                                "复制验证码",
                                                 TypeRole::Caption,
                                                 Weight::Medium,
                                                 17.5 * s,
@@ -712,7 +759,7 @@ impl PawPanelState {
                                 );
                                 let g_subj = fit_single_line_galley(
                                     ui.painter(),
-                                    subject,
+                                    &subject,
                                     tfont(Surface::Panel, TypeRole::Footnote, s),
                                     skin.text_secondary,
                                     ui.available_width(),
@@ -735,6 +782,311 @@ impl PawPanelState {
             && ui.rect_contains_pointer(scroll_out.inner_rect)
         {
             super::mark_panel_wheel_owned(ui.ctx());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assist::mail_otp::MailStatusSnapshot;
+    use chrono::TimeZone;
+
+    fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                out.push((t.galley.text().to_owned(), t.visual_bounding_rect()));
+            }
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    collect_texts(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn mail_subject_masking_matches_fresh_copied_aged_and_fallback_states() {
+        let now_ts = 1_796_000_000i64;
+        let code = "849201";
+        let masked = mask_otp_code(code);
+        assert_eq!(masked, "84••••");
+        let subject = "登录验证码 849201（重复确认 849201）";
+
+        // 1. 刚收到（未复制且 < 60s）：保持与主卡片一致可见
+        let fresh_otp = OtpDelivery {
+            code: code.into(),
+            sender: "DemoAuth".into(),
+            subject: subject.into(),
+            received_hhmm: "14:30".into(),
+            arrived_at: Instant::now(),
+            copied: false,
+        };
+        assert_eq!(
+            mask_mail_subject_for_display(subject, Some(code), now_ts - 5, &[fresh_otp], now_ts),
+            subject
+        );
+
+        // 2. 已复制（即使刚收到）：主题中所有明文验证码全部打码
+        let copied_otp = OtpDelivery {
+            code: code.into(),
+            sender: "DemoAuth".into(),
+            subject: subject.into(),
+            received_hhmm: "14:30".into(),
+            arrived_at: Instant::now(),
+            copied: true,
+        };
+        assert_eq!(
+            mask_mail_subject_for_display(subject, Some(code), now_ts - 5, &[copied_otp], now_ts),
+            "登录验证码 84••••（重复确认 84••••）"
+        );
+
+        // 3. 到达超过 60s（未复制）：主题中所有明文验证码全部打码
+        let aged_otp = OtpDelivery {
+            code: code.into(),
+            sender: "DemoAuth".into(),
+            subject: subject.into(),
+            received_hhmm: "14:28".into(),
+            arrived_at: Instant::now() - Duration::from_secs(90),
+            copied: false,
+        };
+        assert_eq!(
+            mask_mail_subject_for_display(subject, Some(code), now_ts - 90, &[aged_otp], now_ts),
+            "登录验证码 84••••（重复确认 84••••）"
+        );
+
+        // 4. recent_otps 无对应记录时按收信时间 >= 60s 兜底打码
+        assert_eq!(
+            mask_mail_subject_for_display(subject, Some(code), now_ts - 20, &[], now_ts),
+            subject
+        );
+        assert_eq!(
+            mask_mail_subject_for_display(subject, Some(code), now_ts - 60, &[], now_ts),
+            "登录验证码 84••••（重复确认 84••••）"
+        );
+        assert_eq!(
+            mask_mail_subject_for_display(subject, Some(code), 0, &[], now_ts),
+            "登录验证码 84••••（重复确认 84••••）"
+        );
+
+        // 5. 普通无验证码邮件主题不受影响
+        assert_eq!(
+            mask_mail_subject_for_display("普通账单通知 849201", None, now_ts - 120, &[], now_ts),
+            "普通账单通知 849201"
+        );
+    }
+
+    #[test]
+    fn mail_tab_masks_otp_consistently_across_card_subject_and_list_button() {
+        let now = Local
+            .with_ymd_and_hms(2026, 11, 30, 14, 30, 0)
+            .single()
+            .unwrap();
+        let weather = WeatherPairSnapshot::default();
+        let clip_svc = SafeClipboardService::start(false, || {});
+        let mut settings = Settings::default();
+        settings.mail_otp.enabled = true;
+        settings.mail_otp.email = "demo@example.com".into();
+        let bag = resolve_paw_bag_summary(&settings, now, 0.0, &[], None, &[], None, true, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(396.0, 140.0));
+
+        let code = "849201";
+        let masked_code = mask_otp_code(code);
+        let raw_subject = "登录验证码 849201 有效";
+
+        let cases = [
+            ("fresh", false, Duration::from_secs(0), now.timestamp() - 5, false),
+            ("copied", true, Duration::from_secs(0), now.timestamp() - 5, true),
+            ("aged", false, Duration::from_secs(90), now.timestamp() - 90, true),
+        ];
+
+        for (case_name, copied, elapsed, received_unix, expect_masked) in cases {
+            let ctx = egui::Context::default();
+            crate::ui::theme::install_fonts_and_theme(&ctx);
+            let mut panel = PawPanelState::default();
+            let mut daily = DailyState::default();
+
+            let otp = OtpDelivery {
+                code: code.into(),
+                sender: "DemoAuth".into(),
+                subject: raw_subject.into(),
+                received_hhmm: "14:30".into(),
+                arrived_at: Instant::now() - elapsed,
+                copied,
+            };
+            let otps = [otp.clone()];
+            let mail_snap = MailStatusSnapshot {
+                phase: MailConnectionPhase::Connected,
+                badge_text: "已连接".into(),
+                detail_text: String::new(),
+                status_text: String::new(),
+                test_result: None,
+                saved_credential_key: None,
+                recent_otps: vec![otp],
+                recent_mails: vec![MailPreviewItem {
+                    uid: 101,
+                    sender: "DemoAuth".into(),
+                    subject: raw_subject.into(),
+                    received_unix,
+                    otp_code: Some(code.into()),
+                }],
+                inbox_total: Some(12),
+            };
+
+            let mut run_frame = |events: Vec<egui::Event>, time: f64| -> (Vec<(String, Rect)>, PawFrameOutput, bool) {
+                let mut frame_out = PawFrameOutput::default();
+                let mut close_now = false;
+                let full = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        time: Some(time),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        set_active_drawer_scale(ctx, 1.0);
+                        set_desktop_skin(
+                            ctx,
+                            resolve_effective_desktop_skin(ctx, &settings, 14 * 60, false),
+                        );
+                        set_active_mail_status(ctx, &mail_snap);
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                let body = PawPanelBodyData {
+                                    now,
+                                    settings: &settings,
+                                    daily: &mut daily,
+                                    pomo: Pomodoro::Idle,
+                                    sedentary_secs: 0.0,
+                                    weather: &weather,
+                                    clip_svc: &clip_svc,
+                                    recent_otps: &otps,
+                                    media: None,
+                                    lyrics: None,
+                                    calendar: None,
+                                    bag: &bag,
+                                    unreads_count: 0,
+                                };
+                                panel.render_tab_mail(ui, &body, &mut close_now, &mut frame_out);
+                            });
+                    },
+                );
+                let mut texts = Vec::new();
+                for cs in &full.shapes {
+                    collect_texts(&cs.shape, &mut texts);
+                }
+                (texts, frame_out, close_now)
+            };
+
+            // 1. 顶部视图：核对主验证码大卡与元信息主题打码状态
+            let _ = run_frame(Vec::new(), 0.0);
+            let (top_texts, _, _) = run_frame(Vec::new(), 0.05);
+            assert!(
+                !top_texts.iter().any(|(t, _)| t.contains("复制 849201")),
+                "[{case_name}] list button must never embed raw OTP digits: {top_texts:?}"
+            );
+            if expect_masked {
+                assert!(
+                    top_texts.iter().any(|(t, _)| t == masked_code.as_str()),
+                    "[{case_name}] main card must render masked OTP {masked_code}: {top_texts:?}"
+                );
+                assert!(
+                    top_texts.iter().any(|(t, _)| t.contains("登录验证码 84•••• 有效")),
+                    "[{case_name}] subject line must mask OTP digits: {top_texts:?}"
+                );
+                assert!(
+                    !top_texts.iter().any(|(t, _)| t.contains(code)),
+                    "[{case_name}] masked state must not leak raw OTP anywhere: {top_texts:?}"
+                );
+            } else {
+                assert!(
+                    top_texts.iter().any(|(t, _)| t == code),
+                    "[{case_name}] fresh main card must show OTP code: {top_texts:?}"
+                );
+                assert!(
+                    top_texts.iter().any(|(t, _)| t.contains(raw_subject)),
+                    "[{case_name}] fresh subject should match main card visibility: {top_texts:?}"
+                );
+            }
+
+            // 2. 滚动至最近邮件行：核对固定「复制验证码」按钮、主题一致性及点击仍复制原码
+            for step in 0..8 {
+                let _ = run_frame(
+                    vec![
+                        egui::Event::PointerMoved(Pos2::new(198.0, 60.0)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0.0, -120.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    0.10 + step as f64 * 0.05,
+                );
+            }
+            let (scrolled_texts, _, _) = run_frame(Vec::new(), 0.55);
+            assert!(
+                !scrolled_texts.iter().any(|(t, _)| t.contains("复制 849201")),
+                "[{case_name}] scrolled list must never show raw OTP in copy button: {scrolled_texts:?}"
+            );
+            if expect_masked {
+                assert!(
+                    scrolled_texts.iter().any(|(t, _)| t == "登录验证码 84•••• 有效"),
+                    "[{case_name}] recent mail row subject must be masked: {scrolled_texts:?}"
+                );
+                assert!(
+                    !scrolled_texts.iter().any(|(t, _)| t.contains(code)),
+                    "[{case_name}] scrolled masked view must not leak raw OTP: {scrolled_texts:?}"
+                );
+            } else {
+                assert!(
+                    scrolled_texts.iter().any(|(t, _)| t == raw_subject),
+                    "[{case_name}] fresh recent mail row subject should remain visible: {scrolled_texts:?}"
+                );
+            }
+            let (_, btn_rect) = scrolled_texts
+                .iter()
+                .find(|(t, _)| t == "复制验证码")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "[{case_name}] recent mail row must render fixed 复制验证码 button: {scrolled_texts:?}"
+                    )
+                });
+            let click_pt = btn_rect.center();
+            let _ = run_frame(
+                vec![
+                    egui::Event::PointerMoved(click_pt),
+                    egui::Event::PointerButton {
+                        pos: click_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                0.60,
+            );
+            let (_, click_out, click_close) = run_frame(
+                vec![
+                    egui::Event::PointerMoved(click_pt),
+                    egui::Event::PointerButton {
+                        pos: click_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                0.65,
+            );
+            assert!(click_close, "[{case_name}] clicking 复制验证码 should close panel");
+            assert!(
+                click_out
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, StageCommand::CopyOtp(copied_val) if copied_val == code)),
+                "[{case_name}] clicking 复制验证码 must dispatch raw CopyOtp({code}): {:?}",
+                click_out.commands
+            );
         }
     }
 }

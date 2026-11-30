@@ -440,8 +440,8 @@ mod tests {
 
         // P5 迁移完成：生产代码中遗留字号字面量调用严格归零。
         const RATCHET_MAX: usize = 0;
-        assert!(
-            legacy_count <= RATCHET_MAX,
+        assert_eq!(
+            legacy_count, RATCHET_MAX,
             "legacy font literal calls ({legacy_count}) exceeded ratchet limit ({RATCHET_MAX}); use theme::typography::tfont/sfont/tformat instead"
         );
     }

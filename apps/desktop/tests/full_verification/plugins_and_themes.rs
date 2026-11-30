@@ -19,6 +19,7 @@ fn settings_v2_lossless_migration_and_fault_tolerant_deserialization() {
     assert_eq!(s.water_goal_cups, 10);
     assert!(s.plugin_configs.is_empty());
     assert!(s.disabled_plugins.is_empty());
+    assert!(s.enabled_external_plugins.is_empty());
     assert!(s.custom_theme_pack_id.is_none());
 
     assert!(s.migrate_legacy(), "首次升级应标记 migrated = true");
@@ -37,6 +38,7 @@ fn settings_v2_lossless_migration_and_fault_tolerant_deserialization() {
         "water_goal_cups": 12,
         "plugin_configs": "not-an-object",
         "disabled_plugins": 42,
+        "enabled_external_plugins": 99,
         "custom_theme_pack_id": "   "
     }"#;
     let mut tolerant: Settings = serde_json::from_str(broken_v2).expect("畸形 v2 扩展域应容错降级");
@@ -44,6 +46,7 @@ fn settings_v2_lossless_migration_and_fault_tolerant_deserialization() {
     assert_eq!(tolerant.water_goal_cups, 12, "已有 v1 字段必须完整保留");
     assert!(tolerant.plugin_configs.is_empty());
     assert!(tolerant.disabled_plugins.is_empty());
+    assert!(tolerant.enabled_external_plugins.is_empty());
     assert!(tolerant.custom_theme_pack_id.is_none());
 
     // 3. v2 插件配置与主题包 ID 确定性往返
@@ -51,11 +54,13 @@ fn settings_v2_lossless_migration_and_fault_tolerant_deserialization() {
         .plugin_configs
         .insert("hello-status".into(), serde_json::json!({ "interval": 15 }));
     tolerant.disabled_plugins.insert("mail-otp".into());
+    tolerant.enabled_external_plugins.insert("hello-status".into());
     tolerant.custom_theme_pack_id = Some("midnight-amber".into());
     let v2_saved = serde_json::to_string_pretty(&tolerant).unwrap();
     let v2_back: Settings = serde_json::from_str(&v2_saved).unwrap();
     assert_eq!(v2_back.custom_theme_pack_id.as_deref(), Some("midnight-amber"));
     assert!(v2_back.disabled_plugins.contains("mail-otp"));
+    assert!(v2_back.enabled_external_plugins.contains("hello-status"));
     assert_eq!(v2_back.plugin_configs["hello-status"]["interval"], 15);
 }
 
@@ -67,7 +72,7 @@ fn external_hello_status_plugin_and_theme_pack_work_end_to_end_in_paw_panel_and_
     use pawkit::assist::safe_clipboard::SafeClipboardService;
     use pawkit::care::{Pomodoro, WeatherPairSnapshot};
     use pawkit::config::{DailyState, DesktopSkinPreset, PawAnchorMode, PawTab, Settings};
-    use pawkit::pawkit_core::{PetSignal, WidgetTree};
+    use pawkit::pawkit_core::{PetSignal, PluginRunState, WidgetTree};
     use pawkit::pawkit_ext::{
         discover_plugin_manifests_with_errors, run_plugin_once, ExternalPluginHost,
         ExternalPluginManifest, ExternalPluginRequest, ThemePackRegistry,
@@ -230,7 +235,39 @@ fn external_hello_status_plugin_and_theme_pack_work_end_to_end_in_paw_panel_and_
     .unwrap();
 
     let host = ExternalPluginHost::start(vec![staged_plugins_root], || {});
-    host.sync_state(Default::default(), Default::default());
+
+    // 首次发现时启用白名单为空：外部插件必须保持 Disabled，零执行、无面板与胶囊输出
+    let discover_deadline = Instant::now() + Duration::from_secs(5);
+    let mut discovered_snap = host.snapshot();
+    while discovered_snap.plugins.is_empty() && Instant::now() < discover_deadline {
+        std::thread::sleep(Duration::from_millis(60));
+        discovered_snap = host.snapshot();
+    }
+    assert!(
+        discovered_snap.plugins.iter().any(|p| {
+            p.meta.id == "hello-status"
+                && !p.meta.default_enabled
+                && !p.enabled
+                && p.state == PluginRunState::Disabled
+        }),
+        "未显式授权前外部插件必须保持 Disabled 态: {:?}",
+        discovered_snap.plugins
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let pre_opt_in_snap = host.snapshot();
+    assert!(
+        pre_opt_in_snap.panels.is_empty() && pre_opt_in_snap.capsules.is_empty(),
+        "未显式授权前严禁自动执行外部插件或产出面板/胶囊"
+    );
+
+    // 显式加入启用白名单后才启动子进程轮询
+    settings
+        .enabled_external_plugins
+        .insert("hello-status".into());
+    host.sync_state(
+        settings.enabled_external_plugins.clone(),
+        Default::default(),
+    );
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut ext_snap = host.snapshot();
     while ext_snap.panels.is_empty() && Instant::now() < deadline {
@@ -243,11 +280,13 @@ fn external_hello_status_plugin_and_theme_pack_work_end_to_end_in_paw_panel_and_
         ext_snap.load_errors
     );
     assert!(
-        ext_snap
-            .plugins
-            .iter()
-            .any(|p| p.meta.id == "hello-status" && !p.meta.default_enabled),
-        "外部插件快照中 default_enabled 必须保持为 false: {:?}",
+        ext_snap.plugins.iter().any(|p| {
+            p.meta.id == "hello-status"
+                && !p.meta.default_enabled
+                && p.enabled
+                && p.state == PluginRunState::Active
+        }),
+        "外部插件显式启用后 default_enabled 仍须保持 false 且进入 Active 态: {:?}",
         ext_snap.plugins
     );
     assert!(

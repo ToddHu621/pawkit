@@ -25,8 +25,8 @@
 
 | 版本 | 文件名 | 适用场景 |
 | --- | --- | --- |
-| **图形安装版（推荐）** | `Pawkit-Setup-v0.1.5-x64.exe` | 标准安装向导，自动创建桌面快捷方式，支持无缝覆盖升级 |
-| **绿色便携版** | `Pawkit-v0.1.5-windows-x64.zip` | 免安装，解压后双击 `pawkit.exe` 即可运行 |
+| **图形安装版（推荐）** | `Pawkit-Setup-v0.1.1-x64.exe` | 标准安装向导，自动创建桌面快捷方式，支持无缝覆盖升级 |
+| **绿色便携版** | `Pawkit-v0.1.1-windows-x64.zip` | 免安装，解压后双击 `pawkit.exe` 即可运行 |
 
 > **系统要求**：Windows 10 / 11（64 位），静态链接零外部 C/C++ 运行库依赖。  
 > **关于 Windows SmartScreen 提示**：本项目为个人开源免费软件，暂未购买商业代码签名证书。首次运行若弹出「Windows 已保护你的电脑」，点击 **「更多信息」→「仍要运行」** 即可；所有代码 100% 开源，也可直接拉取源码本地编译验证。
@@ -45,9 +45,9 @@
 <img src="docs/assets/showcase-1-pet-modes.jpg" alt="小兜 Pawkit 桌宠多形态：办公敲键盘、停手趴键秒睡、屏幕自由漫步、贴边探头" width="100%" />
 </div>
 
-#### 🎬 内置四款真宠实录动图 & 自定义你家真实宠物
+#### 🎬 四款官方真宠实录动图 & 自定义你家真实宠物
 
-客户端与角色彻底解耦，开箱即内置 **布偶猫（进宝）、橘虎斑、暹罗猫、柴犬** 4 款真实感办公桌宠，在「设置 → 宠物角色」中一键切换：
+客户端与角色彻底解耦，默认内置布偶猫「进宝」并随包附带「橘虎斑」，「暹罗猫」与「柴犬」支持在「设置 → 桌宠角色」中按需一键下载（带 `SHA-256` 校验，零静默联网）：
 
 <table>
   <tr>
@@ -57,17 +57,17 @@
     </td>
     <td align="center" width="50%">
       <img src="docs/assets/pet-office-orange-tabby.gif" alt="橘虎斑办公敲键盘实录动图" width="100%" /><br />
-      <b>橘虎斑（内置角色包）</b>
+      <b>橘虎斑（随包附带角色包）</b>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
       <img src="docs/assets/pet-office-siamese.gif" alt="暹罗猫办公敲键盘实录动图" width="100%" /><br />
-      <b>暹罗猫（内置角色包）</b>
+      <b>暹罗猫（按需一键下载）</b>
     </td>
     <td align="center" width="50%">
       <img src="docs/assets/pet-office-shiba.gif" alt="柴犬办公敲键盘实录动图" width="100%" /><br />
-      <b>柴犬（内置角色包）</b>
+      <b>柴犬（按需一键下载）</b>
     </td>
   </tr>
 </table>
@@ -76,7 +76,7 @@
 > 本仓库随附了完整的桌宠制作 AI Agent Skill —— [**`skills/pawkit-real-pet`**](skills/pawkit-real-pet/SKILL.md)（含角色定稿规范、步态/办公敲键盘/贴边眨眼制作手册，以及自动校验脚本 `check_petpack.py`）：
 > 1. **导入 Skill 并提供照片**：将 [`skills/pawkit-real-pet`](skills/pawkit-real-pet/) 导入 Codex / Claude Code / Antigravity / Cursor 等 AI 工具，准备 **3～5 张自家毛孩子的清晰生活照**（正面、侧面与全身照最佳）；
 > 2. **AI 引导生成专属 `.petpack`**：按 Skill 流程保留真实脸型、眼色、花纹与毛色分界，生成端坐、漫步、吃喝、办公打字与贴边探头素材，并自动运行 `export_petpack.py` 与 `check_petpack.py` 完成校验打包；
-> 3. **放入角色目录即刻召唤**：打开小兜 **「设置 → 宠物角色 → 打开角色目录」**，放进生成的 `.petpack` 并点 **「重新扫描」**，自家毛孩子就能立刻上桌陪你办公！
+> 3. **放入角色目录即刻召唤**：打开小兜 **「设置 → 桌宠角色 → 打开角色目录」**，放进生成的 `.petpack` 并点 **「重新扫描」**，自家毛孩子就能立刻上桌陪你办公！
 
 ---
 
@@ -156,6 +156,7 @@ Pawkit 坚持 **本地优先、零遥测（Zero Telemetry）**，不收集任何
 | 能力 | 默认状态 | 数据与网络说明 |
 | --- | --- | --- |
 | 桌宠舞台、饮水/久坐、待办、养宠、置物架、剪贴板、蓝牙电量、消息闪烁、诊断日志 | 本地运行 | **100% 本机处理，零网络请求** |
+| 扩展角色包下载（暹罗猫 / 柴犬） | 按需触发 | 仅在「设置 → 桌宠角色」主动点击下载时拉取对应 `.pawpet.zip` 并执行 `SHA-256` 校验，零静默联网 |
 | 本机 AI 会话 & Claude / Codex 本地 Token 统计 | 本地只读 | 仅读取本机日志与缓存文件，不修改登录态 |
 | 双城天气与城市定位 | 开启（可关） | 调用公开 HTTPS 天气与定位接口；可在设置中手动指定城市或关闭 |
 | 在线歌词检索 | 开启（可关） | 本地缓存优先，可在「设置 → 歌词」中关闭联网检索 |
@@ -171,7 +172,7 @@ Pawkit 坚持 **本地优先、零遥测（Zero Telemetry）**，不收集任何
 
 ## 🛠️ 从源码构建与扩展
 
-需要 **Rust 1.81+**（`x86_64-pc-windows-msvc`）与 **Windows 10/11 SDK**（提供 `rc.exe`）：
+需要 **Rust 1.88.0+**（`x86_64-pc-windows-msvc`）与 **Windows 10/11 SDK**（提供 `rc.exe`）：
 
 ```powershell
 # 运行全工作区单元测试与集成测试（670+ 用例）
@@ -182,6 +183,9 @@ cargo build --locked --release --bin pawkit --target x86_64-pc-windows-msvc
 
 # 一键打包图形安装包（Setup.exe）+ 绿色便携包（.zip）+ SHA256SUMS.txt
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tooling\build\package.ps1
+
+# 打包官方按需下载角色包（.pawpet.zip + SHA256SUMS.txt）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tooling\build\package-petpacks.ps1
 ```
 
 <details>
@@ -190,7 +194,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tooling\build\package.ps1
 - `apps/desktop/`：宿主桌面客户端（窗口壳层、透明舞台、百宝袋面板、设置中心与系统托盘服务）
 - `crates/`：`pawkit-core`（微内核 SDK）、`pawkit-pet`（桌宠动画引擎）、`pawkit-ext`（外部插件与主题运行时）
 - `plugins/`：10 个内置独立领域插件 Crate（架构详见 [docs/plugin-architecture.md](docs/plugin-architecture.md)）
-- `resources/`：品牌图标、默认桌宠素材与随包内置角色包（`resources/petpacks/`：橘虎斑、暹罗猫、柴犬）
+- `resources/`：品牌图标、默认桌宠素材（布偶猫「进宝」）与官方角色包资产（`resources/petpacks/`：随包附带「橘虎斑」，「暹罗猫」与「柴犬」通过 `package-petpacks.ps1` 打包为独立 `.pawpet.zip` 供按需下载）
 - `samples/`：官方外部插件示例与 `.pawtheme.json` 主题包示例
 - `skills/pawkit-real-pet/`：真实宠物桌宠制作 AI Agent Skill（含动作/办公/贴边规范与 `check_petpack.py` 质检脚本）
 - `tooling/`：打包校验、NSIS 安装包脚本与美术导出工具

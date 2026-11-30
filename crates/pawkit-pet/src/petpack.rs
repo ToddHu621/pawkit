@@ -2,9 +2,9 @@
 //!
 //! 目录结构规范（`<name>.petpack/`）：
 //! - `pet-manifest.json`：角色档案、性格与资源相对路径声明
-//! - `keys/`：关键画格 PNG 目录（256×256 RGBA 原生动图帧）
+//! - `keys/`：关键画格目录（256×256 RGBA 原生动图帧，支持 `.webp` / `.png`）
 //! - `actions/`（可选）：直接放置 `.gif` 原生动图文件自动加载
-//! - `props.png`：猫窝/食碗/玩具场景道具图集
+//! - `props.webp` / `props.png`：猫窝/食碗/玩具场景道具图集
 //! - `landmarks.json`：全物种通用面部与双眼坐标表（不限眼睛颜色）
 //! - `office_file`（可选）：包内办公清单，声明俯首图条、眼点、颈部裁切线和前爪采样。
 
@@ -298,6 +298,54 @@ fn contained_pack_file(
     Ok(Some(strip_windows_verbatim_prefix(canon)))
 }
 
+fn sibling_image_reference(reference: &str) -> Option<String> {
+    let trimmed = reference.trim();
+    let (stem, ext) = trimmed.rsplit_once('.')?;
+    if stem.is_empty() || stem.ends_with(['/', '\\']) || ext.contains(['/', '\\']) {
+        return None;
+    }
+    if ext.eq_ignore_ascii_case("png") {
+        Some(format!("{stem}.webp"))
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some(format!("{stem}.png"))
+    } else {
+        None
+    }
+}
+
+fn resolve_pack_image_file(
+    canon_pack_dir: &Path,
+    rel_path: &str,
+    required: bool,
+    field_label: &str,
+) -> Result<Option<PathBuf>, String> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        return if required {
+            Err(format!("角色包缺少{field_label}路径"))
+        } else {
+            Ok(None)
+        };
+    }
+    if let Some(found) = contained_pack_file(canon_pack_dir, trimmed, false, field_label)? {
+        return Ok(Some(found));
+    }
+    if let Some(sibling) = sibling_image_reference(trimmed) {
+        if let Some(found) = contained_pack_file(canon_pack_dir, &sibling, false, field_label)? {
+            return Ok(Some(found));
+        }
+    }
+    if required {
+        let relative = validate_safe_relative_path(trimmed)?;
+        Err(format!(
+            "角色包缺少{field_label}：{}",
+            canon_pack_dir.join(relative).display()
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
 fn contained_pack_dir(
     canon_pack_dir: &Path,
     reference: &str,
@@ -351,10 +399,11 @@ pub fn load_petpack_from_dir(pack_dir: &Path) -> Result<(PetPackManifest, AssetP
     let keys_dir = contained_pack_dir(&canon_pack_dir, &manifest.keys_dir, true, "关键帧目录")?
         .ok_or_else(|| format!("角色包缺少关键帧目录：{}", manifest.keys_dir))?;
     let actions_dir = contained_pack_dir(&canon_pack_dir, "actions", false, "自定义动图目录")?;
-    let props_png = contained_pack_file(&canon_pack_dir, &manifest.props_file, true, "场景道具图")?
-        .ok_or_else(|| format!("角色包缺少场景道具图：{}", manifest.props_file))?;
+    let props_png =
+        resolve_pack_image_file(&canon_pack_dir, &manifest.props_file, true, "场景道具图")?
+            .ok_or_else(|| format!("角色包缺少场景道具图：{}", manifest.props_file))?;
     let water_bowl_png =
-        contained_pack_file(&canon_pack_dir, "water_bowl.png", false, "水碗道具图")?;
+        resolve_pack_image_file(&canon_pack_dir, "water_bowl.webp", false, "水碗道具图")?;
     let landmarks_json =
         contained_pack_file(&canon_pack_dir, &manifest.landmarks_file, false, "关键点表")?;
     let icon_ico = match manifest.icon_file.as_deref() {
@@ -634,6 +683,100 @@ mod tests {
         assert!(
             load_petpack_from_dir(&pack_dir).is_err(),
             "超过 256 KiB 的清单应被拒绝"
+        );
+    }
+
+    #[test]
+    fn load_petpack_resolves_webp_png_sibling_extensions_safely() {
+        let base = std::env::temp_dir().join(format!(
+            "pawkit-petpack-webp-fallback-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let _guard = TempDirGuard(base.clone());
+
+        // 在父目录放置一个诱饵 props.webp，验证 ../props.webp 穿越路径仍被严格拒绝
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("props.webp"), b"outside-webp").unwrap();
+
+        // 1. 清单声明 "props.png"，实际磁盘文件为 props.webp
+        let pack_webp_only = base.join("webp-only.petpack");
+        std::fs::create_dir_all(pack_webp_only.join("keys")).unwrap();
+        std::fs::write(pack_webp_only.join("props.webp"), b"webp").unwrap();
+        let m1 = PetPackManifest {
+            id: "webp-only".into(),
+            props_file: "props.png".into(),
+            ..PetPackManifest::default()
+        };
+        std::fs::write(
+            pack_webp_only.join(MANIFEST_FILE),
+            serde_json::to_vec(&m1).unwrap(),
+        )
+        .unwrap();
+        let (_, paths1) =
+            load_petpack_from_dir(&pack_webp_only).expect("props.png manifest + props.webp file");
+        assert_eq!(
+            paths1.props_png.file_name().and_then(|n| n.to_str()),
+            Some("props.webp")
+        );
+
+        // 2. 清单声明 "props.webp"，实际磁盘文件为 props.png（兼容旧社区包）
+        let pack_png_only = base.join("png-only.petpack");
+        std::fs::create_dir_all(pack_png_only.join("keys")).unwrap();
+        std::fs::write(pack_png_only.join("props.png"), b"png").unwrap();
+        std::fs::write(pack_png_only.join("water_bowl.png"), b"png").unwrap();
+        let m2 = PetPackManifest {
+            id: "png-only".into(),
+            props_file: "props.webp".into(),
+            ..PetPackManifest::default()
+        };
+        std::fs::write(
+            pack_png_only.join(MANIFEST_FILE),
+            serde_json::to_vec(&m2).unwrap(),
+        )
+        .unwrap();
+        let (_, paths2) =
+            load_petpack_from_dir(&pack_png_only).expect("props.webp manifest + props.png file");
+        assert_eq!(
+            paths2.props_png.file_name().and_then(|n| n.to_str()),
+            Some("props.png")
+        );
+        assert_eq!(
+            paths2
+                .water_bowl_png
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("water_bowl.png")
+        );
+
+        // 添加 water_bowl.webp 后应优先解析 .webp
+        std::fs::write(pack_png_only.join("water_bowl.webp"), b"webp").unwrap();
+        let (_, paths2_webp) =
+            load_petpack_from_dir(&pack_png_only).expect("water_bowl.webp preferred");
+        assert_eq!(
+            paths2_webp
+                .water_bowl_png
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("water_bowl.webp")
+        );
+
+        // 3. 路径穿越 ../props.webp 即使目标文件存在也必须被拒绝
+        let m_escape = PetPackManifest {
+            id: "escape".into(),
+            props_file: "../props.webp".into(),
+            ..PetPackManifest::default()
+        };
+        std::fs::write(
+            pack_png_only.join(MANIFEST_FILE),
+            serde_json::to_vec(&m_escape).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_petpack_from_dir(&pack_png_only).is_err(),
+            "props_file `../props.webp` 路径穿越必须被拒绝"
         );
     }
 }

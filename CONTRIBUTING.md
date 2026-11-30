@@ -4,7 +4,7 @@ Thank you for your interest in contributing to **小兜 · Pawkit**!
 
 ## Prerequisites (Windows 10 / 11 x64)
 
-1. **Rust Toolchain**: Rust `1.81+` (Edition 2021) with the `x86_64-pc-windows-msvc` target (`rustup target add x86_64-pc-windows-msvc`).
+1. **Rust Toolchain**: Rust `1.88.0+` (Edition 2021) with the `x86_64-pc-windows-msvc` target (`rustup target add x86_64-pc-windows-msvc`).
 2. **Visual Studio Build Tools / Windows 10 or 11 SDK**:
    - MSVC C++ linker (`link.exe`).
    - Windows Resource Compiler (`rc.exe`), used by `apps/desktop/build.rs` to embed `app.rc` (`resources/pawkit.ico`, `pawkit.manifest`, and `VERSIONINFO`).

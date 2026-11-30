@@ -2,8 +2,8 @@
 1 ICON "../../resources/pawkit.ico"
 1 24 "pawkit.manifest"
 1 VERSIONINFO
- FILEVERSION 0,1,5,0
- PRODUCTVERSION 0,1,5,0
+ FILEVERSION 0,1,1,0
+ PRODUCTVERSION 0,1,1,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -18,8 +18,8 @@ BEGIN
             VALUE "InternalName", "Pawkit"
             VALUE "OriginalFilename", "pawkit.exe"
             VALUE "ProductName", "小兜 · Pawkit"
-            VALUE "ProductVersion", "0.1.5"
-            VALUE "FileVersion", "0.1.5"
+            VALUE "ProductVersion", "0.1.1"
+            VALUE "FileVersion", "0.1.1"
         END
     END
     BLOCK "VarFileInfo"

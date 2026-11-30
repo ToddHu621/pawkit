@@ -194,8 +194,8 @@ fn empty_calendar_art(ctx: &egui::Context) -> egui::TextureHandle {
     if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
         return texture;
     }
-    let art = image::load_from_memory(include_bytes!("../../../../../resources/calendar-empty.png"))
-        .expect("embedded calendar artwork is a PNG");
+    let art = image::load_from_memory(include_bytes!("../../../../../resources/calendar-empty.webp"))
+        .expect("embedded calendar artwork is a WebP image");
     let art = art.thumbnail(256, 256).into_rgba8();
     let pixels = ColorImage::from_rgba_unmultiplied(
         [art.width() as usize, art.height() as usize],

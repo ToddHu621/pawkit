@@ -35,7 +35,7 @@ struct CapsuleExtras<'a> {
     plugin_capsules: &'a [(String, pawkit_core::CapsuleSummary)],
 }
 
-const AI_SESSION_COMPLETED_RECENT_SECS: i64 = 900;
+const AI_SESSION_COMPLETED_RECENT_SECS: i64 = crate::assist::ai_sessions::COMPLETED_RECENT_SECS;
 const AI_SESSION_MAX_VISIBLE_ORBS: usize = 2;
 const MAX_CAPSULE_AI_QUOTA_RINGS: usize = 4;
 const AI_QUOTA_RING_SLOT_W: f32 = 23.0;
@@ -121,7 +121,7 @@ fn resolve_ai_session_capsule_layout(
     let Some(snap) = snap else {
         return empty;
     };
-    let ref_ts = snap.last_scan_ts.unwrap_or(now_ts);
+    let ref_ts = snap.last_scan_ts.map_or(now_ts, |scan| scan.max(now_ts));
 
     let mut buckets: Vec<AiProviderCapsuleOrb> = Vec::new();
     for session in &snap.sessions {
@@ -165,13 +165,21 @@ fn resolve_ai_session_capsule_layout(
 
     // 兜底：若测试/外部快照仅填充计数而未附带明细列表，仍合成一枚默认品牌微标。
     if buckets.is_empty() && snap.sessions.is_empty() {
-        if snap.blocked_count > 0 || snap.active_count > 0 || snap.completed_recent_count > 0 {
+        let completed_recent = if snap
+            .last_scan_ts
+            .is_some_and(|scan| now_ts.saturating_sub(scan) > AI_SESSION_COMPLETED_RECENT_SECS)
+        {
+            0
+        } else {
+            snap.completed_recent_count
+        };
+        if snap.blocked_count > 0 || snap.active_count > 0 || completed_recent > 0 {
             buckets.push(AiProviderCapsuleOrb {
                 provider: AgentProvider::Codex,
                 kind: AiProviderOrbKind::Completed,
                 active_count: snap.active_count,
                 blocked_count: snap.blocked_count,
-                unread_completed_count: snap.completed_recent_count,
+                unread_completed_count: completed_recent,
                 latest_ts: ref_ts,
             });
         }
@@ -1341,11 +1349,13 @@ fn compute_modular_capsule_width(
     // and Clock is enabled without extended display (preserves exact compact dimensions for existing layouts).
     if settings.capsule_show_clock && !has_extra_widgets && !clock_has_extended_display(settings) {
         if media_playing && !pomo_active {
+            // 始终保留最左侧猫爪百宝袋入口（25pt + 7.5pt 间距），防止播放音乐时百宝袋丢失
+            let orb_reserve = 32.5 * s;
             let music_width = if lyrics_ready {
                 (365.0 * s).clamp(324.0, 410.0)
             } else {
                 (250.0 * s).clamp(216.0, 296.0)
-            };
+            } + orb_reserve;
             let reminder_space = if bag.items.is_empty() {
                 0.0
             } else {
@@ -1365,7 +1375,8 @@ fn compute_modular_capsule_width(
         }
     }
 
-    let show_leading_orb = !media_playing;
+    // 百宝袋猫爪球始终常驻胶囊最左侧，任何场景（包括播放音乐与多组件并存）都不隐藏
+    let show_leading_orb = true;
     let show_right_notices =
         !bag.items.is_empty() && (bag.items.len() > 1 || media_playing || has_extra_widgets);
 
@@ -5080,9 +5091,11 @@ fn paint_top_island_capsule_with_surface(
     let leading_left = rect.left() + edge_inset;
     let mut right_limit = rect.right() - edge_inset;
 
-    let show_leading_orb = pure_capsule_mode || playing_media.is_none();
+    // 百宝袋猫爪球始终常驻胶囊最左侧，即使正在播放音乐并同时展示多个模块化组件也绝不丢失
+    let show_leading_orb = true;
     let single_leading_event = !pure_capsule_mode
         && show_leading_orb
+        && playing_media.is_none()
         && bag.items.len() == 1
         && !has_extra_widgets
         && bag.icon != PawBagIcon::Paw;
@@ -10724,6 +10737,123 @@ mod tests {
     }
 
     #[test]
+    fn top_capsule_ai_session_completed_orb_auto_expires_when_last_scan_ts_is_frozen() {
+        use crate::assist::ai_sessions::{
+            AgentProvider, AgentSession, AgentSessionSnapshot, PhaseSource, SessionKey,
+            SessionOrigin, SessionPhase,
+        };
+
+        let ts = 1_796_000_000i64;
+        let mut settings = Settings::default();
+        settings.ai_sessions.enabled = true;
+        settings.ai_sessions.show_capsule_indicator = true;
+
+        let completed_session = AgentSession {
+            key: SessionKey::new(AgentProvider::Codex, "codex-done-freeze"),
+            origin: SessionOrigin::Desktop,
+            title: "done-task".to_owned(),
+            cwd: Some(r"D:\work\pawkit".to_owned()),
+            project_name: "pawkit".to_owned(),
+            phase: SessionPhase::Completed,
+            phase_source: PhaseSource::Rollout,
+            blocked_reason: None,
+            active_turn_id: None,
+            started_at_ts: ts - 120,
+            updated_at_ts: ts - 10,
+            can_jump: true,
+            is_stale_running: false,
+        };
+
+        let snap = AgentSessionSnapshot {
+            enabled: true,
+            sessions: vec![completed_session.clone()],
+            active_count: 0,
+            blocked_count: 0,
+            completed_recent_count: 1,
+            codex_root_present: true,
+            last_scan_ts: Some(ts),
+            ..Default::default()
+        };
+
+        // 1. 刚完成时（now_ts == ts）：独立药丸与额度环合一态均点亮蓝 ✓
+        let fresh_standalone =
+            resolve_ai_session_capsule_layout(&settings, Some(&snap), None, &[], ts);
+        let orb = fresh_standalone
+            .standalone
+            .expect("fresh completed orb should appear")
+            .orbs[0];
+        assert_eq!(orb.kind, AiProviderOrbKind::Completed);
+        assert_eq!(orb.unread_completed_count, 1);
+
+        let fresh_merged = resolve_ai_session_capsule_layout(
+            &settings,
+            Some(&snap),
+            None,
+            &[crate::assist::AiProvider::Codex],
+            ts,
+        );
+        assert_eq!(
+            fresh_merged
+                .merged_for(crate::assist::AiProvider::Codex)
+                .expect("fresh completed orb merged on Codex ring")
+                .kind,
+            AiProviderOrbKind::Completed
+        );
+
+        // 2. last_scan_ts 冻结在 ts，现实时间 now_ts 越过 AI_SESSION_COMPLETED_RECENT_SECS -> 蓝 ✓ 自动消退
+        let expired_now = ts + AI_SESSION_COMPLETED_RECENT_SECS + 1;
+        let expired_standalone =
+            resolve_ai_session_capsule_layout(&settings, Some(&snap), None, &[], expired_now);
+        assert!(
+            expired_standalone.standalone.is_none() && expired_standalone.merged_on_quota.is_empty(),
+            "completed ✓ orb must auto-expire once real clock exceeds window even with frozen last_scan_ts"
+        );
+
+        let expired_merged = resolve_ai_session_capsule_layout(
+            &settings,
+            Some(&snap),
+            None,
+            &[crate::assist::AiProvider::Codex],
+            expired_now,
+        );
+        assert!(
+            expired_merged.merged_on_quota.is_empty() && expired_merged.standalone.is_none(),
+            "merged completed ✓ overlay must also auto-expire with frozen last_scan_ts"
+        );
+
+        // 3. 混合态（A 已完成 + B 运行中）：过期后仅消除未读蓝 ✓，B 的运行态保留
+        let running_session = AgentSession {
+            key: SessionKey::new(AgentProvider::Codex, "codex-still-running"),
+            phase: SessionPhase::Running,
+            updated_at_ts: ts - 2,
+            ..completed_session
+        };
+        let mixed_snap = AgentSessionSnapshot {
+            enabled: true,
+            sessions: vec![running_session, snap.sessions[0].clone()],
+            active_count: 1,
+            blocked_count: 0,
+            completed_recent_count: 1,
+            codex_root_present: true,
+            last_scan_ts: Some(ts),
+            ..Default::default()
+        };
+        let mixed_expired = resolve_ai_session_capsule_layout(
+            &settings,
+            Some(&mixed_snap),
+            None,
+            &[],
+            expired_now,
+        )
+        .standalone
+        .expect("running session should remain visible");
+        assert_eq!(mixed_expired.orbs.len(), 1);
+        assert_eq!(mixed_expired.orbs[0].kind, AiProviderOrbKind::Running);
+        assert_eq!(mixed_expired.orbs[0].active_count, 1);
+        assert_eq!(mixed_expired.orbs[0].unread_completed_count, 0);
+    }
+
+    #[test]
     fn capsule_shows_all_enabled_ai_quota_rings_and_routes_clicks_per_ring() {
         use crate::assist::ai_quota::{AiAccount, AiProvider};
         use crate::assist::ai_sessions::{
@@ -12072,5 +12202,140 @@ mod tests {
         assert!((persisted_rings[0].frac - 0.604).abs() < 0.01);
         assert!(!persisted_rings[0].critical_low);
         assert!(!persisted_rings[0].show_alert_dot);
+    }
+
+    #[test]
+    fn leading_paw_orb_stays_visible_during_music_playback_with_modular_widgets() {
+        use crate::assist::bluetooth::{BatterySource, BtDeviceKind};
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts_and_theme(&ctx);
+        let now = Local::now();
+        let mut settings = Settings::default();
+        settings.capsule_show_clock = true;
+        settings.capsule_show_battery = true;
+        settings.capsule_show_weather = true;
+        settings.capsule_show_wireless = true;
+        settings.weather_enabled = true;
+
+        let weather = WeatherPairSnapshot {
+            office: Some(crate::care::CityWeather {
+                city: "测试城".into(),
+                temp_c: 25.0,
+                wmo_code: 0,
+                is_day: Some(true),
+                ..Default::default()
+            }),
+            ..WeatherPairSnapshot::default()
+        };
+        let bt_devices = vec![
+            BtDevice {
+                id: "mouse-1".into(),
+                name: "Mouse".into(),
+                battery: Some(35),
+                kind: BtDeviceKind::Mouse,
+                charging: Some(false),
+                connected: true,
+                source: BatterySource::default(),
+                is_receiver_24g: false,
+                updated_unix: 0,
+            },
+            BtDevice {
+                id: "headset-1".into(),
+                name: "Headset".into(),
+                battery: Some(60),
+                kind: BtDeviceKind::Headphones,
+                charging: Some(false),
+                connected: true,
+                source: BatterySource::default(),
+                is_receiver_24g: false,
+                updated_unix: 0,
+            },
+        ];
+        let media = MediaSnapshot {
+            playing: true,
+            title: "~~WAVE~~".into(),
+            artist: "Artist".into(),
+            ..Default::default()
+        };
+        let bag = PawBagSummary {
+            icon: PawBagIcon::Paw,
+            has_more_dot: false,
+            hover_tooltip: String::new(),
+            items: Vec::new(),
+        };
+        let extras = CapsuleExtras {
+            weather: &weather,
+            bt_devices: &bt_devices,
+            sys_bat: Some((88, true)),
+            ai_quota_snapshot: None,
+            ai_low_quota_acked: None,
+            ai_selected_windows: None,
+            ai_sessions_snapshot: None,
+            ai_session_completed_acked: None,
+            stock_snapshot: None,
+            plugin_capsules: &[],
+        };
+        let style = PawCushionStyle::from_preset(settings.paw_preset, settings.paw_custom_color);
+        let skin = DesktopSkinPalette::warm_porcelain();
+
+        let mut zones = TopCapsuleZones::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let w = compute_modular_capsule_width(
+                ctx,
+                now,
+                &settings,
+                Pomodoro::Idle,
+                true,
+                false,
+                &bag,
+                &extras,
+                false,
+                1.0,
+            );
+            let rect = Rect::from_min_size(Pos2::new(10.0, 4.0), Vec2::new(w, 34.0));
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    zones = paint_top_island_capsule_with_surface(
+                        ui.painter(),
+                        ui.painter(),
+                        rect,
+                        &style,
+                        &skin,
+                        0.0,
+                        1.0,
+                        true,
+                        1.0,
+                        0.0,
+                        None,
+                        now,
+                        &settings,
+                        Pomodoro::Idle,
+                        Some(&media),
+                        None,
+                        None,
+                        &bag,
+                        &extras,
+                        None,
+                        None,
+                        0.0,
+                        None,
+                        0.5,
+                        false,
+                        1.0,
+                    );
+                });
+        });
+
+        let orb = zones
+            .paw_orb
+            .expect("播放音乐且多组件并存时，最左侧猫爪百宝袋按钮绝不能消失");
+        let music = zones
+            .music_caption
+            .expect("音乐歌词/歌名模块应正常渲染");
+        assert!(
+            orb.right() < music.left(),
+            "猫爪百宝袋应稳居最左侧且不与音乐区重叠: orb={orb:?}, music={music:?}"
+        );
     }
 }

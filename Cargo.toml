@@ -20,9 +20,10 @@ default-members = ["apps/desktop"]
 exclude = ["third_party"]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
+rust-version = "1.88.0"
 
 [patch.crates-io]
 imap = { path = "third_party/imap" }
@@ -44,6 +45,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.image-webp]
 opt-level = 3
 
 [profile.release]

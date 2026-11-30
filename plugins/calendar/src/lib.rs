@@ -593,11 +593,12 @@ fn expand_vevent(
         return Vec::new();
     };
 
-    // 简单安全的 RRULE 展开（DAILY / WEEKLY / MONTHLY / YEARLY）
+    // 简单安全的 RRULE 展开（DAILY / WEEKLY[含 BYDAY] / MONTHLY / YEARLY）
     let mut freq = "";
     let mut interval: i64 = 1;
     let mut count: Option<usize> = None;
     let mut until_unix: Option<i64> = None;
+    let mut byday: Vec<chrono::Weekday> = Vec::new();
     for part in rrule_str.split(';') {
         let Some((k, v)) = part.split_once('=') else {
             continue;
@@ -607,16 +608,76 @@ fn expand_vevent(
             "INTERVAL" => interval = v.trim().parse::<i64>().unwrap_or(1).clamp(1, 365),
             "COUNT" => count = v.trim().parse::<usize>().ok().map(|c| c.min(2000)),
             "UNTIL" => until_unix = parse_ical_datetime(v.trim(), None).map(|(t, _)| t),
+            "BYDAY" => byday = parse_rrule_byday(v),
             _ => {}
         }
     }
 
     let mut out = Vec::new();
-    let Some(mut cur_dt) = chrono::DateTime::from_timestamp(base_start, 0)
+    let Some(base_dt) = chrono::DateTime::from_timestamp(base_start, 0)
         .map(|d| d.with_timezone(&Local))
     else {
         return out;
     };
+
+    if freq.eq_ignore_ascii_case("WEEKLY") && !byday.is_empty() {
+        const MAX_OCCURRENCES: usize = 2000;
+        let base_naive = base_dt.naive_local();
+        let base_date = base_naive.date();
+        let base_time = base_naive.time();
+        let base_offset = i64::from(base_date.weekday().num_days_from_monday());
+        let Some(mut week_monday) =
+            base_date.checked_sub_signed(ChronoDuration::days(base_offset))
+        else {
+            return out;
+        };
+        let mut generated = 0usize;
+        'weeks: for _ in 0..=MAX_OCCURRENCES {
+            for &wd in &byday {
+                let Some(cand_date) = week_monday.checked_add_signed(ChronoDuration::days(
+                    i64::from(wd.num_days_from_monday()),
+                )) else {
+                    break 'weeks;
+                };
+                let cand_dt = cand_date
+                    .and_time(base_time)
+                    .and_local_timezone(Local)
+                    .earliest()
+                    .unwrap_or_else(|| base_dt + cand_date.signed_duration_since(base_date));
+                let ts = cand_dt.timestamp();
+                if ts < base_start {
+                    continue;
+                }
+                if generated >= MAX_OCCURRENCES || count.is_some_and(|max_c| generated >= max_c) {
+                    break 'weeks;
+                }
+                if let Some(u) = until_unix {
+                    if ts > u {
+                        break 'weeks;
+                    }
+                }
+                if ts >= window_hi_unix {
+                    break 'weeks;
+                }
+                generated += 1;
+                if !exdates.contains(&ts) && ts + duration > window_lo_unix {
+                    out.push(make_event(ts));
+                }
+            }
+            let Some(next_monday) =
+                week_monday.checked_add_signed(ChronoDuration::weeks(interval))
+            else {
+                break;
+            };
+            if next_monday <= week_monday {
+                break;
+            }
+            week_monday = next_monday;
+        }
+        return out;
+    }
+
+    let mut cur_dt = base_dt;
     for idx in 0..2000usize {
         if let Some(max_c) = count {
             if idx >= max_c {
@@ -648,6 +709,38 @@ fn expand_vevent(
         cur_dt = next;
     }
     out
+}
+
+fn parse_rrule_weekday(token: &str) -> Option<chrono::Weekday> {
+    let upper = token.trim().to_ascii_uppercase();
+    let rest = upper.trim_start_matches(|c: char| c == '+' || c == '-' || c.is_ascii_digit());
+    let prefix = &upper[..upper.len() - rest.len()];
+    if !prefix.is_empty() {
+        let digits = prefix
+            .strip_prefix('+')
+            .or_else(|| prefix.strip_prefix('-'))
+            .unwrap_or(prefix);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    match rest {
+        "MO" => Some(chrono::Weekday::Mon),
+        "TU" => Some(chrono::Weekday::Tue),
+        "WE" => Some(chrono::Weekday::Wed),
+        "TH" => Some(chrono::Weekday::Thu),
+        "FR" => Some(chrono::Weekday::Fri),
+        "SA" => Some(chrono::Weekday::Sat),
+        "SU" => Some(chrono::Weekday::Sun),
+        _ => None,
+    }
+}
+
+fn parse_rrule_byday(raw: &str) -> Vec<chrono::Weekday> {
+    let mut days: Vec<chrono::Weekday> = raw.split(',').filter_map(parse_rrule_weekday).collect();
+    days.sort_by_key(|d| d.num_days_from_monday());
+    days.dedup();
+    days
 }
 
 fn advance_months(dt: chrono::DateTime<Local>, months: u32) -> chrono::DateTime<Local> {
@@ -1199,7 +1292,8 @@ fn sync_calendar_once(cfg: &CalendarConfig, net_counter: &AtomicU64) -> Calendar
     let caldav_cfg = caldav::load_config().filter(|c| c.is_ready());
     if cfg.network_enabled {
         if let Some(mut account) = caldav_cfg.clone() {
-            match caldav::secrets::load_password(account.provider, &account.username) {
+            let server_url = account.server_url.as_deref().unwrap_or("");
+            match caldav::secrets::load_password(account.provider, server_url, &account.username) {
                 Ok(password) if !password.is_empty() => {
                     match caldav::fetch_events(&account, &password, Some(net_counter)) {
                         Ok((discovered, parsed)) => {
@@ -1387,6 +1481,92 @@ END:VCALENDAR\r
         assert_eq!(events[0].title, "产品周会");
         assert_eq!(events[0].location, "线上会议室");
         assert_eq!(events[1].start_unix - events[0].start_unix, 7 * 86400);
+    }
+
+    #[test]
+    fn expands_weekly_rrule_byday_with_count_and_exdate() {
+        let local_ts = |day: u32, hour: u32| {
+            Local
+                .with_ymd_and_hms(2026, 11, day, hour, 0, 0)
+                .earliest()
+                .unwrap()
+                .timestamp()
+        };
+
+        let ics = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:standup-mon-wed\r
+DTSTART:20261102T090000\r
+DTEND:20261102T093000\r
+SUMMARY:周一三站会\r
+RRULE:FREQ=WEEKLY;BYDAY=WE,MO;COUNT=5\r
+EXDATE:20261109T090000\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+        let lo = local_ts(1, 0);
+        let hi = local_ts(30, 23);
+        let events = parse_ics_events(ics, CalendarSource::LocalIcs, lo, hi).unwrap();
+        let starts: Vec<i64> = events.iter().map(|e| e.start_unix).collect();
+        // COUNT=5 生成 11-02(Mon), 11-04(Wed), 11-09(Mon, excluded), 11-11(Wed), 11-16(Mon)
+        assert_eq!(
+            starts,
+            vec![
+                local_ts(2, 9),
+                local_ts(4, 9),
+                local_ts(11, 9),
+                local_ts(16, 9),
+            ]
+        );
+        assert!(events.iter().all(|e| e.title == "周一三站会"));
+
+        // 无 EXDATE 时完整输出全部 5 场
+        let ics_all = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:standup-all\r
+DTSTART:20261102T090000\r
+DTEND:20261102T093000\r
+SUMMARY:周一三站会\r
+RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=5\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+        let all_events = parse_ics_events(ics_all, CalendarSource::LocalIcs, lo, hi).unwrap();
+        let all_starts: Vec<i64> = all_events.iter().map(|e| e.start_unix).collect();
+        assert_eq!(
+            all_starts,
+            vec![
+                local_ts(2, 9),
+                local_ts(4, 9),
+                local_ts(9, 9),
+                local_ts(11, 9),
+                local_ts(16, 9),
+            ]
+        );
+
+        // 校验带序数前缀、重复星期、周中起始与 INTERVAL=2：从周三 11-04 开始跳过同周周一 11-02
+        let ics_biweekly = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:biweekly-byday\r
+DTSTART:20261104T090000\r
+DTEND:20261104T093000\r
+SUMMARY:双周同步\r
+RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=1MO,WE,MO;COUNT=3\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+        let biweekly = parse_ics_events(ics_biweekly, CalendarSource::LocalIcs, lo, hi).unwrap();
+        let biweekly_starts: Vec<i64> = biweekly.iter().map(|e| e.start_unix).collect();
+        assert_eq!(
+            biweekly_starts,
+            vec![local_ts(4, 9), local_ts(16, 9), local_ts(18, 9)]
+        );
     }
 
     #[test]

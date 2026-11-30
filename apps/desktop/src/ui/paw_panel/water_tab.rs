@@ -170,7 +170,7 @@ impl PawPanelState {
         out.animating |= animating;
         let fill_t = animated_ratio.clamp(0.0, 1.0);
         let visual_fill = if target_ratio > 0.0 {
-            let min_visible = 0.08_f32.min(target_ratio.max(0.08));
+            let min_visible = 0.08_f32;
             let ramp = (fill_t / target_ratio.max(1e-4)).clamp(0.0, 1.0);
             fill_t.max(min_visible * ramp).clamp(0.0, 1.0)
         } else {

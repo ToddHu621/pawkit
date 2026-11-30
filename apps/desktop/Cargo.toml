@@ -46,6 +46,8 @@ ab_glyph = "0.2"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+flate2 = "1"
+crc32fast = "1"
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "24", default-features = false, features = ["dx12"] }

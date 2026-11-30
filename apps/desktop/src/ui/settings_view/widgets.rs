@@ -2940,7 +2940,7 @@ fn overview_office_role(settings: &Settings) -> OverviewOfficeRole {
 fn embedded_cat_preview() -> Option<&'static DecodedCatPreview> {
     static CAT: OnceLock<Option<DecodedCatPreview>> = OnceLock::new();
     CAT.get_or_init(|| {
-        let bytes: &[u8] = include_bytes!("../../../../../resources/keys/frontsit-00.png");
+        let bytes: &[u8] = include_bytes!("../../../../../resources/keys/frontsit-00.webp");
         let img = image::load_from_memory(bytes).ok()?.into_rgba8();
         let (width, height) = img.dimensions();
         Some(DecodedCatPreview {

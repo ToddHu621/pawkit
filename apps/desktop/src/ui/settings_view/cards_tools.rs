@@ -2591,6 +2591,38 @@ struct CalendarAccountDraft {
     password: String,
     response: Option<Receiver<Result<CheckedCalendar, String>>>,
     error: Option<String>,
+    saved_password_cache: Option<(String, bool)>,
+}
+
+fn draft_server_url(config: &CalDavAccountConfig) -> &str {
+    if config.provider.custom_server() {
+        config.server_url.as_deref().unwrap_or("")
+    } else {
+        ""
+    }
+}
+
+impl CalendarAccountDraft {
+    fn has_saved_password(&mut self) -> bool {
+        let server_url = draft_server_url(&self.config);
+        let username = self.config.username.trim();
+        if username.is_empty()
+            || caldav::secrets::normalize_endpoint_scope(self.config.provider, server_url)
+                .is_empty()
+        {
+            self.saved_password_cache = None;
+            return false;
+        }
+        let key = caldav::secrets::credential_key(self.config.provider, server_url, username);
+        if let Some((cached_key, cached_val)) = &self.saved_password_cache {
+            if cached_key == &key {
+                return *cached_val;
+            }
+        }
+        let val = caldav::secrets::has_password(self.config.provider, server_url, username);
+        self.saved_password_cache = Some((key, val));
+        val
+    }
 }
 
 pub(super) struct CalendarConnectionUi {
@@ -2629,13 +2661,18 @@ impl SettingsBookUi {
                         server_url: None, discovered_href: None,
                     }),
                     password: String::new(), response: None, error: None,
+                    saved_password_cache: None,
                 });
             }
             if state.saved.is_some() && self.confirm_danger_chip(ui, "calendar-disconnect", "断开", "确认断开？", pal) {
                 match caldav::clear_config() {
                     Ok(()) => {
                         if let Some(previous) = state.saved.take() {
-                            caldav::secrets::delete_password(previous.provider, &previous.username);
+                            caldav::secrets::delete_password(
+                                previous.provider,
+                                previous.server_url.as_deref().unwrap_or(""),
+                                &previous.username,
+                            );
                         }
                         state.status = Some((true, "已断开账号同步，本机日程保留。".into()));
                         pawkit_plugin_calendar::notify_caldav_config_changed();
@@ -2661,23 +2698,59 @@ impl SettingsBookUi {
                     if settings_dropdown(ui, "calendar_provider", &mut draft.config.provider, &providers, 168.0, pal) {
                         draft.error = None;
                         draft.password.clear();
+                        draft.saved_password_cache = None;
                     }
                     if draft.config.provider.custom_server() {
                         ui.label("日历服务器地址");
-                        ui.add(egui::TextEdit::singleline(draft.config.server_url.get_or_insert_with(String::new))
-                            .desired_width(ui.available_width()).hint_text("https://calendar.example.com"));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(
+                                    draft.config.server_url.get_or_insert_with(String::new),
+                                )
+                                .desired_width(ui.available_width())
+                                .hint_text("https://calendar.example.com"),
+                            )
+                            .changed()
+                        {
+                            draft.error = None;
+                            draft.saved_password_cache = None;
+                        }
                     }
                     ui.label("用户名或邮箱");
-                    ui.add(egui::TextEdit::singleline(&mut draft.config.username).desired_width(ui.available_width()));
-                    ui.label("日历专用密码");
-                    ui.add(egui::TextEdit::singleline(&mut draft.password).password(true)
-                        .desired_width(ui.available_width()).hint_text("已连接的账号可以留空"));
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut draft.config.username)
+                                .desired_width(ui.available_width()),
+                        )
+                        .changed()
+                    {
+                        draft.error = None;
+                        draft.saved_password_cache = None;
+                    }
+                    let has_saved_password = draft.has_saved_password();
+                    ui.horizontal(|ui| {
+                        ui.label("日历专用密码");
+                        if has_saved_password {
+                            status_pill(ui, "已保存", pal.sage, pal.sage_soft);
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.password)
+                            .password(true)
+                            .desired_width(ui.available_width())
+                            .hint_text(if has_saved_password {
+                                "留空使用已保存的密码"
+                            } else {
+                                "输入日历专用密码"
+                            }),
+                    );
                     if themed_chip_button(ui, "从剪贴板填入", false, pal).clicked() {
                         match read_system_clipboard_text().and_then(|value| caldav::parse_paste(&value)) {
                             Some((username, password)) => {
                                 draft.config.username = username;
                                 draft.password = password;
                                 draft.error = None;
+                                draft.saved_password_cache = None;
                             }
                             None => draft.error = Some("没找到带「用户名」和「密码」的内容，可以手动输入。".into()),
                         }
@@ -2767,8 +2840,9 @@ fn start_calendar_check(draft: &mut CalendarAccountDraft, ctx: &egui::Context) {
     let viewport = ctx.viewport_id();
     match std::thread::Builder::new().name("calendar-settings-verify".into()).spawn(move || {
         let result = (|| {
+            let server_url = config.server_url.as_deref().unwrap_or("");
             let password = if password_draft.is_empty() {
-                caldav::secrets::load_password(config.provider, &config.username)
+                caldav::secrets::load_password(config.provider, server_url, &config.username)
                     .map_err(|_| "请填写此账号的日历专用密码。".to_owned())?
             } else { password_draft };
             let (href, events) = caldav::test_and_fetch(&config, &password)?;
@@ -2786,19 +2860,28 @@ fn start_calendar_check(draft: &mut CalendarAccountDraft, ctx: &egui::Context) {
 fn save_checked_calendar(checked: CheckedCalendar, previous: Option<&CalDavAccountConfig>) -> Result<(CalDavAccountConfig, usize), String> {
     let CheckedCalendar { config, password, event_count } = checked;
     let username = &config.username;
-    let previous_password = caldav::secrets::load_password(config.provider, username).ok();
-    caldav::secrets::save_password(config.provider, username, &password)?;
+    let server_url = config.server_url.as_deref().unwrap_or("");
+    let previous_password =
+        caldav::secrets::load_password(config.provider, server_url, username).ok();
+    caldav::secrets::save_password(config.provider, server_url, username, &password)?;
     if let Err(error) = caldav::save_config(&config) {
         if let Some(old) = previous_password {
-            let _ = caldav::secrets::save_password(config.provider, username, &old);
+            let _ = caldav::secrets::save_password(config.provider, server_url, username, &old);
         } else {
-            caldav::secrets::delete_password(config.provider, username);
+            caldav::secrets::delete_password(config.provider, server_url, username);
         }
         return Err(error);
     }
-    if let Some(old) = previous.filter(|old| old.provider != config.provider
-        || !old.username.eq_ignore_ascii_case(username)) {
-        caldav::secrets::delete_password(old.provider, &old.username);
+    if let Some(old) = previous.filter(|old| {
+        let old_server = old.server_url.as_deref().unwrap_or("");
+        caldav::secrets::credential_key(old.provider, old_server, &old.username)
+            != caldav::secrets::credential_key(config.provider, server_url, username)
+    }) {
+        caldav::secrets::delete_password(
+            old.provider,
+            old.server_url.as_deref().unwrap_or(""),
+            &old.username,
+        );
     }
     Ok((config, event_count))
 }

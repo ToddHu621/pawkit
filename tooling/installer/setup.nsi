@@ -26,7 +26,7 @@ InstallDir "$LOCALAPPDATA\Programs\${APP_NAME_EN}"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 RequestExecutionLevel user
 ManifestDPIAware true
-SetCompressor zlib
+SetCompressor /SOLID lzma
 VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_DISPLAY_NAME}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_DISPLAY_NAME} 安装程序"
@@ -299,12 +299,20 @@ Section "安装"
 
   SetOutPath "$INSTDIR\assets"
   Delete "$INSTDIR\assets\motion.jb6"
+  Delete "$INSTDIR\assets\props.png"
+  Delete "$INSTDIR\assets\props.webp"
   File "${PROJECT_DIR}\resources\pawkit.ico"
   File "${PROJECT_DIR}\resources\pawkit-logo.png"
   File "${PROJECT_DIR}\resources\landmarks.json"
   File "${PROJECT_DIR}\resources\water_bowl.png"
-  File "${ASSETS_SRC_DIR}\props.png"
+  !if /FileExists "${ASSETS_SRC_DIR}\props.webp"
+    File "${ASSETS_SRC_DIR}\props.webp"
+  !else
+    File "${ASSETS_SRC_DIR}\props.png"
+  !endif
   SetOutPath "$INSTDIR\assets\keys"
+  Delete "$INSTDIR\assets\keys\*.png"
+  Delete "$INSTDIR\assets\keys\*.webp"
   File "${ASSETS_SRC_DIR}\keys\*"
   SetOutPath "$INSTDIR\assets\actions"
   File "${PROJECT_DIR}\resources\actions\*.gif"
@@ -313,6 +321,7 @@ Section "安装"
   RMDir "$INSTDIR\assets\fonts"
 
   SetOutPath "$INSTDIR\petpacks"
+  RMDir /r "$INSTDIR\petpacks\orange-tabby-real-walk.petpack"
   File /r "${PETPACKS_SRC_DIR}\*"
 
   SetOutPath "$INSTDIR"

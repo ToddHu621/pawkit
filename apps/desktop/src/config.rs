@@ -1155,6 +1155,12 @@ pub struct Settings {
     pub disabled_plugins: BTreeSet<String>,
     #[serde(
         default,
+        deserialize_with = "deserialize_string_set_lossy",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub enabled_external_plugins: BTreeSet<String>,
+    #[serde(
+        default,
         deserialize_with = "deserialize_opt_nonempty_string",
         skip_serializing_if = "Option::is_none"
     )]
@@ -1303,6 +1309,7 @@ impl Default for Settings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             plugin_configs: BTreeMap::new(),
             disabled_plugins: BTreeSet::new(),
+            enabled_external_plugins: BTreeSet::new(),
             custom_theme_pack_id: None,
             oled_pixel_shift: false,
             backdrop_luma_adapt: true,
@@ -1583,6 +1590,8 @@ impl Settings {
         self.capsule_wireless_pinned = pinned_dedup;
         self.plugin_configs.retain(|k, _| !k.trim().is_empty());
         self.disabled_plugins.retain(|k| !k.trim().is_empty());
+        self.enabled_external_plugins
+            .retain(|k| !k.trim().is_empty());
         self.custom_theme_pack_id = self
             .custom_theme_pack_id
             .as_deref()
@@ -1923,6 +1932,12 @@ pub struct DailyState {
     pub pet_meals_today: u32,
     pub pet_drinks_today: u32,
     pub companion_days: u32,
+    /// 今日连续久坐已累计秒数（热更新/短重启自动续接，避免更新后久坐计时清零）。
+    pub sedentary_secs: f64,
+    /// 距离上次喝水或喝水提醒已过秒数（热更新/短重启自动续接）。
+    pub water_elapsed_secs: f64,
+    /// 最近一次落盘健康计时器的 Unix 秒时间戳。
+    pub timers_saved_unix: i64,
     pub todos: Vec<TodoItem>,
     pub shelf_files: Vec<PathBuf>,
     pub reminders: Vec<PersistedReminder>,
@@ -1996,14 +2011,172 @@ impl DailyState {
         config_dir().join("daily-state.json")
     }
 
+    fn last_good_path(path: &std::path::Path) -> PathBuf {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("daily-state");
+        path.with_file_name(format!("{stem}.last-good.json"))
+    }
+
+    fn preserve_corrupt_backup(path: &std::path::Path, bytes: &[u8]) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("daily-state.json");
+        let mut backup = path.with_file_name(format!("{file_name}.corrupt-{ts}.bak"));
+        if backup.exists() {
+            for seq in 1u32..=1000 {
+                let candidate =
+                    path.with_file_name(format!("{file_name}.corrupt-{ts}-{seq}.bak"));
+                if !candidate.exists() {
+                    backup = candidate;
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::write(&backup, bytes);
+    }
+
+    fn sanitize_loaded(&mut self) {
+        if !self.sedentary_secs.is_finite() || self.sedentary_secs < 0.0 {
+            self.sedentary_secs = 0.0;
+        }
+        if !self.water_elapsed_secs.is_finite() || self.water_elapsed_secs < 0.0 {
+            self.water_elapsed_secs = 0.0;
+        }
+    }
+
+    fn try_load_last_good(path: &std::path::Path) -> Option<Self> {
+        let backup_path = Self::last_good_path(path);
+        let bytes = std::fs::read(&backup_path).ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut parsed = serde_json::from_slice::<Self>(&bytes).ok()?;
+        if parsed.today.trim().is_empty() {
+            return None;
+        }
+        parsed.sanitize_loaded();
+        Some(parsed)
+    }
+
     pub fn load(today_str: &str) -> Self {
-        let mut state: Self = std::fs::read(Self::path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        state.rollover_if_needed(today_str);
-        state.prune_expired_reminders(Local::now().timestamp());
+        Self::load_from_path(&Self::path(), today_str)
+    }
+
+    fn load_from_path(path: &std::path::Path, today_str: &str) -> Self {
+        let (mut state, allow_rollover_save, recovered_from_backup) =
+            Self::load_raw_from_path_detailed(path);
+        if allow_rollover_save {
+            let rolled = state.rollover_if_needed_at(path, today_str);
+            if !rolled && recovered_from_backup {
+                // 同日从 last-good 备份恢复：损坏原文件已另存为 .corrupt-*.bak，立即写回健康主文件
+                let _ = state.save_to_path(path);
+            }
+        } else if state.today.is_empty() {
+            state.today = today_str.to_string();
+        }
+        state.prune_expired_reminders(crate::shell::system_clock::local_now().timestamp());
         state
+    }
+
+    #[cfg(test)]
+    fn load_raw_from_path(path: &std::path::Path) -> (Self, bool) {
+        let (state, allow_save, _) = Self::load_raw_from_path_detailed(path);
+        (state, allow_save)
+    }
+
+    fn load_raw_from_path_detailed(path: &std::path::Path) -> (Self, bool, bool) {
+        let mut last_bytes = None;
+        let mut not_found = false;
+        for attempt in 0..5 {
+            match std::fs::read(path) {
+                Ok(b) => {
+                    last_bytes = Some(b);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    not_found = true;
+                    break;
+                }
+                Err(_) if attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+        if not_found {
+            // 场景 A：首次启动或主文件缺失；若存在有效 last-good 备份则优先恢复
+            if let Some(recovered) = Self::try_load_last_good(path) {
+                return (recovered, true, true);
+            }
+            return (Self::default(), true, false);
+        }
+        let Some(bytes) = last_bytes else {
+            // 场景 B：文件存在但暂时被占用/不可读（5×20ms 均失败），绝不用空白默认值覆盖磁盘记录
+            return (Self::default(), false, false);
+        };
+        if bytes.is_empty() {
+            // 场景 C（0 字节截断）：先留存备份再尝试从 last-good 恢复；无有效备份时禁止启动覆盖原文件
+            Self::preserve_corrupt_backup(path, &bytes);
+            if let Some(recovered) = Self::try_load_last_good(path) {
+                return (recovered, true, true);
+            }
+            return (Self::default(), false, false);
+        }
+        match serde_json::from_slice::<Self>(&bytes) {
+            Ok(mut parsed) => {
+                // 场景 D：主文件 JSON 合法
+                parsed.sanitize_loaded();
+                (parsed, true, false)
+            }
+            Err(_) => {
+                // 场景 C（JSON 损坏）：先留存备份再尝试从 last-good 恢复；无有效备份时禁止启动覆盖原文件
+                Self::preserve_corrupt_backup(path, &bytes);
+                if let Some(recovered) = Self::try_load_last_good(path) {
+                    return (recovered, true, true);
+                }
+                (Self::default(), false, false)
+            }
+        }
+    }
+
+    /// 同步运行中的久坐/喝水计时器到持久化结构；当变化超过 `min_delta_secs` 或 `force` 时返回 `true`。
+    pub fn sync_health_timers(
+        &mut self,
+        sedentary_secs: f64,
+        water_elapsed_secs: f64,
+        now_unix: i64,
+        min_delta_secs: f64,
+        force: bool,
+    ) -> bool {
+        let sed = if sedentary_secs.is_finite() {
+            sedentary_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let wat = if water_elapsed_secs.is_finite() {
+            water_elapsed_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let sed_diff = (self.sedentary_secs - sed).abs();
+        let wat_diff = (self.water_elapsed_secs - wat).abs();
+        if !force && self.timers_saved_unix > 0 && sed_diff < min_delta_secs && wat_diff < min_delta_secs
+        {
+            return false;
+        }
+        self.sedentary_secs = sed;
+        self.water_elapsed_secs = wat;
+        self.timers_saved_unix = now_unix;
+        true
     }
 
     pub fn prune_expired_reminders(&mut self, now_unix: i64) {
@@ -2019,19 +2192,32 @@ impl DailyState {
     }
 
     pub fn rollover_if_needed(&mut self, today_str: &str) {
+        self.rollover_if_needed_at(&Self::path(), today_str);
+    }
+
+    fn rollover_if_needed_at(&mut self, path: &std::path::Path, today_str: &str) -> bool {
         if self.today != today_str {
+            let was_empty = self.today.is_empty();
             self.today = today_str.to_string();
-            self.water_cups = 0;
-            self.water_hours = [0; 24];
-            self.stretch_breaks = 0;
-            self.focus_sessions = 0;
-            self.focus_minutes = 0;
-            self.pet_strokes = 0;
-            self.pet_meals_today = 0;
-            self.pet_drinks_today = 0;
-            self.reminders.clear();
+            if !was_empty {
+                self.water_cups = 0;
+                self.water_hours = [0; 24];
+                self.stretch_breaks = 0;
+                self.focus_sessions = 0;
+                self.focus_minutes = 0;
+                self.pet_strokes = 0;
+                self.pet_meals_today = 0;
+                self.pet_drinks_today = 0;
+                self.sedentary_secs = 0.0;
+                self.water_elapsed_secs = 0.0;
+                self.timers_saved_unix = 0;
+                self.reminders.clear();
+            }
             self.companion_days = self.companion_days.saturating_add(1);
-            self.save();
+            let _ = self.save_to_path(path);
+            true
+        } else {
+            false
         }
     }
 
@@ -2040,9 +2226,18 @@ impl DailyState {
     }
 
     pub fn save_checked(&self) -> Result<(), String> {
+        self.save_to_path(&Self::path())
+    }
+
+    fn save_to_path(&self, path: &std::path::Path) -> Result<(), String> {
         let bytes =
             serde_json::to_vec_pretty(self).map_err(|e| format!("序列化陪伴记录失败：{e}"))?;
-        atomic_write(&Self::path(), &bytes).map_err(|e| format!("写入陪伴记录失败：{e}"))
+        atomic_write(path, &bytes).map_err(|e| format!("写入陪伴记录失败：{e}"))?;
+        if !self.today.trim().is_empty() {
+            let backup_path = Self::last_good_path(path);
+            let _ = atomic_write(&backup_path, &bytes);
+        }
+        Ok(())
     }
 }
 
@@ -2580,6 +2775,7 @@ mod tests {
         settings.lyrics_local_dir = r"Z:\definitely-nonexistent-lyrics-dir-pawkit".into();
         settings.calendar_local_ics_path = r"Z:\definitely-nonexistent.ics".into();
         settings.profile.name = "团子".into();
+        settings.enabled_external_plugins.insert("hello-status".into());
 
         let now = crate::shell::system_clock::local_now();
         let cal = serde_json::json!({ "events": [{ "title": "站会" }] });
@@ -2590,6 +2786,7 @@ mod tests {
         assert!(bundle.settings.compact_pos.is_none());
         assert!(bundle.settings.paw_top_monitor.is_none());
         assert!(bundle.settings.render_compat_reason.is_empty());
+        assert!(bundle.settings.enabled_external_plugins.contains("hello-status"));
 
         let bytes = serde_json::to_vec_pretty(&bundle).unwrap();
         let mut with_bom = vec![0xEF, 0xBB, 0xBF];
@@ -2600,6 +2797,7 @@ mod tests {
         assert!(imported.capsule_clock_show_date);
         assert!(imported.capsule_clock_show_tz);
         assert_eq!(imported.profile.name, "团子");
+        assert!(imported.enabled_external_plugins.contains("hello-status"));
         assert!(imported.lyrics_local_dir.is_empty());
         assert!(imported.calendar_local_ics_path.is_empty());
         assert_eq!(imported_cal, Some(cal));
@@ -2608,6 +2806,7 @@ mod tests {
         let raw_settings_bytes = serde_json::to_vec(&settings).unwrap();
         let (raw_imported, raw_cal) = import_config_bundle_from_bytes(&raw_settings_bytes).unwrap();
         assert_eq!(raw_imported.profile.name, "团子");
+        assert!(raw_imported.enabled_external_plugins.contains("hello-status"));
         assert!(raw_imported.full_pos.is_none());
         assert!(raw_cal.is_none());
 
@@ -2618,5 +2817,282 @@ mod tests {
             br#"{"format":"pawkit-config-backup","version":999,"settings":{}}"#
         )
         .is_err());
+    }
+
+    fn unique_daily_test_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "pawkit-daily-state-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn list_corrupt_daily_backups(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with("daily-state.json.corrupt-") && n.ends_with(".bak")
+                })
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn daily_state_first_launch_creates_last_good_and_recovers_missing_primary() {
+        let dir = unique_daily_test_dir("first-launch");
+        let path = dir.join("daily-state.json");
+        let last_good = DailyState::last_good_path(&path);
+
+        // 场景 A1：全新目录首次启动，自动创建主文件与 last-good 备份
+        let mut first = DailyState::load_from_path(&path, "2026-11-30");
+        assert_eq!(first.today, "2026-11-30");
+        assert_eq!(first.companion_days, 1);
+        assert!(path.is_file());
+        assert!(last_good.is_file());
+
+        first.water_cups = 3;
+        first.todos.push(TodoItem::new("买猫砂".into(), 0));
+        first.shelf_files.push(PathBuf::from("C:/demo/spec.md"));
+        first.save_to_path(&path).unwrap();
+
+        // 场景 A2：主文件丢失但 sibling last-good 存在，无缝恢复用户数据并重建主文件
+        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
+        let recovered = DailyState::load_from_path(&path, "2026-11-30");
+        assert_eq!(recovered.today, "2026-11-30");
+        assert_eq!(recovered.water_cups, 3);
+        assert_eq!(recovered.companion_days, 1);
+        assert_eq!(recovered.todos.len(), 1);
+        assert_eq!(recovered.todos[0].text, "买猫砂");
+        assert_eq!(recovered.shelf_files, vec![PathBuf::from("C:/demo/spec.md")]);
+        assert!(path.is_file(), "从 last-good 恢复后应自动补齐主文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daily_state_corrupt_without_last_good_preserves_bak_and_never_clobbers_original() {
+        // 场景 C1：损坏 JSON 且无 last-good 备份
+        let dir = unique_daily_test_dir("corrupt-no-backup");
+        let path = dir.join("daily-state.json");
+        let last_good = DailyState::last_good_path(&path);
+        let raw_corrupt = br#"{"today":"2026-11-30","water_cups": "#;
+        std::fs::write(&path, raw_corrupt).unwrap();
+
+        let (raw_state, allow_save) = DailyState::load_raw_from_path(&path);
+        assert!(!allow_save, "无 last-good 备份时损坏文件绝不允许启动回写覆盖");
+        assert!(raw_state.todos.is_empty());
+
+        let loaded = DailyState::load_from_path(&path, "2026-11-30");
+        assert_eq!(loaded.today, "2026-11-30");
+        assert_eq!(loaded.companion_days, 0);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            raw_corrupt,
+            "无 last-good 备份时原损坏文件不得被空 JSON 静默覆写"
+        );
+        assert!(!last_good.exists(), "损坏回退不应写入空白 last-good 备份");
+        let baks = list_corrupt_daily_backups(&dir);
+        assert_eq!(baks.len(), 2, "重复损坏读取应生成不冲突的 .corrupt-*.bak 文件");
+        for bak in &baks {
+            assert_eq!(std::fs::read(bak).unwrap(), raw_corrupt);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 场景 C2：0 字节截断文件且无 last-good 备份
+        let zero_dir = unique_daily_test_dir("zero-no-backup");
+        let zero_path = zero_dir.join("daily-state.json");
+        std::fs::write(&zero_path, b"").unwrap();
+
+        let loaded_zero = DailyState::load_from_path(&zero_path, "2026-11-30");
+        assert_eq!(loaded_zero.today, "2026-11-30");
+        assert_eq!(loaded_zero.companion_days, 0);
+        assert!(
+            std::fs::read(&zero_path).unwrap().is_empty(),
+            "无 last-good 备份时 0 字节截断文件不得被静默覆盖"
+        );
+        assert!(!DailyState::last_good_path(&zero_path).exists());
+        let zero_baks = list_corrupt_daily_backups(&zero_dir);
+        assert_eq!(zero_baks.len(), 1);
+        assert!(std::fs::read(&zero_baks[0]).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&zero_dir);
+    }
+
+    #[test]
+    fn daily_state_corrupt_and_zero_byte_with_last_good_recovers_data_and_preserves_bak() {
+        let dir = unique_daily_test_dir("corrupt-with-last-good");
+        let path = dir.join("daily-state.json");
+        let last_good = DailyState::last_good_path(&path);
+
+        let good = DailyState {
+            today: "2026-11-30".into(),
+            water_cups: 6,
+            companion_days: 12,
+            todos: vec![TodoItem::new("体检预约".into(), 0)],
+            shelf_files: vec![PathBuf::from("C:/docs/plan.md")],
+            ..Default::default()
+        };
+        good.save_to_path(&path).unwrap();
+        assert!(last_good.is_file());
+
+        // 1) 主文件被写坏（JSON 损坏）-> 保留 .corrupt-*.bak 并从 last-good 无损恢复
+        let raw_corrupt = br#"{"today":"2026-11-30", BROKEN"#;
+        std::fs::write(&path, raw_corrupt).unwrap();
+        let recovered = DailyState::load_from_path(&path, "2026-11-30");
+        assert_eq!(recovered.today, "2026-11-30");
+        assert_eq!(recovered.water_cups, 6);
+        assert_eq!(recovered.companion_days, 12);
+        assert_eq!(recovered.todos.len(), 1);
+        assert_eq!(recovered.todos[0].text, "体检预约");
+        assert_eq!(recovered.shelf_files, vec![PathBuf::from("C:/docs/plan.md")]);
+
+        // 2) 主文件被截断为 0 字节 -> 追加新 .corrupt-*.bak 并从 last-good 无损恢复
+        std::fs::write(&path, b"").unwrap();
+        let recovered_zero = DailyState::load_from_path(&path, "2026-11-30");
+        assert_eq!(recovered_zero.water_cups, 6);
+        assert_eq!(recovered_zero.companion_days, 12);
+        assert_eq!(recovered_zero.todos.len(), 1);
+        assert_eq!(recovered_zero.todos[0].text, "体检预约");
+        assert_eq!(recovered_zero.shelf_files, vec![PathBuf::from("C:/docs/plan.md")]);
+
+        let baks = list_corrupt_daily_backups(&dir);
+        assert_eq!(baks.len(), 2, "损坏与 0 字节两次事故应分别留存 .corrupt-*.bak");
+        let bak_contents: Vec<Vec<u8>> = baks.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        assert!(bak_contents.iter().any(|b| b.as_slice() == raw_corrupt));
+        assert!(bak_contents.iter().any(|b| b.is_empty()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daily_state_unreadable_locked_path_returns_default_without_clobbering() {
+        let dir = unique_daily_test_dir("unreadable");
+        let path = dir.join("daily-state.json");
+        let last_good = DailyState::last_good_path(&path);
+
+        let good = DailyState {
+            today: "2026-11-29".into(),
+            water_cups: 4,
+            companion_days: 9,
+            todos: vec![TodoItem::new("不丢数据".into(), 0)],
+            ..Default::default()
+        };
+        good.save_to_path(&path).unwrap();
+
+        let orig_primary = std::fs::read(&path).unwrap();
+        let orig_backup = std::fs::read(&last_good).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&path)
+                .expect("acquire exclusive lock on daily-state.json");
+
+            let (raw_state, allow_save) = DailyState::load_raw_from_path(&path);
+            assert!(!allow_save, "文件被独占锁占用时绝不允许回写覆盖");
+            assert!(raw_state.todos.is_empty());
+
+            let loaded = DailyState::load_from_path(&path, "2026-11-30");
+            assert_eq!(loaded.today, "2026-11-30");
+            assert_eq!(loaded.companion_days, 0);
+            assert!(loaded.todos.is_empty());
+        }
+
+        #[cfg(not(windows))]
+        {
+            let dir_as_file = dir.join("locked-daily-state.json");
+            std::fs::create_dir_all(&dir_as_file).unwrap();
+            let (_raw_state, allow_save) = DailyState::load_raw_from_path(&dir_as_file);
+            assert!(!allow_save, "路径不可读时绝不允许回写覆盖");
+            let loaded = DailyState::load_from_path(&dir_as_file, "2026-11-30");
+            assert_eq!(loaded.today, "2026-11-30");
+            assert!(dir_as_file.is_dir());
+        }
+
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            orig_primary,
+            "暂时不可读场景下主文件必须完整保留"
+        );
+        assert_eq!(
+            std::fs::read(&last_good).unwrap(),
+            orig_backup,
+            "暂时不可读场景下 last-good 备份必须完整保留"
+        );
+        assert!(
+            list_corrupt_daily_backups(&dir).is_empty(),
+            "暂时不可读并非 JSON 损坏，不应生成 .corrupt-*.bak"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daily_state_normal_day_rollover_resets_counters_keeps_todos_and_updates_last_good() {
+        let dir = unique_daily_test_dir("rollover");
+        let path = dir.join("daily-state.json");
+        let last_good = DailyState::last_good_path(&path);
+
+        let mut water_hours = [0; 24];
+        water_hours[9] = 2;
+        let day1 = DailyState {
+            today: "2026-11-29".into(),
+            water_cups: 5,
+            water_hours,
+            stretch_breaks: 3,
+            focus_sessions: 4,
+            focus_minutes: 100,
+            sedentary_secs: 1800.0,
+            water_elapsed_secs: 900.0,
+            companion_days: 7,
+            todos: vec![TodoItem::new("写周报".into(), 0)],
+            shelf_files: vec![PathBuf::from("C:/work/notes.txt")],
+            ..Default::default()
+        };
+        day1.save_to_path(&path).unwrap();
+
+        let rolled = DailyState::load_from_path(&path, "2026-11-30");
+        assert_eq!(rolled.today, "2026-11-30");
+        assert_eq!(rolled.water_cups, 0);
+        assert_eq!(rolled.water_hours, [0; 24]);
+        assert_eq!(rolled.stretch_breaks, 0);
+        assert_eq!(rolled.focus_sessions, 0);
+        assert_eq!(rolled.focus_minutes, 0);
+        assert_eq!(rolled.sedentary_secs, 0.0);
+        assert_eq!(rolled.water_elapsed_secs, 0.0);
+        assert_eq!(rolled.companion_days, 8);
+        assert_eq!(rolled.todos.len(), 1);
+        assert_eq!(rolled.todos[0].text, "写周报");
+        assert_eq!(rolled.shelf_files, vec![PathBuf::from("C:/work/notes.txt")]);
+
+        // 主文件与 last-good 备份应同步更新为次日翻转后的健康快照
+        for file in [&path, &last_good] {
+            let saved: DailyState =
+                serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            assert_eq!(saved.today, "2026-11-30");
+            assert_eq!(saved.water_cups, 0);
+            assert_eq!(saved.stretch_breaks, 0);
+            assert_eq!(saved.sedentary_secs, 0.0);
+            assert_eq!(saved.companion_days, 8);
+            assert_eq!(saved.todos.len(), 1);
+            assert_eq!(saved.todos[0].text, "写周报");
+            assert_eq!(saved.shelf_files, vec![PathBuf::from("C:/work/notes.txt")]);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

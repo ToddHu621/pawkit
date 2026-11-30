@@ -30,7 +30,9 @@ Pawkit is designed as a **local-first, zero-telemetry** Windows desktop client. 
 - Authenticated AI quota probes disable automatic HTTP redirects to prevent `Authorization` or `Cookie` header leakage across origins.
 
 ### 3. Read-Only Local Monitoring
-- **Messenger alerts** (`plugins/messenger`) observe taskbar window flashing via `RegisterShellHookWindow` only; Pawkit never reads chat content, window DOMs, or notification bodies from chat apps.
+- **Messenger alerts** (`plugins/messenger`) use two strictly read-only local paths and never read or store chat content, window DOMs, or message bodies:
+  - **Primary path (all supported chat apps)**: observes taskbar window flashing via `RegisterShellHookWindow` only.
+  - **Optional QQ Windows notification path** (`plugins/messenger/src/qq_toasts.rs`): active only when the user enables QQ alerts and grants Windows Notification Access (`UserNotificationListener`). It reads OS toast metadata (`Id`, `CreationTime`, and `AppUserModelId`) to detect new QQ notifications while QQ is minimized to the tray. When a Windows desktop toast omits `AppUserModelId`, `qq_toasts.rs` performs a read-only lookup (`SQLITE_OPEN_READONLY`) against local `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db` strictly to match that toast's source app identifier (`NotificationHandler.PrimaryId`), never reading or storing message body content. Users can decline or revoke Windows Notification Access or disable QQ alerts / the Messenger plugin at any time.
 - **Local AI CLI / Session monitors** (`plugins/ai-quota`, `plugins/ai-sessions`) perform strictly read-only inspection of local CLI metadata and logs without modifying credentials or triggering OAuth token refreshes.
 - **Safe Clipboard** (`plugins/safe-clipboard`) filters entries from known password managers and sensitive patterns; captured OTP codes auto-mask after 60 seconds.
 

@@ -1,21 +1,48 @@
-//! 原生动图清晰逐帧动画库（`assets/keys/*.png` + 可选 `actions/*.gif` 直读）与场景道具加载器。
+//! 原生动图清晰逐帧动画库（`assets/keys/*.webp` / `*.png` + 可选 `actions/*.gif` 直读）与场景道具加载器。
 //!
 //! 彻底移除光流插帧与跨帧混合重影，100% 按原 GIF 离散画格序列与原生毫秒帧间隔清晰播放。
 
 use crate::landmarks::{FrameLandmark, LandmarkBook};
 use crate::office::OfficeAssets;
 use crate::touch_deform::AlphaMask128;
-use image::ImageDecoder;
 use pawkit_core::{AssetPaths, EdgeDock, SittingAction};
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::io::BufReader;
 use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+fn decode_image_file(path: &Path) -> Result<image::DynamicImage, String> {
+    image::ImageReader::open(path)
+        .map_err(|e| format!("打开图像 {:?} 失败: {e}", path))?
+        .with_guessed_format()
+        .map_err(|e| format!("识别图像格式 {:?} 失败: {e}", path))?
+        .decode()
+        .map_err(|e| format!("解码图像 {:?} 失败: {e}", path))
+}
+
+fn read_image_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    image::ImageReader::open(path)
+        .map_err(|e| format!("读取关键画格 {:?} 失败: {e}", path))?
+        .with_guessed_format()
+        .map_err(|e| format!("读取关键画格 {:?} 失败: {e}", path))?
+        .into_dimensions()
+        .map_err(|e| format!("读取关键画格 {:?} 失败: {e}", path))
+}
+
+fn resolve_key_image_path(keys_dir: &Path, stem: &str) -> PathBuf {
+    let webp = keys_dir.join(format!("{stem}.webp"));
+    if webp.is_file() {
+        webp
+    } else {
+        keys_dir.join(format!("{stem}.png"))
+    }
+}
+
 pub const FRAME_SIZE: usize = 256;
 pub const FRAME_BYTES: usize = FRAME_SIZE * FRAME_SIZE * 4;
+pub const MAX_CUSTOM_GIF_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_CUSTOM_GIF_FRAMES: usize = 120;
+pub const MAX_CUSTOM_GIFS_TOTAL_DECODED_BYTES: usize = 64 * 1024 * 1024;
 const FRAME_CACHE_CAPACITY: usize = 48;
 const BREATH_CACHE_CAPACITY: usize = 8;
 const BREATH_STEPS: usize = 8;
@@ -159,7 +186,7 @@ impl CroppedProp {
 
 #[derive(Clone)]
 pub(crate) enum FrameSource {
-    PngFile {
+    ImageFile {
         path: PathBuf,
         pose_name: String,
         pose_index: usize,
@@ -172,12 +199,12 @@ pub(crate) enum FrameSource {
 impl FrameSource {
     fn with_pose(&self, pose_name: &str, pose_index: usize) -> Self {
         match self {
-            Self::PngFile {
+            Self::ImageFile {
                 path,
                 landmark_clip,
                 landmark_index,
                 ..
-            } => Self::PngFile {
+            } => Self::ImageFile {
                 path: path.clone(),
                 pose_name: pose_name.to_owned(),
                 pose_index,
@@ -198,26 +225,18 @@ impl FrameSource {
     fn decode_right(&self, landmarks: &LandmarkBook) -> Arc<PoseFrame> {
         match self {
             Self::Eager(frame) => frame.clone(),
-            Self::PngFile {
+            Self::ImageFile {
                 path,
                 pose_name,
                 pose_index,
                 landmark_clip,
                 landmark_index,
             } => {
-                let decoded_raw = std::fs::read(path).ok().and_then(|bytes| {
-                    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&bytes)).ok()?;
-                    if decoder.dimensions() != (FRAME_SIZE as u32, FRAME_SIZE as u32) {
+                let decoded_raw = decode_image_file(path).ok().and_then(|img| {
+                    if img.width() != FRAME_SIZE as u32 || img.height() != FRAME_SIZE as u32 {
                         return None;
                     }
-                    if decoder.color_type() == image::ColorType::Rgba8 {
-                        let mut raw = vec![0u8; FRAME_BYTES];
-                        decoder.read_image(&mut raw).ok()?;
-                        Some(raw)
-                    } else {
-                        let img = image::DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
-                        Some(img.into_raw())
-                    }
+                    Some(img.into_rgba8().into_raw())
                 });
                 if let Some(raw) = decoded_raw {
                     return Jb6Atlas::build_pose_frame_right_owned(
@@ -485,7 +504,7 @@ pub struct EdgePeekSprite {
 
 impl EdgePeekSprite {
     fn load(path: &Path) -> Option<Arc<Self>> {
-        let image = image::open(path).ok()?.to_rgba8();
+        let image = decode_image_file(path).ok()?.into_rgba8();
         let (width, height) = image.dimensions();
         let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
         for (x, y, _) in image.enumerate_pixels().filter(|(_, _, p)| p[3] > 96) {
@@ -677,10 +696,7 @@ impl Jb6Atlas {
         ] {
             let mut count = 0usize;
             while count < 64
-                && paths
-                    .keys_dir
-                    .join(format!("{name}-{count:02}.png"))
-                    .is_file()
+                && resolve_key_image_path(&paths.keys_dir, &format!("{name}-{count:02}")).is_file()
             {
                 count += 1;
             }
@@ -751,8 +767,8 @@ impl Jb6Atlas {
             clips,
             props,
             water_bowl,
-            edge_peek_sprites: ["edge-peek-left.png", "edge-peek-bottom.png"]
-                .map(|name| EdgePeekSprite::load(&paths.keys_dir.join(name))),
+            edge_peek_sprites: ["edge-peek-left", "edge-peek-bottom"]
+                .map(|stem| EdgePeekSprite::load(&resolve_key_image_path(&paths.keys_dir, stem))),
             landmarks,
             office: paths.office_json.as_deref().and_then(OfficeAssets::load),
             frame_cache: Mutex::new(FrameLruCache::new(FRAME_CACHE_CAPACITY)),
@@ -941,16 +957,12 @@ impl Jb6Atlas {
     ) -> Result<ClipData, String> {
         let mut sources = Vec::with_capacity(count);
         for f in 0..count {
-            let path = keys_dir.join(format!("{name}-{f:02}.png"));
-            let file = File::open(&path)
-                .map_err(|e| format!("读取关键画格 {:?} 失败: {e}", path))?;
-            let decoder = image::codecs::png::PngDecoder::new(BufReader::new(file))
-                .map_err(|e| format!("读取关键画格 {:?} 失败: {e}", path))?;
-            let (width, height) = decoder.dimensions();
+            let path = resolve_key_image_path(keys_dir, &format!("{name}-{f:02}"));
+            let (width, height) = read_image_dimensions(&path)?;
             if width != FRAME_SIZE as u32 || height != FRAME_SIZE as u32 {
                 return Err(format!("关键画格尺寸非 256x256: {:?}", path));
             }
-            sources.push(FrameSource::PngFile {
+            sources.push(FrameSource::ImageFile {
                 path,
                 pose_name: name.to_string(),
                 pose_index: f,
@@ -978,19 +990,31 @@ impl Jb6Atlas {
         let Ok(entries) = std::fs::read_dir(actions_dir) else {
             return;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let is_gif = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("gif"))
-                .unwrap_or(false);
-            if !is_gif {
-                continue;
-            }
+        let mut gif_paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+            })
+            .collect();
+        gif_paths.sort_by(|a, b| {
+            let a_key = a
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let b_key = b
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            a_key.cmp(&b_key).then_with(|| a.file_name().cmp(&b.file_name()))
+        });
+
+        let mut remaining_budget = MAX_CUSTOM_GIFS_TOTAL_DECODED_BYTES;
+        for path in gif_paths {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -1009,8 +1033,27 @@ impl Jb6Atlas {
             ) {
                 continue;
             }
-            if let Ok(clip) = Self::load_gif_clip(&path, stem, landmarks.as_ref()) {
-                clips.insert(stem.to_string(), clip);
+            if remaining_budget < FRAME_BYTES {
+                eprintln!(
+                    "[pawkit-pet] 跳过自定义动图 {:?}: 累计解码内存预算已耗尽（上限 {} 字节）",
+                    path, MAX_CUSTOM_GIFS_TOTAL_DECODED_BYTES
+                );
+                continue;
+            }
+            match Self::load_gif_clip_with_budget(
+                &path,
+                stem,
+                landmarks.as_ref(),
+                MAX_CUSTOM_GIF_FRAMES,
+                remaining_budget,
+            ) {
+                Ok((clip, consumed_bytes)) => {
+                    remaining_budget = remaining_budget.saturating_sub(consumed_bytes);
+                    clips.insert(stem.to_string(), clip);
+                }
+                Err(err) => {
+                    eprintln!("[pawkit-pet] 跳过自定义动图 {:?}: {err}", path);
+                }
             }
         }
     }
@@ -1021,8 +1064,42 @@ impl Jb6Atlas {
         name: &str,
         landmarks: &LandmarkBook,
     ) -> Result<ClipData, String> {
+        let (clip, _) = Self::load_gif_clip_with_budget(
+            gif_path,
+            name,
+            landmarks,
+            MAX_CUSTOM_GIF_FRAMES,
+            MAX_CUSTOM_GIFS_TOTAL_DECODED_BYTES,
+        )?;
+        Ok(clip)
+    }
+
+    fn load_gif_clip_with_budget(
+        gif_path: &Path,
+        name: &str,
+        landmarks: &LandmarkBook,
+        max_frames: usize,
+        remaining_decoded_bytes: usize,
+    ) -> Result<(ClipData, usize), String> {
+        let file_len = std::fs::metadata(gif_path)
+            .map_err(|e| format!("读取动图元数据 {:?} 失败: {e}", gif_path))?
+            .len();
+        if file_len > MAX_CUSTOM_GIF_FILE_BYTES {
+            return Err(format!(
+                "动图 {:?} 文件大小 {} 字节超过上限 {} 字节",
+                gif_path, file_len, MAX_CUSTOM_GIF_FILE_BYTES
+            ));
+        }
         let bytes =
             std::fs::read(gif_path).map_err(|e| format!("读取动图 {:?} 失败: {e}", gif_path))?;
+        if bytes.len() as u64 > MAX_CUSTOM_GIF_FILE_BYTES {
+            return Err(format!(
+                "动图 {:?} 文件大小 {} 字节超过上限 {} 字节",
+                gif_path,
+                bytes.len(),
+                MAX_CUSTOM_GIF_FILE_BYTES
+            ));
+        }
         if bytes.len() < 13 || (&bytes[0..6] != b"GIF87a" && &bytes[0..6] != b"GIF89a") {
             return Err(format!("无效的 GIF 文件头: {:?}", gif_path));
         }
@@ -1049,6 +1126,7 @@ impl Jb6Atlas {
         let mut canvas = vec![0u8; screen_w * screen_h * 4];
         let mut sources = Vec::new();
         let mut durations_ms = Vec::new();
+        let mut decoded_bytes: usize = 0;
 
         let mut delay_ms: u32 = 100;
         let mut trans_idx: Option<u8> = None;
@@ -1106,6 +1184,19 @@ impl Jb6Atlas {
                     if pos + 9 > bytes.len() {
                         break;
                     }
+                    if sources.len() >= max_frames {
+                        return Err(format!(
+                            "动图 {:?} 帧数超过上限 {} 帧",
+                            gif_path, max_frames
+                        ));
+                    }
+                    let next_decoded_bytes = decoded_bytes.saturating_add(FRAME_BYTES);
+                    if next_decoded_bytes > remaining_decoded_bytes {
+                        return Err(format!(
+                            "动图 {:?} 解码后内存 {} 字节超过剩余预算 {} 字节",
+                            gif_path, next_decoded_bytes, remaining_decoded_bytes
+                        ));
+                    }
                     let fx = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
                     let fy = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
                     let fw = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]) as usize;
@@ -1130,6 +1221,12 @@ impl Jb6Atlas {
                     }
                     let min_code_size = bytes[pos];
                     pos += 1;
+                    if !(2..=11).contains(&min_code_size) {
+                        return Err(format!(
+                            "无效的 GIF LZW 码长 {min_code_size}: {:?}",
+                            gif_path
+                        ));
+                    }
                     let mut compressed = Vec::new();
                     while pos < bytes.len() {
                         let n = bytes[pos] as usize;
@@ -1207,6 +1304,7 @@ impl Jb6Atlas {
                     );
                     sources.push(FrameSource::Eager(right));
                     durations_ms.push(delay_ms);
+                    decoded_bytes = next_decoded_bytes;
 
                     if disposal == 2 {
                         for ry in 0..fh {
@@ -1239,12 +1337,15 @@ impl Jb6Atlas {
         }
         let avg_ms =
             durations_ms.iter().copied().sum::<u32>().max(1) as f64 / durations_ms.len() as f64;
-        Ok(ClipData::from_sources(
-            name.to_string(),
-            1000.0 / avg_ms,
-            sources,
-            durations_ms,
-            Arc::new(landmarks.clone()),
+        Ok((
+            ClipData::from_sources(
+                name.to_string(),
+                1000.0 / avg_ms,
+                sources,
+                durations_ms,
+                Arc::new(landmarks.clone()),
+            ),
+            decoded_bytes,
         ))
     }
 
@@ -1458,9 +1559,9 @@ impl Jb6Atlas {
     }
 
     fn load_props(props_path: &Path) -> Result<[CroppedProp; 3], String> {
-        let sheet = image::open(props_path)
+        let sheet = decode_image_file(props_path)
             .map_err(|e| format!("读取场景道具 {:?} 失败: {e}", props_path))?
-            .to_rgba8();
+            .into_rgba8();
         let cw = sheet.width() as usize / 2;
         let ch = sheet.height() as usize / 2;
         let raw = sheet.as_raw();
@@ -1528,9 +1629,9 @@ impl Jb6Atlas {
     }
 
     fn load_single_prop(prop_path: &Path) -> Result<CroppedProp, String> {
-        let img = image::open(prop_path)
+        let img = decode_image_file(prop_path)
             .map_err(|e| format!("读取独立道具 {:?} 失败: {e}", prop_path))?
-            .to_rgba8();
+            .into_rgba8();
         if img.width() == 0 || img.height() == 0 {
             return Err(format!("独立道具尺寸为空: {:?}", prop_path));
         }
@@ -2036,5 +2137,252 @@ mod tests {
                 assert!(sprite.image.width.max(sprite.image.height) <= EDGE_PEEK_MAX_DIM as usize);
             }
         }
+    }
+
+    fn build_minimal_test_gif(frame_count: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        // Logical screen: 1x1, Global Color Table flag=1, 4 entries (size field = 1)
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.push(0x81);
+        out.push(0x00);
+        out.push(0x00);
+        // 4-color RGB global palette (non-neutral colors so background keying preserves pixels)
+        out.extend_from_slice(&[
+            0, 0, 0,
+            200, 80, 40,
+            40, 120, 220,
+            60, 180, 90,
+        ]);
+
+        for frame_idx in 0..frame_count {
+            // Graphic Control Extension: 100ms delay (10 cs), disposal 0, no transparency
+            out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 10, 0, 0, 0]);
+            // Image Descriptor: 1x1 at (0, 0), no local palette, non-interlaced
+            out.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0x00]);
+            // Image Data: LZW minimum code size = 2
+            out.push(2);
+            let color_idx = ((frame_idx % 3) + 1) as u8;
+            let encoded = weezl::encode::Encoder::new(weezl::BitOrder::Lsb, 2)
+                .encode(&[color_idx])
+                .expect("encode minimal gif frame");
+            assert!(encoded.len() < 255);
+            out.push(encoded.len() as u8);
+            out.extend_from_slice(&encoded);
+            out.push(0x00);
+        }
+        out.push(0x3B);
+        out
+    }
+
+    #[test]
+    fn custom_gif_budget_loads_valid_clip_and_enforces_frame_memory_and_file_limits() {
+        let dir = unique_temp_dir("gif-budget");
+        let landmarks = Arc::new(LandmarkBook::default());
+
+        let short_path = dir.join("short-wave.gif");
+        std::fs::write(&short_path, build_minimal_test_gif(3)).expect("write short gif");
+
+        let (clip, decoded_bytes) = Jb6Atlas::load_gif_clip_with_budget(
+            &short_path,
+            "short-wave",
+            landmarks.as_ref(),
+            10,
+            4 * FRAME_BYTES,
+        )
+        .expect("short valid GIF should load cleanly");
+        assert_eq!(clip.frame_count(), 3);
+        assert_eq!(decoded_bytes, 3 * FRAME_BYTES);
+
+        let pub_clip =
+            Jb6Atlas::load_gif_clip(&short_path, "short-wave", landmarks.as_ref())
+                .expect("public load_gif_clip should remain compatible");
+        assert_eq!(pub_clip.frame_count(), 3);
+
+        // 超过单动图帧数上限时应直接拒绝，避免无界解码
+        let many_frames_path = dir.join("five-frames.gif");
+        std::fs::write(&many_frames_path, build_minimal_test_gif(5))
+            .expect("write five-frame gif");
+        let frame_err = Jb6Atlas::load_gif_clip_with_budget(
+            &many_frames_path,
+            "five-frames",
+            landmarks.as_ref(),
+            3,
+            MAX_CUSTOM_GIFS_TOTAL_DECODED_BYTES,
+        )
+        .err()
+        .expect("GIF exceeding max_frames must be rejected");
+        assert!(
+            frame_err.contains("帧数超过上限"),
+            "unexpected frame limit error: {frame_err}"
+        );
+
+        // 超过剩余解码内存预算时应直接拒绝
+        let mem_err = Jb6Atlas::load_gif_clip_with_budget(
+            &short_path,
+            "short-wave",
+            landmarks.as_ref(),
+            10,
+            2 * FRAME_BYTES,
+        )
+        .err()
+        .expect("GIF exceeding remaining_decoded_bytes must be rejected");
+        assert!(
+            mem_err.contains("超过剩余预算"),
+            "unexpected memory budget error: {mem_err}"
+        );
+
+        // 超过输入文件大小上限（16 MiB）应在 read 前即被拒绝
+        let oversized_path = dir.join("a-oversized.gif");
+        let oversized_file = std::fs::File::create(&oversized_path).expect("create oversized gif");
+        oversized_file
+            .set_len(MAX_CUSTOM_GIF_FILE_BYTES + 1)
+            .expect("set oversized gif length");
+        drop(oversized_file);
+        let size_err = Jb6Atlas::load_gif_clip(&oversized_path, "a-oversized", landmarks.as_ref())
+            .err()
+            .expect("GIF exceeding MAX_CUSTOM_GIF_FILE_BYTES must be rejected");
+        assert!(
+            size_err.contains("文件大小") && size_err.contains("超过上限"),
+            "unexpected file size error: {size_err}"
+        );
+
+        // 目录加载时应跳过超限动图并正常加载其余合法自定义动图
+        let mut clips = HashMap::new();
+        Jb6Atlas::load_custom_gifs_from_dir(&dir, &landmarks, &mut clips);
+        assert!(!clips.contains_key("a-oversized"));
+        assert!(clips.contains_key("short-wave"));
+        assert!(clips.contains_key("five-frames"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webp_and_png_fallback_and_magic_byte_decoding() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = unique_temp_dir("webp-fallback");
+        let _guard = TempDirGuard(dir.clone());
+        let keys_dir = dir.join("keys");
+        std::fs::create_dir_all(&keys_dir).expect("create keys dir");
+        let landmarks = Arc::new(LandmarkBook::default());
+
+        // (a) .webp 关键帧 + (b) 同片段内 .png 回退关键帧
+        let webp_frame =
+            image::RgbaImage::from_pixel(FRAME_SIZE as u32, FRAME_SIZE as u32, image::Rgba([40, 120, 200, 255]));
+        let png_frame =
+            image::RgbaImage::from_pixel(FRAME_SIZE as u32, FRAME_SIZE as u32, image::Rgba([210, 90, 50, 255]));
+        let frame0_webp = keys_dir.join("walk-00.webp");
+        let frame0_png_shadow = keys_dir.join("walk-00.png");
+        let frame1_png = keys_dir.join("walk-01.png");
+        webp_frame
+            .save_with_format(&frame0_webp, image::ImageFormat::WebP)
+            .expect("save walk-00.webp");
+        // 同 stem 同时存在 .webp 和 .png 时优先选中 .webp
+        png_frame
+            .save_with_format(&frame0_png_shadow, image::ImageFormat::Png)
+            .expect("save shadow walk-00.png");
+        png_frame
+            .save_with_format(&frame1_png, image::ImageFormat::Png)
+            .expect("save walk-01.png");
+
+        assert_eq!(resolve_key_image_path(&keys_dir, "walk-00"), frame0_webp);
+        assert_eq!(resolve_key_image_path(&keys_dir, "walk-01"), frame1_png);
+
+        let mixed_clip =
+            Jb6Atlas::load_key_clip(&keys_dir, "walk", 2, vec![100, 100], &landmarks)
+                .expect("load mixed webp/png clip");
+        let decoded0 = mixed_clip.decode_right(0, &landmarks);
+        let decoded1 = mixed_clip.decode_right(1, &landmarks);
+        assert_eq!(&decoded0.pixels[0..4], [40, 120, 200, 255].as_slice());
+        assert_eq!(&decoded1.pixels[0..4], [210, 90, 50, 255].as_slice());
+
+        // (c) 将 .webp 文件复制到 .png 文件名下仍可通过魔数嗅探正常解码
+        let disguised_frame_png = keys_dir.join("disguised-00.png");
+        std::fs::copy(&frame0_webp, &disguised_frame_png)
+            .expect("copy webp keyframe to .png filename");
+        let disguised_clip =
+            Jb6Atlas::load_key_clip(&keys_dir, "disguised", 1, vec![100], &landmarks)
+                .expect("load webp bytes saved with .png extension");
+        let decoded_disguised = disguised_clip.decode_right(0, &landmarks);
+        assert_eq!(
+            &decoded_disguised.pixels[0..4],
+            [40, 120, 200, 255].as_slice()
+        );
+
+        // props.webp / props.png / 复制为 .png 文件名的 WebP props 图集
+        let mut sheet = image::RgbaImage::from_pixel(128, 128, image::Rgba([0, 0, 0, 0]));
+        for y in 10..50 {
+            for x in 10..50 {
+                sheet.put_pixel(x, y, image::Rgba([200, 100, 90, 255]));
+                sheet.put_pixel(x + 64, y, image::Rgba([90, 200, 120, 255]));
+                sheet.put_pixel(x, y + 64, image::Rgba([80, 140, 220, 255]));
+            }
+        }
+        let props_webp = dir.join("props.webp");
+        let props_png = dir.join("props-legacy.png");
+        let props_disguised_png = dir.join("props.png");
+        sheet
+            .save_with_format(&props_webp, image::ImageFormat::WebP)
+            .expect("save props.webp");
+        sheet
+            .save_with_format(&props_png, image::ImageFormat::Png)
+            .expect("save props-legacy.png");
+        std::fs::copy(&props_webp, &props_disguised_png)
+            .expect("copy props.webp to props.png");
+
+        for path in [&props_webp, &props_png, &props_disguised_png] {
+            let props = Jb6Atlas::load_props(path).expect("load props sheet");
+            for prop in &props {
+                assert!(prop.hit(0.5, 0.5));
+            }
+        }
+
+        // water_bowl 独立道具与 edge-peek 精灵的 .webp / 魔数嗅探 .png 解码
+        let bowl_img = image::RgbaImage::from_pixel(64, 64, image::Rgba([120, 180, 240, 255]));
+        let bowl_webp = dir.join("water_bowl.webp");
+        let bowl_disguised_png = dir.join("water_bowl.png");
+        bowl_img
+            .save_with_format(&bowl_webp, image::ImageFormat::WebP)
+            .expect("save water_bowl.webp");
+        std::fs::copy(&bowl_webp, &bowl_disguised_png)
+            .expect("copy water_bowl.webp to water_bowl.png");
+        assert!(Jb6Atlas::load_single_prop(&bowl_webp).expect("load webp water_bowl").hit(0.5, 0.5));
+        assert!(Jb6Atlas::load_single_prop(&bowl_disguised_png)
+            .expect("load disguised png water_bowl")
+            .hit(0.5, 0.5));
+
+        let mut peek_img = image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 0]));
+        for y in 16..48 {
+            for x in 16..48 {
+                peek_img.put_pixel(x, y, image::Rgba([180, 140, 100, 255]));
+            }
+        }
+        let peek_webp = keys_dir.join("edge-peek-left.webp");
+        let peek_disguised_png = keys_dir.join("edge-peek-bottom.png");
+        peek_img
+            .save_with_format(&peek_webp, image::ImageFormat::WebP)
+            .expect("save edge-peek-left.webp");
+        std::fs::copy(&peek_webp, &peek_disguised_png)
+            .expect("copy edge-peek-left.webp to edge-peek-bottom.png");
+        assert_eq!(resolve_key_image_path(&keys_dir, "edge-peek-left"), peek_webp);
+        assert_eq!(
+            resolve_key_image_path(&keys_dir, "edge-peek-bottom"),
+            peek_disguised_png
+        );
+        assert!(EdgePeekSprite::load(&peek_webp)
+            .expect("load webp edge-peek")
+            .image
+            .hit(0.5, 0.5));
+        assert!(EdgePeekSprite::load(&peek_disguised_png)
+            .expect("load disguised png edge-peek")
+            .image
+            .hit(0.5, 0.5));
     }
 }

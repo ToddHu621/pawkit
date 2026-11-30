@@ -72,6 +72,15 @@ pub struct AssetPaths {
     pub office_json: Option<PathBuf>,
 }
 
+fn find_first_in_roots(roots: &[PathBuf], candidates: &[&str]) -> Option<PathBuf> {
+    roots.iter().find_map(|root| {
+        candidates
+            .iter()
+            .map(|rel| root.join(rel))
+            .find(|p| p.is_file())
+    })
+}
+
 impl AssetPaths {
     pub fn discover() -> Result<Self, String> {
         let mut roots: Vec<PathBuf> = Vec::new();
@@ -132,9 +141,9 @@ impl AssetPaths {
             let user_actions = config_dir().join("actions");
             user_actions.is_dir().then_some(user_actions)
         });
-        let props_png = find_file("props.png")
-            .ok_or_else(|| "未找到场景道具图 assets/props.png".to_string())?;
-        let water_bowl_png = find_file("water_bowl.png");
+        let props_png = find_first_in_roots(&roots, &["props.webp", "props.png"])
+            .ok_or_else(|| "未找到场景道具图 assets/props.webp / assets/props.png".to_string())?;
+        let water_bowl_png = find_first_in_roots(&roots, &["water_bowl.webp", "water_bowl.png"]);
         let landmarks_json = find_file("landmarks.json");
         let icon_ico = find_file("pawkit.ico")
             .or_else(|| find_file("peeko.ico"))
@@ -369,5 +378,63 @@ impl Personality {
             Personality::Aloof => "偏爱趴卧与独立小憩，偶尔慢眨眼巡视工位",
             Personality::Playful => "散步拨球与翻肚皮更活跃，活力满满陪加班",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn find_first_in_roots_prefers_webp_with_png_fallback() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "pawkit-core-asset-roots-{}-{nanos}",
+            std::process::id()
+        ));
+        let primary = base.join("primary");
+        let fallback = base.join("fallback");
+        std::fs::create_dir_all(&primary).expect("create primary dir");
+        std::fs::create_dir_all(&fallback).expect("create fallback dir");
+
+        // Fallback root only has props.png -> resolves props.png
+        std::fs::write(fallback.join("props.png"), b"png").expect("write fallback props.png");
+        let roots = vec![primary.clone(), fallback.clone()];
+        assert_eq!(
+            find_first_in_roots(&roots, &["props.webp", "props.png"]),
+            Some(fallback.join("props.png"))
+        );
+
+        // Same root has both props.png and props.webp -> prefers props.webp
+        std::fs::write(fallback.join("props.webp"), b"webp").expect("write fallback props.webp");
+        assert_eq!(
+            find_first_in_roots(&roots, &["props.webp", "props.png"]),
+            Some(fallback.join("props.webp"))
+        );
+
+        // Higher-priority root has legacy props.png -> respects root precedence
+        std::fs::write(primary.join("props.png"), b"png").expect("write primary props.png");
+        assert_eq!(
+            find_first_in_roots(&roots, &["props.webp", "props.png"]),
+            Some(primary.join("props.png"))
+        );
+
+        // water_bowl resolves webp first, then png
+        std::fs::write(primary.join("water_bowl.png"), b"png").expect("write water_bowl.png");
+        assert_eq!(
+            find_first_in_roots(&roots, &["water_bowl.webp", "water_bowl.png"]),
+            Some(primary.join("water_bowl.png"))
+        );
+        std::fs::write(primary.join("water_bowl.webp"), b"webp").expect("write water_bowl.webp");
+        assert_eq!(
+            find_first_in_roots(&roots, &["water_bowl.webp", "water_bowl.png"]),
+            Some(primary.join("water_bowl.webp"))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

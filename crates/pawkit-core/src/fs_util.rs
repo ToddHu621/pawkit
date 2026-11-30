@@ -17,6 +17,27 @@ fn atomic_temp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// 检测当前进程是否属于 `cargo test` 运行的测试二进制（单元/集成/文档测试），
+/// 防止未显式设置 `PEEKO_DATA_DIR` 的测试意外读写用户真实的 `%APPDATA%\Peeko` 数据。
+fn is_cargo_test_process() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    std::env::current_exe().ok().is_some_and(|exe| {
+        let in_deps = exe
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("deps"));
+        let in_target = exe.ancestors().any(|a| {
+            a.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+        });
+        in_deps && in_target
+    })
+}
+
 /// 沿用原安装的用户数据目录，升级时可直接读取记录与角色。默认 `%APPDATA%\Peeko`，支持 `PEEKO_DATA_DIR`（兼容 `JINBAO_DATA_DIR`）覆盖。
 pub fn config_dir() -> PathBuf {
     for key in ["PEEKO_DATA_DIR", "JINBAO_DATA_DIR"] {
@@ -25,6 +46,9 @@ pub fn config_dir() -> PathBuf {
                 return PathBuf::from(custom);
             }
         }
+    }
+    if is_cargo_test_process() {
+        return std::env::temp_dir().join(format!("pawkit-test-sandbox-{}", std::process::id()));
     }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return PathBuf::from(appdata).join("Peeko");
@@ -280,5 +304,19 @@ mod tests {
             resolve_claude_projects_dir_from(None, Some(&home)),
             Some(home.join(".claude").join("projects"))
         );
+    }
+
+    #[test]
+    fn config_dir_is_sandboxed_in_tests_when_env_unset() {
+        let dir = config_dir();
+        if std::env::var_os("PEEKO_DATA_DIR").is_none()
+            && std::env::var_os("JINBAO_DATA_DIR").is_none()
+        {
+            let norm = dir.to_string_lossy().to_ascii_lowercase();
+            assert!(
+                norm.contains("pawkit-test-sandbox-"),
+                "测试进程不得回退写入真实 APPDATA\\Peeko，实际路径为 {dir:?}"
+            );
+        }
     }
 }

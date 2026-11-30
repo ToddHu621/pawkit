@@ -537,7 +537,7 @@ fn run_plugin_once_with_cancel(
 enum HostCommand {
     Reload,
     SyncState {
-        disabled: BTreeSet<String>,
+        enabled: BTreeSet<String>,
         configs: BTreeMap<String, serde_json::Value>,
     },
     DispatchAction {
@@ -599,18 +599,18 @@ struct WorkerState {
     search_roots: Vec<PathBuf>,
     plugins: Vec<ManagedPlugin>,
     load_errors: Vec<(String, String)>,
-    disabled: BTreeSet<String>,
+    enabled: BTreeSet<String>,
     configs: BTreeMap<String, serde_json::Value>,
     notice_dedup: NoticeDedupRing,
 }
 
 impl WorkerState {
-    fn new(search_roots: Vec<PathBuf>) -> Self {
+    fn new(search_roots: Vec<PathBuf>, initial_enabled: BTreeSet<String>) -> Self {
         Self {
             search_roots,
             plugins: Vec::new(),
             load_errors: Vec::new(),
-            disabled: BTreeSet::new(),
+            enabled: initial_enabled,
             configs: BTreeMap::new(),
             notice_dedup: NoticeDedupRing::new(),
         }
@@ -623,11 +623,11 @@ impl WorkerState {
 
         let mut next_plugins = Vec::with_capacity(discovered.len());
         for item in discovered {
-            let enabled = !self.disabled.contains(&item.manifest.id);
+            let enabled = self.enabled.contains(&item.manifest.id);
             let (state, status_text, next_poll_at) = if enabled {
                 (PluginRunState::Active, "运行中".into(), Some(now))
             } else {
-                (PluginRunState::Disabled, "已停用".into(), None)
+                (PluginRunState::Disabled, "未启用".into(), None)
             };
             next_plugins.push(ManagedPlugin {
                 discovered: item,
@@ -644,22 +644,22 @@ impl WorkerState {
 
     fn sync_state(
         &mut self,
-        disabled: BTreeSet<String>,
+        enabled: BTreeSet<String>,
         configs: BTreeMap<String, serde_json::Value>,
         now: Instant,
     ) {
         let prev_configs = std::mem::replace(&mut self.configs, configs);
-        self.disabled = disabled;
+        self.enabled = enabled;
 
         for plugin in &mut self.plugins {
             let id = &plugin.discovered.manifest.id;
-            let should_enable = !self.disabled.contains(id);
+            let should_enable = self.enabled.contains(id);
             let was_disabled = plugin.state == PluginRunState::Disabled;
             let config_changed = prev_configs.get(id) != self.configs.get(id);
 
             if !should_enable {
                 plugin.state = PluginRunState::Disabled;
-                plugin.status_text = "已停用".into();
+                plugin.status_text = "未启用".into();
                 plugin.cached_panel = None;
                 plugin.cached_capsule = None;
                 plugin.next_poll_at = None;
@@ -682,11 +682,11 @@ impl WorkerState {
 
         for entry in &self.plugins {
             let meta = entry.discovered.manifest.to_plugin_meta();
-            let enabled = !self.disabled.contains(&meta.id);
+            let enabled = self.enabled.contains(&meta.id);
             let (state, status_text) = if enabled {
                 (entry.state, entry.status_text.clone())
             } else {
-                (PluginRunState::Disabled, "已停用".into())
+                (PluginRunState::Disabled, "未启用".into())
             };
 
             if enabled {
@@ -722,7 +722,7 @@ impl WorkerState {
     fn next_due_plugin_index(&self, now: Instant) -> Option<usize> {
         let mut best: Option<(usize, Instant)> = None;
         for (idx, plugin) in self.plugins.iter().enumerate() {
-            if self.disabled.contains(&plugin.discovered.manifest.id) {
+            if !self.enabled.contains(&plugin.discovered.manifest.id) {
                 continue;
             }
             if let Some(at) = plugin.next_poll_at {
@@ -737,7 +737,7 @@ impl WorkerState {
     fn next_wait_duration(&self, now: Instant) -> Duration {
         let mut earliest: Option<Instant> = None;
         for plugin in &self.plugins {
-            if self.disabled.contains(&plugin.discovered.manifest.id) {
+            if !self.enabled.contains(&plugin.discovered.manifest.id) {
                 continue;
             }
             if let Some(at) = plugin.next_poll_at {
@@ -822,7 +822,11 @@ impl WorkerState {
         idx: usize,
         shutdown: &AtomicBool,
     ) -> Option<(String, PluginTickOutput)> {
-        if shutdown.load(Ordering::Acquire) {
+        if shutdown.load(Ordering::Acquire)
+            || !self
+                .enabled
+                .contains(&self.plugins[idx].discovered.manifest.id)
+        {
             return None;
         }
         if pawkit_core::runtime::GUARD.tripped() {
@@ -864,7 +868,7 @@ impl WorkerState {
         payload: Option<String>,
         shutdown: &AtomicBool,
     ) -> Option<(String, PluginTickOutput)> {
-        if shutdown.load(Ordering::Acquire) || self.disabled.contains(plugin_id) {
+        if shutdown.load(Ordering::Acquire) || !self.enabled.contains(plugin_id) {
             return None;
         }
         let idx = self
@@ -951,18 +955,31 @@ impl Drop for WorkerDoneGuard {
     }
 }
 
-/// 非阻塞后台外部插件协调宿主：按需启动单工作线程，支持热重载、状态同步、动作派发与零空转休眠。
+/// 非阻塞后台外部插件协调宿主：按需启动单工作线程，支持热重载、显式白名单状态同步、动作派发与零空转休眠。
 pub struct ExternalPluginHost {
     tx: Sender<HostCommand>,
     shared: Arc<SharedHostState>,
     shutdown: Arc<AtomicBool>,
     worker_done: Arc<(Mutex<bool>, Condvar)>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    last_synced: Mutex<(BTreeSet<String>, BTreeMap<String, serde_json::Value>)>,
 }
 
 impl ExternalPluginHost {
-    /// 启动后台外部插件宿主。仅在调用本方法后才会创建工作线程并扫描 `search_roots`。
+    /// 启动后台外部插件宿主（默认启用白名单为空：新发现的外部插件保持未启用，零子进程执行）。
+    /// 仅在调用本方法后才会创建工作线程并扫描 `search_roots`。
     pub fn start(search_roots: Vec<PathBuf>, on_event: impl Fn() + Send + 'static) -> Self {
+        Self::start_with_enabled(search_roots, BTreeSet::new(), on_event)
+    }
+
+    /// 以持久化显式启用白名单 `initial_enabled` 启动后台外部插件宿主：
+    /// - 在工作线程首次 `reload_manifests` 前即固定白名单，避免启动竞态窗口；
+    /// - 仅白名单内的外部插件会进入轮询，其余插件保持 `Disabled` 且零子进程执行。
+    pub fn start_with_enabled(
+        search_roots: Vec<PathBuf>,
+        initial_enabled: BTreeSet<String>,
+        on_event: impl Fn() + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel::<HostCommand>();
         let shared = Arc::new(SharedHostState {
             snapshot: Mutex::new(ExternalPluginsSnapshot::default()),
@@ -973,6 +990,7 @@ impl ExternalPluginHost {
         let worker_shared = Arc::clone(&shared);
         let worker_shutdown = Arc::clone(&shutdown);
         let worker_done_bg = Arc::clone(&worker_done);
+        let last_synced = Mutex::new((initial_enabled.clone(), BTreeMap::new()));
 
         let handle = std::thread::Builder::new()
             .name("pawkit-ext-host".into())
@@ -983,7 +1001,7 @@ impl ExternalPluginHost {
                 if worker_shutdown.load(Ordering::Acquire) {
                     return;
                 }
-                let mut state = WorkerState::new(search_roots);
+                let mut state = WorkerState::new(search_roots, initial_enabled);
                 state.reload_manifests(Instant::now());
 
                 // 先处理启动瞬间可能已排队的同步/停用/退出指令，避免无效轮询
@@ -1077,6 +1095,7 @@ impl ExternalPluginHost {
             shutdown,
             worker_done,
             worker: Mutex::new(handle),
+            last_synced,
         }
     }
 
@@ -1084,14 +1103,42 @@ impl ExternalPluginHost {
         let _ = self.tx.send(HostCommand::Reload);
     }
 
+    /// 同步外部插件显式启用白名单（`enabled`）与配置映射；仅白名单内的插件允许启动子进程执行。
     pub fn sync_state(
         &self,
-        disabled: BTreeSet<String>,
+        enabled: BTreeSet<String>,
         configs: BTreeMap<String, serde_json::Value>,
     ) {
+        {
+            let mut last = self.last_synced.lock().unwrap_or_else(|e| e.into_inner());
+            *last = (enabled.clone(), configs.clone());
+        }
         let _ = self
             .tx
-            .send(HostCommand::SyncState { disabled, configs });
+            .send(HostCommand::SyncState { enabled, configs });
+    }
+
+    /// 仅当显式启用白名单或插件配置发生变化时才向后台线程发送同步指令（无变化时零分配/零通信）。
+    pub fn sync_state_if_changed(
+        &self,
+        enabled: &BTreeSet<String>,
+        configs: &BTreeMap<String, serde_json::Value>,
+    ) -> bool {
+        let payload = {
+            let mut last = self.last_synced.lock().unwrap_or_else(|e| e.into_inner());
+            if last.0 == *enabled && last.1 == *configs {
+                return false;
+            }
+            let next_enabled = enabled.clone();
+            let next_configs = configs.clone();
+            *last = (next_enabled.clone(), next_configs.clone());
+            (next_enabled, next_configs)
+        };
+        let _ = self.tx.send(HostCommand::SyncState {
+            enabled: payload.0,
+            configs: payload.1,
+        });
+        true
     }
 
     pub fn dispatch_action(&self, plugin_id: String, action_id: String, payload: Option<String>) {
@@ -1164,8 +1211,8 @@ fn handle_command(
             publish_changes(shared, state, None, on_event);
             false
         }
-        HostCommand::SyncState { disabled, configs } => {
-            state.sync_state(disabled, configs, Instant::now());
+        HostCommand::SyncState { enabled, configs } => {
+            state.sync_state(enabled, configs, Instant::now());
             publish_changes(shared, state, None, on_event);
             false
         }
@@ -1432,9 +1479,11 @@ mod tests {
         .unwrap();
 
         let (ev_tx, ev_rx) = mpsc::channel::<()>();
-        let host = ExternalPluginHost::start(vec![root.clone()], move || {
-            let _ = ev_tx.send(());
-        });
+        let initial_enabled: BTreeSet<String> = ["hello_ext".to_string()].into_iter().collect();
+        let host =
+            ExternalPluginHost::start_with_enabled(vec![root.clone()], initial_enabled, move || {
+                let _ = ev_tx.send(());
+            });
 
         // 等待首次轮询完成并产出面板与胶囊
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1488,9 +1537,8 @@ mod tests {
         );
         assert_eq!(act_events[0].1.pet_signals, vec![PetSignal::Celebrate]);
 
-        // 停用同步：应清除活跃面板与胶囊并切换状态为 Disabled
-        let disabled: BTreeSet<String> = ["hello_ext".to_string()].into_iter().collect();
-        host.sync_state(disabled, BTreeMap::new());
+        // 停用同步（传入空启用白名单）：应清除活跃面板与胶囊并切换状态为 Disabled
+        host.sync_state(BTreeSet::new(), BTreeMap::new());
         let dis_deadline = Instant::now() + Duration::from_secs(3);
         loop {
             let snap = host.snapshot();
@@ -1586,6 +1634,23 @@ mod tests {
 
         host.reload();
 
+        // 新发现的外部插件默认必须处于 Disabled 状态，不会自动执行
+        let discover_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = host.snapshot();
+            if snap.plugins.first().is_some_and(|p| {
+                p.meta.id == "late_plugin" && !p.enabled && p.state == PluginRunState::Disabled
+            }) {
+                break;
+            }
+            assert!(Instant::now() < discover_deadline, "热加载后未在预期时间内发现新插件");
+            let _ = ev_rx.recv_timeout(Duration::from_millis(200));
+        }
+
+        // 显式加入启用白名单后立即执行轮询
+        let enabled: BTreeSet<String> = ["late_plugin".to_string()].into_iter().collect();
+        host.sync_state(enabled, BTreeMap::new());
+
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let snap = host.snapshot();
@@ -1596,7 +1661,7 @@ mod tests {
             {
                 break;
             }
-            assert!(Instant::now() < deadline, "热加载后未在预期时间内完成轮询");
+            assert!(Instant::now() < deadline, "显式启用热加载插件后未在预期时间内完成轮询");
             let _ = ev_rx.recv_timeout(Duration::from_millis(200));
         }
 
@@ -1693,7 +1758,7 @@ mod tests {
             snapshot: Mutex::new(ExternalPluginsSnapshot::default()),
             pending_events: Mutex::new(VecDeque::new()),
         };
-        let state = WorkerState::new(Vec::new());
+        let state = WorkerState::new(Vec::new(), BTreeSet::new());
         for i in 0..200 {
             let ev = (
                 format!("p{i}"),
@@ -1732,7 +1797,8 @@ mod tests {
         )
         .unwrap();
 
-        let host = ExternalPluginHost::start(vec![root.clone()], || {});
+        let enabled: BTreeSet<String> = ["slow_shutdown".to_string()].into_iter().collect();
+        let host = ExternalPluginHost::start_with_enabled(vec![root.clone()], enabled, || {});
         // 留出时间让后台线程启动子进程
         std::thread::sleep(Duration::from_millis(250));
         let start = Instant::now();
@@ -1742,6 +1808,146 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "shutdown 不应等待 15s 插件超时，实际耗时：{elapsed:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_plugin_opt_in_allowlist_blocks_execution_until_explicit_enable_and_persists_across_restart()
+    {
+        let root = unique_temp_dir("host-opt-in");
+        let plugin_dir = root.join("optin_probe");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+
+        let win_script = "@echo off\r\necho tick>>runs.log\r\necho {\"status_text\":\"executed\",\"capsule\":{\"text\":\"OK\",\"tone\":\"sage\"}}\r\n";
+        let unix_script = "#!/bin/sh\necho tick >> runs.log\necho '{\"status_text\":\"executed\",\"capsule\":{\"text\":\"OK\",\"tone\":\"sage\"}}'\n";
+        let entry = write_test_script(&plugin_dir, "probe", win_script, unix_script);
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "id": "optin_probe",
+                "name": "显式授权探针",
+                "entry": entry,
+                "poll_secs": 3600,
+                "timeout_ms": 4000,
+                "has_panel": false,
+                "has_capsule": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let runs_log = plugin_dir.join("runs.log");
+        let run_count = || -> usize {
+            std::fs::read_to_string(&runs_log).map_or(0, |s| s.lines().count())
+        };
+
+        // 1) 空默认白名单首次发现：插件保持 Disabled 且 0 次子进程执行
+        let (ev_tx, ev_rx) = mpsc::channel::<()>();
+        let host = ExternalPluginHost::start(vec![root.clone()], move || {
+            let _ = ev_tx.send(());
+        });
+        let discover_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = host.snapshot();
+            if let Some(p) = snap.plugins.first() {
+                assert_eq!(p.meta.id, "optin_probe");
+                assert!(!p.meta.default_enabled);
+                assert!(!p.enabled);
+                assert_eq!(p.state, PluginRunState::Disabled);
+                assert_eq!(p.status_text, "未启用");
+                assert!(snap.capsules.is_empty());
+                break;
+            }
+            assert!(Instant::now() < discover_deadline, "等待首次发现外部插件超时");
+            let _ = ev_rx.recv_timeout(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(run_count(), 0, "首次发现未授权外部插件时严禁执行子进程");
+
+        // 2) 重新扫描与未启用状态下的动作派发仍必须保持 0 次执行
+        host.reload();
+        host.dispatch_action("optin_probe".into(), "ping".into(), None);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(run_count(), 0, "重新扫描或未授权动作派发均不得触发子进程执行");
+        assert_eq!(host.snapshot().plugins[0].state, PluginRunState::Disabled);
+
+        // 3) 显式加入白名单：立即转为 Active 并执行 1 次轮询
+        let allowlist: BTreeSet<String> = ["optin_probe".to_string()].into_iter().collect();
+        host.sync_state(allowlist.clone(), BTreeMap::new());
+        let exec_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = host.snapshot();
+            if snap.plugins.first().is_some_and(|p| {
+                p.enabled && p.state == PluginRunState::Active && p.status_text == "executed"
+            }) {
+                assert_eq!(snap.capsules.len(), 1);
+                break;
+            }
+            assert!(Instant::now() < exec_deadline, "显式启用后等待外部插件执行超时");
+            let _ = ev_rx.recv_timeout(Duration::from_millis(100));
+        }
+        assert_eq!(run_count(), 1, "显式启用后应正好执行 1 次子进程");
+
+        // 4) 移出白名单停用并重启为空白名单宿主：不再产生任何新执行
+        host.sync_state(BTreeSet::new(), BTreeMap::new());
+        let dis_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = host.snapshot();
+            if snap
+                .plugins
+                .first()
+                .is_some_and(|p| !p.enabled && p.state == PluginRunState::Disabled)
+            {
+                assert!(snap.capsules.is_empty());
+                break;
+            }
+            assert!(Instant::now() < dis_deadline, "等待外部插件停用超时");
+            let _ = ev_rx.recv_timeout(Duration::from_millis(100));
+        }
+        host.shutdown();
+
+        let (ev_tx2, ev_rx2) = mpsc::channel::<()>();
+        let host2 = ExternalPluginHost::start(vec![root.clone()], move || {
+            let _ = ev_tx2.send(());
+        });
+        let rediscover_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = host2.snapshot();
+            if snap
+                .plugins
+                .first()
+                .is_some_and(|p| !p.enabled && p.state == PluginRunState::Disabled)
+            {
+                break;
+            }
+            assert!(Instant::now() < rediscover_deadline, "重启空白名单宿主等待发现超时");
+            let _ = ev_rx2.recv_timeout(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(run_count(), 1, "停用后以空白名单重启宿主严禁再次执行子进程");
+        host2.shutdown();
+
+        // 5) 携带持久化白名单重启宿主：已授权插件自动恢复运行
+        let (ev_tx3, ev_rx3) = mpsc::channel::<()>();
+        let host3 =
+            ExternalPluginHost::start_with_enabled(vec![root.clone()], allowlist, move || {
+                let _ = ev_tx3.send(());
+            });
+        let resume_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = host3.snapshot();
+            if snap.plugins.first().is_some_and(|p| {
+                p.enabled && p.state == PluginRunState::Active && p.status_text == "executed"
+            }) {
+                assert_eq!(snap.capsules.len(), 1);
+                break;
+            }
+            assert!(Instant::now() < resume_deadline, "携带持久化白名单重启应自动恢复插件运行");
+            let _ = ev_rx3.recv_timeout(Duration::from_millis(100));
+        }
+        assert_eq!(run_count(), 2, "携带持久化白名单重启应自动执行 1 次轮询（累计 2 次）");
+        host3.shutdown();
 
         let _ = std::fs::remove_dir_all(&root);
     }
