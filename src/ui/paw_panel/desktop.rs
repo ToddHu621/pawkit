@@ -964,9 +964,11 @@ impl PawPanelState {
                     && !self.reminders_page_open
                     && self.active_plugin_id.is_none()
                     && self.active_tab == PawTab::AiQuota
-                    && self.effective_ai_subtab(body.settings) == AiSubTab::Quota
                 {
-                    self.acknowledge_active_ai_low_quota(body.settings);
+                    match self.effective_ai_subtab(body.settings) {
+                        AiSubTab::Quota => self.acknowledge_active_ai_low_quota(body.settings),
+                        AiSubTab::Sessions => self.acknowledge_completed_ai_sessions(),
+                    }
                 }
                 let natural_body_h = if plugin_page || stock_page {
                     if stock_page {

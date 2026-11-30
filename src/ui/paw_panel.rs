@@ -425,6 +425,7 @@ pub struct PawPanelState {
     top_last_visibility: Option<PawVisibility>,
     pub ai_quota_snapshot: Option<crate::assist::ai_quota::AiQuotaStateSnapshot>,
     ai_low_quota_acked: std::collections::HashMap<String, Option<i64>>,
+    ai_session_completed_acked: std::collections::HashMap<String, i64>,
     pub(crate) ai_refresh_feedback_until: Option<Instant>,
     pub ai_sessions_snapshot: Option<std::sync::Arc<crate::assist::ai_sessions::AgentSessionSnapshot>>,
     pub ai_subtab: AiSubTab,
@@ -563,6 +564,7 @@ impl Default for PawPanelState {
             top_last_visibility: None,
             ai_quota_snapshot: None,
             ai_low_quota_acked: std::collections::HashMap::new(),
+            ai_session_completed_acked: std::collections::HashMap::new(),
             ai_refresh_feedback_until: None,
             ai_sessions_snapshot: None,
             ai_subtab: AiSubTab::default(),
@@ -932,15 +934,48 @@ impl PawPanelState {
         snap: Option<std::sync::Arc<crate::assist::ai_sessions::AgentSessionSnapshot>>,
     ) {
         self.ai_sessions_snapshot = snap;
+        self.prune_ai_session_completed_acks();
     }
 
     pub fn set_ai_session_jump_feedback(&mut self, thread_id: String, message: String) {
         self.ai_session_jump_feedback = Some((thread_id, message, Instant::now()));
     }
 
+    pub(crate) fn acknowledge_completed_ai_sessions(&mut self) {
+        let Some(snap) = self.ai_sessions_snapshot.as_ref() else {
+            return;
+        };
+        for session in &snap.sessions {
+            if session.phase == crate::assist::ai_sessions::SessionPhase::Completed {
+                let id = session.key.canonical_id();
+                self.ai_session_completed_acked
+                    .entry(id)
+                    .and_modify(|ts| *ts = (*ts).max(session.updated_at_ts))
+                    .or_insert(session.updated_at_ts);
+            }
+        }
+    }
+
+    pub(crate) fn prune_ai_session_completed_acks(&mut self) {
+        let Some(snap) = self.ai_sessions_snapshot.as_ref() else {
+            self.ai_session_completed_acked.clear();
+            return;
+        };
+        self.ai_session_completed_acked
+            .retain(|id, _| snap.sessions.iter().any(|s| s.key.canonical_id() == *id));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_ai_session_completed_acked(&self, canonical_id: &str, updated_ts: i64) -> bool {
+        self.ai_session_completed_acked
+            .get(canonical_id)
+            .is_some_and(|&seen_ts| seen_ts >= updated_ts)
+    }
+
     pub fn open_ai_sessions_tab(&mut self) {
         self.ai_subtab = AiSubTab::Sessions;
         self.ai_subtab_user_chosen = true;
+        self.acknowledge_completed_ai_sessions();
         self.open_with_tab(Some(PawTab::AiQuota), PawTab::AiQuota);
     }
 

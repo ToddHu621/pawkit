@@ -367,7 +367,7 @@ impl PawPanelState {
                 &skin,
                 s,
                 "AI 会话追踪尚未开启",
-                "开启后自动追踪本机 Codex 多会话进度与完成提醒",
+                "开启后自动追踪本机 Codex / Claude Code 多会话进度与完成提醒",
                 ("去开启", EmptyAction::OpenSettings),
                 None,
                 close_now,
@@ -415,7 +415,7 @@ impl PawPanelState {
                     &skin,
                     s,
                     "暂无活跃 AI 会话",
-                    "在 Codex 发起任务后，这里会实时同步进度并支持一键回到现场",
+                    "在 Codex 或 Claude Code 发起任务后，这里会实时同步进度并支持一键回到现场",
                     ("刷新", EmptyAction::Refresh),
                     None,
                     close_now,
@@ -783,14 +783,42 @@ fn render_session_row(
     }
     right_cursor = badge_rect.left() - 5.0 * s;
 
-    // 3. 左侧阶段圆点 + 单行标题 + 柔和行内元信息
-    let dot_r = 3.0 * s;
-    let dot_center = Pos2::new(row_rect.left() + 8.0 * s + dot_r, line_cy);
+    // 3. 左侧阶段圆点 + 品牌小图标 + 单行标题 + 柔和行内元信息
+    let dot_r = 2.6 * s;
+    let dot_center = Pos2::new(row_rect.left() + 7.5 * s + dot_r, line_cy);
+    let logo_sz = 11.2 * s;
+    let logo_center = Pos2::new(dot_center.x + dot_r + 4.5 * s + logo_sz * 0.5, line_cy);
     if ui.is_rect_visible(row_rect) {
         ui.painter().circle_filled(dot_center, dot_r, dot_col);
+        let mapped_provider = match session.key.provider {
+            crate::assist::ai_sessions::AgentProvider::Codex => {
+                Some(crate::assist::AiProvider::Codex)
+            }
+            crate::assist::ai_sessions::AgentProvider::ClaudeCode => {
+                Some(crate::assist::AiProvider::Claude)
+            }
+            crate::assist::ai_sessions::AgentProvider::CursorAgent => {
+                Some(crate::assist::AiProvider::CursorGrok)
+            }
+            crate::assist::ai_sessions::AgentProvider::Custom => None,
+        };
+        let logo_drawn = mapped_provider.is_some_and(|prov| {
+            super::ai_quota_tab::paint_pixel_snapped_logo_tinted(
+                ui.painter(),
+                ui.ctx(),
+                logo_center,
+                logo_sz,
+                prov,
+                skin.text_secondary,
+                1.0,
+            )
+        });
+        if !logo_drawn {
+            paint_sparkle_4pt(ui.painter(), logo_center, 4.0 * s, dot_col);
+        }
     }
 
-    let text_left = dot_center.x + dot_r + 5.5 * s;
+    let text_left = logo_center.x + logo_sz * 0.5 + 4.5 * s;
     let text_avail = (right_cursor - text_left).max(24.0 * s);
     let title_str = if !session.title.trim().is_empty() {
         session.title.trim()
