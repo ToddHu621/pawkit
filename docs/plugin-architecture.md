@@ -13,8 +13,8 @@ flowchart TB
     Pet["桌宠独立动画/行为引擎 (crates/pawkit-pet)<br/>五枢纽姿态状态机 · JB6 关键帧图集 · 触碰微形变 · 舞台评估器"]
     Ext["外部扩展运行时 (crates/pawkit-ext)<br/>插件扫描 · JSON IPC 沙箱执行 · 主题包扫描与色板映射"]
     Builtin["轨道一：10 个内置独立插件 Crate (plugins/*)<br/>ai-quota · ai-sessions · bluetooth · calendar · lyrics · mail-otp · messenger · safe-clipboard · stock-watch · weather"]
-    External["轨道二：外部进程插件<br/>%APPDATA%\Peeko\plugins\<id>\"]
-    Themes["外部主题包<br/>%APPDATA%\Peeko\themes\*.pawtheme.json"]
+    External["轨道二：外部进程插件<br/>%APPDATA%\Pawkit\plugins\<id>\"]
+    Themes["外部主题包<br/>%APPDATA%\Pawkit\themes\*.pawtheme.json"]
 
     Host --> Core
     Host --> Pet
@@ -33,7 +33,7 @@ flowchart TB
 | --- | --- | --- |
 | **微内核 SDK** | `crates/pawkit-core` | 定义 `PawkitPlugin` Trait、`PluginRegistry` 生命周期调度器、声明式 `WidgetTree` / `WidgetNode` / `CapsuleSummary`、`PawThemePack` 清单校验、桌宠共享基础类型 `pet_types`、进程级并发通道 `Lane`（如 `PLUGIN_SCAN`、`PLUGIN_IPC`、`THEME_SCAN`）、原子落盘 `fs_util`、系统代理回退 `net` 与媒体 DTO `media` |
 | **桌宠独立引擎** | `crates/pawkit-pet` | 纯 Rust 桌宠行为状态机 `behavior`、窗沿攀爬/趴窗 `window_perch`、百宝袋追玩 `bag_chase`、画格图集解码 `jb6_book`、特征点 `landmarks`、办公道具 `office`、抚摸互动 `petting` 与触碰形变 `touch_deform`，与宿主窗口/UI 零耦合 |
-| **外部扩展运行时** | `crates/pawkit-ext` | 扫描 `%APPDATA%\Peeko\plugins\` 与 `%APPDATA%\Peeko\themes\`；通过 `PawkitPlugin` 适配器托管外部可执行程序，执行 Win32 Job Object 隔离、超时熔断与单行 JSON 协议编解码；校验并加载 `.pawtheme.json` 主题包 |
+| **外部扩展运行时** | `crates/pawkit-ext` | 扫描 `%APPDATA%\Pawkit\plugins\` 与 `%APPDATA%\Pawkit\themes\`；通过 `PawkitPlugin` 适配器托管外部可执行程序，执行 Win32 Job Object 隔离、超时熔断与单行 JSON 协议编解码；校验并加载 `.pawtheme.json` 主题包 |
 | **内置独立插件（10 个 Crate）** | `plugins/*` | 10 个独立领域 Rust Crate，仅依赖 `pawkit-core` 与各自必需协议库，零 UI 耦合、可独立运行单元测试 |
 | **宿主门面** | `apps/desktop/src/`（含 `assist/`） | 装配桌宠引擎、23 项内置插件（17 项核心能力 + 6 款百宝袋独立小工具插件）与外部扩展，把 `PluginRegistrySnapshot` 零锁渲染到模块化百宝袋面板与桌面胶囊，并消费 `NoticeRequest` 与 `PetSignal` 驱动桌宠反馈 |
 
@@ -59,7 +59,7 @@ flowchart TB
 | `plugins/stock-watch` | A 股（沪/深）与三大指数自选行情、持仓盈亏及分时/K 线面板（默认关闭按需启用；港股/美股为后续规划市场） | `info` |
 | `plugins/weather` | 双城实时天气、日出日落天象与空气质量监测 | `info` |
 
-> 用户数据根目录默认位于 `%APPDATA%\Peeko`（升级时沿用既有数据），可通过环境变量 `PEEKO_DATA_DIR`（兼容 `JINBAO_DATA_DIR`）覆盖。
+> 用户数据根目录默认位于 `%APPDATA%\Pawkit`（老版本 `%APPDATA%\Peeko` 升级时自动无感迁移），可通过环境变量 `PAWKIT_DATA_DIR`（向下兼容 `PEEKO_DATA_DIR` / `JINBAO_DATA_DIR`）覆盖。
 
 ---
 
@@ -211,7 +211,7 @@ impl PawkitPlugin for DemoPlugin {
 将插件目录放置到：
 
 ```text
-%APPDATA%\Peeko\plugins\<plugin-id>\
+%APPDATA%\Pawkit\plugins\<plugin-id>\
 ├── plugin.json    # 必需：插件清单
 └── run.ps1        # 入口脚本或可执行文件（由 plugin.json 的 entry/args 指定）
 ```
@@ -352,7 +352,7 @@ Pawkit 支持通过纯声明式 JSON 文件扩展百宝袋与桌面胶囊的视�
 将主题包文件放到：
 
 ```text
-%APPDATA%\Peeko\themes\<id>.pawtheme.json
+%APPDATA%\Pawkit\themes\<id>.pawtheme.json
 ```
 
 > 官方暗色暖琥珀主题示例见 [samples/themes/midnight-amber.pawtheme.json](../samples/themes/midnight-amber.pawtheme.json)。

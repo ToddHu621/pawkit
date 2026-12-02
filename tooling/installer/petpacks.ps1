@@ -9,7 +9,7 @@ $pawkitDownloadablePetPackFolders = [ordered]@{
     'shiba-light-tan.petpack' = '柴犬角色包'
 }
 
-# 历史版本曾随包分发过的角色包目录名，用于卸载旧版安装目录时彻底清理（不影响 %APPDATA%\Peeko\petpacks）。
+# 历史版本曾随包分发过的角色包目录名，用于卸载旧版安装目录时彻底清理（不影响 %APPDATA%\Pawkit\petpacks）。
 $pawkitLegacyBundledPetPackFolders = @(
     'orange-tabby-real-walk.petpack'
     'siamese-seal-point.petpack'

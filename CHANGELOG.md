@@ -7,6 +7,19 @@
 
 ---
 
+## [v0.2.1] - 2026-12-02
+
+### 数据目录与凭据库品牌统一（平滑无感迁移）
+- **用户数据目录迁移至 `%APPDATA%\Pawkit`**：
+  - 全新安装统一使用 `%APPDATA%\Pawkit`（同时支持 `PAWKIT_DATA_DIR` 环境变量，向下兼容 `PEEKO_DATA_DIR` / `JINBAO_DATA_DIR`）；
+  - 老版本（`%APPDATA%\Peeko`）用户升级首次启动时自动原子迁移历史配置、待办、工具箱、外部插件、主题包与已下载角色包至 `%APPDATA%\Pawkit`（遇目录占用时自动安全拷贝切换，异常回退旧目录，确保零数据丢失）；
+  - 自动重映射 `settings.json` 中历史指向 `%APPDATA%\Peeko` 的 `active_petpack_dir`、本地歌词目录与本地日历路径，确保角色与配置零断链。
+- **Windows 凭据管理器命名空间统一为 `Pawkit.*`**：
+  - 邮箱验证码、AI 额度与 CalDAV 日历凭据服务名统一升级为 `Pawkit.Mail` / `Pawkit.AiQuota` / `Pawkit.Calendar`；
+  - 首次读取时自动兼容历史 `Peeko.Mail` / `Peeko.AiQuota` / `Peeko.Calendar` 并静默回写至新服务名，老用户无需重新填写授权码或 API Key。
+
+---
+
 ## [v0.2.0] - 2026-12-02
 
 ### 新增功能

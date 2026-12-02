@@ -2,7 +2,7 @@
 //! - `PROPFIND` 自动发现 `current-user-principal` → `calendar-home-set` → 支持 `VEVENT` 的日历集合；
 //! - `REPORT calendar-query` 拉取 `[now - 7d, now + 60d]` 窗口日程，必要时自动回退 `calendar-multiget`；
 //! - 复用 `parse_ics_events(..., CalendarSource::CalDav)` 解析 VEVENT 并展开重复日程；
-//! - 严禁落盘密码：账号配置仅保存至 `%APPDATA%\Peeko\calendar-caldav.json`，密码仅进 Windows 凭据管理器（`Peeko.Calendar`）。
+//! - 严禁落盘密码：账号配置仅保存至 `%APPDATA%\Pawkit\calendar-caldav.json`，密码仅进 Windows 凭据管理器（`Pawkit.Calendar`，自动兼容读取旧版 `Peeko.Calendar`）。
 
 use crate::{parse_ics_events, CalendarEvent, CalendarSource};
 use base64::Engine as _;
@@ -14,7 +14,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub const CREDENTIAL_SERVICE: &str = "Peeko.Calendar";
+pub const CREDENTIAL_SERVICE: &str = "Pawkit.Calendar";
+pub const LEGACY_CREDENTIAL_SERVICE: &str = "Peeko.Calendar";
 
 const DAV_NS: &str = "DAV:";
 const CALDAV_NS: &str = "urn:ietf:params:xml:ns:caldav";
@@ -190,7 +191,7 @@ pub fn is_configured_and_enabled() -> bool {
 // ==================== Windows 凭据管理器 ====================
 
 pub mod secrets {
-    use super::{CalDavProvider, CREDENTIAL_SERVICE};
+    use super::{CalDavProvider, CREDENTIAL_SERVICE, LEGACY_CREDENTIAL_SERVICE};
 
     /// 将 CalDAV 服务器地址规范化为 `<scheme>://<host>:<port>` 范围键，用于按服务器严格隔离凭据。
     pub fn normalize_endpoint_scope(provider: CalDavProvider, server_url: &str) -> String {
@@ -296,7 +297,16 @@ pub mod secrets {
             .map_err(|e| format!("Windows 凭据管理器不可用：{e}"))?;
         entry
             .set_password(password)
-            .map_err(|e| format!("保存日历密码到凭据管理器失败：{e}"))
+            .map_err(|e| format!("保存日历密码到凭据管理器失败：{e}"))?;
+        if let Ok(old) = keyring::Entry::new(LEGACY_CREDENTIAL_SERVICE, &key) {
+            let _ = old.delete_credential();
+        }
+        if let Some(legacy_key) = legacy_credential_key(provider, server_url, username) {
+            if let Ok(old) = keyring::Entry::new(LEGACY_CREDENTIAL_SERVICE, &legacy_key) {
+                let _ = old.delete_credential();
+            }
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -319,10 +329,22 @@ pub mod secrets {
                 return Ok(password);
             }
         }
-        if let Some(legacy_key) = legacy_credential_key(provider, server_url, username) {
-            if let Ok(legacy_entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &legacy_key) {
+        let legacy_key = legacy_credential_key(provider, server_url, username);
+        if let Some(ref lk) = legacy_key {
+            if let Ok(legacy_entry) = keyring::Entry::new(CREDENTIAL_SERVICE, lk) {
                 if let Ok(password) = legacy_entry.get_password() {
                     if !password.is_empty() {
+                        return Ok(password);
+                    }
+                }
+            }
+        }
+        // 向下兼容旧版 `Peeko.Calendar`，命中后自动回写至 `Pawkit.Calendar`
+        for candidate_key in std::iter::once(key.as_str()).chain(legacy_key.as_deref()) {
+            if let Ok(old_entry) = keyring::Entry::new(LEGACY_CREDENTIAL_SERVICE, candidate_key) {
+                if let Ok(password) = old_entry.get_password() {
+                    if !password.is_empty() {
+                        let _ = entry.set_password(&password);
                         return Ok(password);
                     }
                 }
@@ -336,15 +358,17 @@ pub mod secrets {
         if username.trim().is_empty() {
             return;
         }
-        if !normalize_endpoint_scope(provider, server_url).is_empty() {
-            let key = credential_key(provider, server_url, username);
-            if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &key) {
-                let _ = entry.delete_credential();
+        for service in [CREDENTIAL_SERVICE, LEGACY_CREDENTIAL_SERVICE] {
+            if !normalize_endpoint_scope(provider, server_url).is_empty() {
+                let key = credential_key(provider, server_url, username);
+                if let Ok(entry) = keyring::Entry::new(service, &key) {
+                    let _ = entry.delete_credential();
+                }
             }
-        }
-        if let Some(legacy_key) = legacy_credential_key(provider, server_url, username) {
-            if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &legacy_key) {
-                let _ = entry.delete_credential();
+            if let Some(legacy_key) = legacy_credential_key(provider, server_url, username) {
+                if let Ok(entry) = keyring::Entry::new(service, &legacy_key) {
+                    let _ = entry.delete_credential();
+                }
             }
         }
     }
@@ -1599,7 +1623,8 @@ END:VCALENDAR]]></c:calendar-data>
         }
         assert!(CalDavProvider::ICloud.guide().iter().any(|s| s.contains("小兜")));
         assert!(CalDavProvider::Custom.guide().iter().any(|s| s.contains("小兜")));
-        assert_eq!(CREDENTIAL_SERVICE, "Peeko.Calendar");
+        assert_eq!(CREDENTIAL_SERVICE, "Pawkit.Calendar");
+        assert_eq!(LEGACY_CREDENTIAL_SERVICE, "Peeko.Calendar");
         assert_eq!(
             CalDavProvider::Feishu.default_server(),
             "https://caldav.feishu.cn/calendars/"

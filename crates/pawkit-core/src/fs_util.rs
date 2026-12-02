@@ -4,8 +4,17 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+/// 新版标准用户数据目录名（`%APPDATA%\Pawkit`）。
+pub const DATA_DIR_NAME: &str = "Pawkit";
+/// 历史版本用户数据目录名（`%APPDATA%\Peeko`，首次升级自动无感迁移至 `Pawkit`）。
+pub const LEGACY_DATA_DIR_NAME: &str = "Peeko";
+
+const MAX_MIGRATE_COPY_DEPTH: usize = 32;
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_DATA_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
 
 fn atomic_temp_path(path: &Path) -> PathBuf {
     let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -18,7 +27,7 @@ fn atomic_temp_path(path: &Path) -> PathBuf {
 }
 
 /// 检测当前进程是否属于 `cargo test` 运行的测试二进制（单元/集成/文档测试），
-/// 防止未显式设置 `PEEKO_DATA_DIR` 的测试意外读写用户真实的 `%APPDATA%\Peeko` 数据。
+/// 防止未显式设置 `PAWKIT_DATA_DIR` / `PEEKO_DATA_DIR` 的测试意外读写用户真实的 `%APPDATA%\Pawkit` 数据。
 fn is_cargo_test_process() -> bool {
     if cfg!(test) {
         return true;
@@ -38,9 +47,148 @@ fn is_cargo_test_process() -> bool {
     })
 }
 
-/// 沿用原安装的用户数据目录，升级时可直接读取记录与角色。默认 `%APPDATA%\Peeko`，支持 `PEEKO_DATA_DIR`（兼容 `JINBAO_DATA_DIR`）覆盖。
+fn dir_has_any_entry(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
+}
+
+fn copy_dir_recursive_safe(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
+    if depth > MAX_MIGRATE_COPY_DEPTH {
+        return Err(std::io::Error::other("migration directory nesting exceeded limit"));
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive_safe(&from, &to, depth + 1)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// 在指定根目录（通常为 `%APPDATA%`）下解析并按需一次性迁移旧目录 `Peeko` → `Pawkit`。
+///
+/// 迁移策略：
+/// 1. 若 `Pawkit` 已存在且非空，直接返回 `Pawkit`；
+/// 2. 若 `Peeko` 存在且非空，且 `Pawkit` 不存在或仅为空目录：
+///    - 优先尝试同卷原子 `rename(Peeko -> Pawkit)`；
+///    - 若因旧目录被资源管理器或杀软占用导致 `rename` 失败，则完整拷贝到同级临时目录后再原子切换为 `Pawkit`；
+///    - 若拷贝亦失败（如磁盘已满），清理残余临时目录并回退返回 `Peeko`，绝不丢失用户历史数据；
+/// 3. 全新安装直接返回 `Pawkit`。
+pub fn resolve_and_migrate_data_dir_in(base_dir: &Path) -> PathBuf {
+    let target = base_dir.join(DATA_DIR_NAME);
+    let legacy = base_dir.join(LEGACY_DATA_DIR_NAME);
+
+    if target.is_dir() && dir_has_any_entry(&target) {
+        return target;
+    }
+    if !legacy.is_dir() || !dir_has_any_entry(&legacy) {
+        return target;
+    }
+
+    // 目标若恰好是一个刚建出的空文件夹，先移除以便直接原子改名
+    if target.is_dir() && !dir_has_any_entry(&target) {
+        let _ = std::fs::remove_dir(&target);
+    }
+
+    if !target.exists() && std::fs::rename(&legacy, &target).is_ok() {
+        return target;
+    }
+
+    // 回退路径：无法直接 rename 时先完整复制到同级暂存目录，校验成功后再原子切入 Pawkit
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging = base_dir.join(format!(".pawkit-migrate-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    if copy_dir_recursive_safe(&legacy, &staging, 0).is_ok() {
+        if target.is_dir() && !dir_has_any_entry(&target) {
+            let _ = std::fs::remove_dir(&target);
+        }
+        if !target.exists() && std::fs::rename(&staging, &target).is_ok() {
+            return target;
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+    } else {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+
+    // 极端异常下继续使用旧目录，确保零数据丢失
+    legacy
+}
+
+fn normalize_path_for_prefix(raw: &str) -> String {
+    let unified = raw.trim().replace('\\', "/");
+    let trimmed = unified.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_string()
+    }
+}
+
+/// 若历史持久化路径指向 `legacy_root` 下且对应目标已存在于 `new_root`，则平滑重写至新根目录。
+pub fn remap_legacy_data_path_between(
+    raw: &str,
+    legacy_root: &Path,
+    new_root: &Path,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_unified = trimmed.replace('\\', "/");
+    let raw_norm = normalize_path_for_prefix(&raw_unified);
+    let legacy_norm = normalize_path_for_prefix(&legacy_root.to_string_lossy());
+    if legacy_norm.is_empty() || !raw_norm.starts_with(&legacy_norm) {
+        return None;
+    }
+    let rest_len = raw_unified.trim_end_matches('/').len();
+    let legacy_len = legacy_norm.len();
+    if rest_len < legacy_len {
+        return None;
+    }
+    let suffix_raw = raw_unified.get(legacy_len..)?;
+    if !suffix_raw.is_empty() && !suffix_raw.starts_with('/') {
+        return None;
+    }
+    let mut candidate = new_root.to_path_buf();
+    for seg in suffix_raw.trim_start_matches('/').split('/').filter(|s| !s.is_empty()) {
+        candidate.push(seg);
+    }
+    candidate
+        .exists()
+        .then(|| candidate.to_string_lossy().into_owned())
+}
+
+/// 当当前数据目录为 `Pawkit` 时，将历史落在同级 `Peeko` 下的绝对路径重映射到 `Pawkit`。
+pub fn remap_legacy_data_path(raw: &str, active_data_dir: &Path) -> Option<String> {
+    let is_pawkit = active_data_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(DATA_DIR_NAME));
+    if !is_pawkit {
+        return None;
+    }
+    let legacy_root = active_data_dir.with_file_name(LEGACY_DATA_DIR_NAME);
+    remap_legacy_data_path_between(raw, &legacy_root, active_data_dir)
+}
+
+/// 用户数据目录：默认 `%APPDATA%\Pawkit`（升级时自动无感迁移旧 `%APPDATA%\Peeko`），
+/// 支持 `PAWKIT_DATA_DIR`（向下兼容 `PEEKO_DATA_DIR` / `JINBAO_DATA_DIR`）覆盖。
 pub fn config_dir() -> PathBuf {
-    for key in ["PEEKO_DATA_DIR", "JINBAO_DATA_DIR"] {
+    for key in ["PAWKIT_DATA_DIR", "PEEKO_DATA_DIR", "JINBAO_DATA_DIR"] {
         if let Some(custom) = std::env::var_os(key) {
             if !custom.is_empty() {
                 return PathBuf::from(custom);
@@ -50,10 +198,15 @@ pub fn config_dir() -> PathBuf {
     if is_cargo_test_process() {
         return std::env::temp_dir().join(format!("pawkit-test-sandbox-{}", std::process::id()));
     }
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        return PathBuf::from(appdata).join("Peeko");
-    }
-    std::env::temp_dir().join("Peeko")
+    DEFAULT_DATA_DIR_CACHE
+        .get_or_init(|| {
+            let base = std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            resolve_and_migrate_data_dir_in(&base)
+        })
+        .clone()
 }
 
 /// 崩溃安全的原子落盘：先写临时文件并刷盘，再替换目标文件。
@@ -327,14 +480,103 @@ mod tests {
     #[test]
     fn config_dir_is_sandboxed_in_tests_when_env_unset() {
         let dir = config_dir();
-        if std::env::var_os("PEEKO_DATA_DIR").is_none()
+        if std::env::var_os("PAWKIT_DATA_DIR").is_none()
+            && std::env::var_os("PEEKO_DATA_DIR").is_none()
             && std::env::var_os("JINBAO_DATA_DIR").is_none()
         {
             let norm = dir.to_string_lossy().to_ascii_lowercase();
             assert!(
                 norm.contains("pawkit-test-sandbox-"),
-                "测试进程不得回退写入真实 APPDATA\\Peeko，实际路径为 {dir:?}"
+                "测试进程不得回退写入真实 APPDATA\\Pawkit，实际路径为 {dir:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_and_migrate_data_dir_handles_fresh_legacy_empty_target_and_existing_target() {
+        let root = std::env::temp_dir().join(format!("pawkit-migrate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 1. 全新安装：两者均不存在时返回 Pawkit
+        let fresh = root.join("fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        assert_eq!(resolve_and_migrate_data_dir_in(&fresh), fresh.join(DATA_DIR_NAME));
+
+        // 2. 老用户升级：仅存在 Peeko，自动整目录迁移到 Pawkit
+        let upgrade = root.join("upgrade");
+        let legacy_pet = upgrade.join(LEGACY_DATA_DIR_NAME).join("petpacks").join("siamese.petpack");
+        std::fs::create_dir_all(&legacy_pet).unwrap();
+        std::fs::write(legacy_pet.join("pet-manifest.json"), r#"{"id":"siamese"}"#).unwrap();
+        std::fs::write(upgrade.join(LEGACY_DATA_DIR_NAME).join("settings.json"), r#"{"ok":true}"#).unwrap();
+
+        let migrated = resolve_and_migrate_data_dir_in(&upgrade);
+        assert_eq!(migrated, upgrade.join(DATA_DIR_NAME));
+        assert!(migrated.join("settings.json").is_file());
+        assert!(migrated.join("petpacks").join("siamese.petpack").join("pet-manifest.json").is_file());
+        assert!(!upgrade.join(LEGACY_DATA_DIR_NAME).exists());
+
+        // 3. 目标已存在但为空目录时，仍能平滑迁入旧 Peeko 数据
+        let empty_dst = root.join("empty_dst");
+        std::fs::create_dir_all(empty_dst.join(DATA_DIR_NAME)).unwrap();
+        std::fs::create_dir_all(empty_dst.join(LEGACY_DATA_DIR_NAME)).unwrap();
+        std::fs::write(empty_dst.join(LEGACY_DATA_DIR_NAME).join("toolbox.json"), "{}").unwrap();
+        let migrated2 = resolve_and_migrate_data_dir_in(&empty_dst);
+        assert_eq!(migrated2, empty_dst.join(DATA_DIR_NAME));
+        assert!(migrated2.join("toolbox.json").is_file());
+
+        // 4. 目标 Pawkit 已存在且非空时，直接保留 Pawkit 不覆盖
+        let both = root.join("both");
+        std::fs::create_dir_all(both.join(DATA_DIR_NAME)).unwrap();
+        std::fs::create_dir_all(both.join(LEGACY_DATA_DIR_NAME)).unwrap();
+        std::fs::write(both.join(DATA_DIR_NAME).join("settings.json"), r#"{"ver":"new"}"#).unwrap();
+        std::fs::write(both.join(LEGACY_DATA_DIR_NAME).join("settings.json"), r#"{"ver":"old"}"#).unwrap();
+        let kept = resolve_and_migrate_data_dir_in(&both);
+        assert_eq!(kept, both.join(DATA_DIR_NAME));
+        assert_eq!(
+            std::fs::read_to_string(kept.join("settings.json")).unwrap(),
+            r#"{"ver":"new"}"#
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remap_legacy_data_path_rewrites_migrated_paths_and_respects_boundaries() {
+        let root = std::env::temp_dir().join(format!("pawkit-remap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let new_root = root.join(DATA_DIR_NAME);
+        let legacy_root = root.join(LEGACY_DATA_DIR_NAME);
+        let pack_in_new = new_root.join("petpacks").join("siamese-seal-point.petpack");
+        std::fs::create_dir_all(&pack_in_new).unwrap();
+
+        let old_pack_str = legacy_root
+            .join("petpacks")
+            .join("siamese-seal-point.petpack")
+            .to_string_lossy()
+            .into_owned();
+        let remapped = remap_legacy_data_path(&old_pack_str, &new_root);
+        assert_eq!(
+            remapped.as_deref(),
+            Some(pack_in_new.to_string_lossy().as_ref())
+        );
+
+        // 边界防护：前缀相似的 PeekoOther 不得误匹配
+        let sibling_other = root
+            .join("PeekoOther")
+            .join("petpacks")
+            .join("siamese-seal-point.petpack");
+        assert_eq!(
+            remap_legacy_data_path(&sibling_other.to_string_lossy(), &new_root),
+            None
+        );
+
+        // 不存在的目标路径不重映射
+        let missing = legacy_root.join("petpacks").join("ghost.petpack");
+        assert_eq!(
+            remap_legacy_data_path(&missing.to_string_lossy(), &new_root),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

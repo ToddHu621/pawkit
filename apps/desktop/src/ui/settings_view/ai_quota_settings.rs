@@ -1,6 +1,6 @@
 //! 设置中心「办公工具 → AI 额度」配置面板：
 //! - 一键免打扰识别本机 CLI / 客户端（Codex / Claude / Kimi Code / Kiro / OpenCode）
-//! - 事务化异步「验证并连接」（支持随时取消，验证通过后注入实时快照并写入 Windows 凭据库 `Peeko.AiQuota`）
+//! - 事务化异步「验证并连接」（支持随时取消，验证通过后注入实时快照并写入 Windows 凭据库 `Pawkit.AiQuota`）
 //! - 支持已连接账号内联编辑（修改备注、站点区域、基准金额、轮换 API Key）、排序与安全移除。
 
 use super::*;

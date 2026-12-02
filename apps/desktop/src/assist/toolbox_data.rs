@@ -5,7 +5,7 @@
 //! - 纪念日（[`AnniversaryItem`]）：支持每年循环（含 2 月 29 日闰年安全折算）与单次倒数日，自动推算已过天数、距下次天数与第 N 周年；
 //! - 实时每秒收入（[`SalaryConfig`]）：按月薪与上下班时间毫秒级计算今日已赚、时薪与每秒收入；
 //! - 电子敲木鱼（[`MuyuStore`]）：记录今日/累计功德、飘字预设与纯 Rust 合成清脆木鱼敲击 WAV 音效；
-//! - 持久化（[`ToolboxStore`]）：保存至 `%APPDATA%\Peeko\toolbox.json`，经由 `pawkit_core::fs_util::atomic_write` 崩溃安全落盘。
+//! - 持久化（[`ToolboxStore`]）：保存至 `%APPDATA%\Pawkit\toolbox.json`，经由 `pawkit_core::fs_util::atomic_write` 崩溃安全落盘。
 
 use chrono::Local;
 use pawkit_core::{PluginCategory, PluginMeta, PluginOrigin};

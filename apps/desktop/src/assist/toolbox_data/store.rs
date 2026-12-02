@@ -1,4 +1,4 @@
-//! 工具箱原子持久化存储（`%APPDATA%\Peeko\toolbox.json`），基于 `pawkit_core::fs_util` 崩溃安全写入。
+//! 工具箱原子持久化存储（`%APPDATA%\Pawkit\toolbox.json`），基于 `pawkit_core::fs_util` 崩溃安全写入。
 
 use super::anniversary::{parse_flexible_date, AnniversaryCalc, AnniversaryItem};
 use super::muyu::MuyuStore;

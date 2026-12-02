@@ -4,7 +4,7 @@
 //!   `Kimi Code`、`Kiro`、`OpenCode`，绝不修改或令外部客户端登录态失效；
 //! - **官方 API 余额 / 编程套餐 / 聚合中转站**：支持 `DeepSeek`、`智谱 GLM / Z.ai`、`MiniMax`、`月之暗面`、`OpenRouter`、
 //!   `OpenCode Go` 以及 `AI 中转站`（智能探测 `New API` / `Sub2API` / `One API`）；
-//! - **凭据隔离与传输硬化**：API Key 仅存于 Windows 凭据管理器（`Peeko.AiQuota`），`settings.json` 与 `ai-quota-cache.json`
+//! - **凭据隔离与传输硬化**：API Key 仅存于 Windows 凭据管理器（`Pawkit.AiQuota`，自动兼容读取旧版 `Peeko.AiQuota`），`settings.json` 与 `ai-quota-cache.json`
 //!   零密钥落盘；接入系统 WinINET 代理与直连智能回退，禁用 HTTP 自动重定向（严防 `Authorization` 跨站泄露），遵守 `429 Retry-After`。
 
 mod claude_cache;
@@ -25,7 +25,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CREDENTIAL_SERVICE: &str = "Peeko.AiQuota";
+pub const CREDENTIAL_SERVICE: &str = "Pawkit.AiQuota";
+pub const LEGACY_CREDENTIAL_SERVICE: &str = "Peeko.AiQuota";
 pub const AUTO_POLL_SECS: u64 = 180;
 pub const MANUAL_REFRESH_DEBOUNCE_SECS: u64 = 15;
 const MAX_HTTP_BODY_BYTES: u64 = 512 * 1024;
@@ -853,16 +854,21 @@ pub fn save_ai_secret_for_provider(
 }
 
 fn save_cleaned_ai_secret(slot: &str, cleaned: &str) -> Result<(), String> {
-    if slot.trim().is_empty() {
+    let slot = slot.trim();
+    if slot.is_empty() {
         return Err("凭据槽位标识无效".into());
     }
     #[cfg(windows)]
     {
-        let entry = keyring::Entry::new(CREDENTIAL_SERVICE, slot.trim())
+        let entry = keyring::Entry::new(CREDENTIAL_SERVICE, slot)
             .map_err(|e| format!("打开系统凭据库失败：{e}"))?;
         entry
             .set_password(cleaned)
-            .map_err(|e| format!("保存密钥失败：{e}"))
+            .map_err(|e| format!("保存密钥失败：{e}"))?;
+        if let Ok(old) = keyring::Entry::new(LEGACY_CREDENTIAL_SERVICE, slot) {
+            let _ = old.delete_credential();
+        }
+        Ok(())
     }
     #[cfg(not(windows))]
     {
@@ -872,13 +878,27 @@ fn save_cleaned_ai_secret(slot: &str, cleaned: &str) -> Result<(), String> {
 }
 
 pub fn load_ai_secret(slot: &str) -> Option<String> {
-    if slot.trim().is_empty() {
+    let slot = slot.trim();
+    if slot.is_empty() {
         return None;
     }
     #[cfg(windows)]
     {
-        let entry = keyring::Entry::new(CREDENTIAL_SERVICE, slot.trim()).ok()?;
-        entry.get_password().ok().filter(|s| !s.trim().is_empty())
+        if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, slot) {
+            if let Some(secret) = entry.get_password().ok().filter(|s| !s.trim().is_empty()) {
+                return Some(secret);
+            }
+        }
+        // 向下兼容旧版 `Peeko.AiQuota`，命中后自动回写至 `Pawkit.AiQuota`
+        let old_entry = keyring::Entry::new(LEGACY_CREDENTIAL_SERVICE, slot).ok()?;
+        let secret = old_entry
+            .get_password()
+            .ok()
+            .filter(|s| !s.trim().is_empty())?;
+        if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, slot) {
+            let _ = entry.set_password(&secret);
+        }
+        Some(secret)
     }
     #[cfg(not(windows))]
     {
@@ -891,12 +911,15 @@ pub fn has_ai_secret(slot: &str) -> bool {
 }
 
 pub fn delete_ai_secret(slot: &str) {
-    if slot.trim().is_empty() {
+    let slot = slot.trim();
+    if slot.is_empty() {
         return;
     }
     #[cfg(windows)]
-    if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, slot.trim()) {
-        let _ = entry.delete_credential();
+    for service in [CREDENTIAL_SERVICE, LEGACY_CREDENTIAL_SERVICE] {
+        if let Ok(entry) = keyring::Entry::new(service, slot) {
+            let _ = entry.delete_credential();
+        }
     }
 }
 

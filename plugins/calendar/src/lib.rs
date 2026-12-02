@@ -1,5 +1,5 @@
 //! 独立日程与会议提醒服务：
-//! - 支持小兜本机日程（`%APPDATA%\Peeko\local-calendar.json`）、本地 `.ics` 文件、只读 ICS 订阅链接与 CalDAV 办公日历同步；
+//! - 支持小兜本机日程（`%APPDATA%\Pawkit\local-calendar.json`）、本地 `.ics` 文件、只读 ICS 订阅链接与 CalDAV 办公日历同步；
 //! - 显式暴露连接/鉴权状态（`Disabled` / `Unconfigured` / `ConnectedLocal` / `ConnectedFeed` / `AuthRequired` / `Error`）；
 //! - 提供「下一场安排」摘要与会议前提醒触发器，凭据仅存于 Windows 凭据管理器，绝不落盘密码；
 //! - 功能或联网关闭时后台线程完全休眠，0 网络请求、0 空转。

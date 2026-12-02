@@ -1,4 +1,4 @@
-//! 启动阶段记录、图形设备诊断与崩溃自愈日志（独立存放于 `%APPDATA%\Peeko\diagnostics`）。
+//! 启动阶段记录、图形设备诊断与崩溃自愈日志（独立存放于 `%APPDATA%\Pawkit\diagnostics`）。
 
 use crate::config::{config_dir, Settings};
 use std::path::{Path, PathBuf};

@@ -1,6 +1,6 @@
 //! 邮箱验证码叼信服务（IMAP over TLS 只读监听 + 加权防误判验证码提取 + 自动防窥打码）。
 //!
-//! - 密码/授权码仅存于 Windows 凭据管理器（`Peeko.Mail`），绝不落盘 `settings.json`。
+//! - 密码/授权码仅存于 Windows 凭据管理器（`Pawkit.Mail`，自动兼容读取旧版 `Peeko.Mail`），绝不落盘 `settings.json`。
 //! - 使用 `EXAMINE INBOX` 只读检查与 `BODYSTRUCTURE` 分段读取，不改邮件未读状态、不下载二进制大附件。
 //! - 复制后或超过 60 秒自动打码隐藏（如 `48••••`），且复制时附带敏感剪贴板标记不入历史。
 
@@ -10,7 +10,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const CREDENTIAL_SERVICE: &str = "Peeko.Mail";
+pub const CREDENTIAL_SERVICE: &str = "Pawkit.Mail";
+pub const LEGACY_CREDENTIAL_SERVICE: &str = "Peeko.Mail";
 pub const OTP_THRESHOLD: i32 = 65;
 
 pub fn plugin_meta() -> pawkit_core::PluginMeta {
@@ -323,8 +324,8 @@ impl MailOtpConfig {
 }
 
 #[cfg(windows)]
-fn read_keyring_mail_secret(provider: MailProvider, key: &str) -> Option<String> {
-    let entry = keyring::Entry::new(CREDENTIAL_SERVICE, key).ok()?;
+fn read_keyring_mail_secret_in(service: &str, provider: MailProvider, key: &str) -> Option<String> {
+    let entry = keyring::Entry::new(service, key).ok()?;
     entry
         .get_password()
         .ok()
@@ -345,11 +346,21 @@ pub fn save_mail_secret(cfg: &MailOtpConfig, secret: &str) -> Result<(), String>
     }
     #[cfg(windows)]
     {
-        let entry = keyring::Entry::new(CREDENTIAL_SERVICE, &cfg.credential_key())
+        let key = cfg.credential_key();
+        let entry = keyring::Entry::new(CREDENTIAL_SERVICE, &key)
             .map_err(|e| format!("打开系统凭据库失败：{e}"))?;
         entry
             .set_password(&cleaned)
-            .map_err(|e| format!("保存授权码失败：{e}"))
+            .map_err(|e| format!("保存授权码失败：{e}"))?;
+        if let Ok(old) = keyring::Entry::new(LEGACY_CREDENTIAL_SERVICE, &key) {
+            let _ = old.delete_credential();
+        }
+        if let Some(legacy_key) = cfg.legacy_credential_key() {
+            if let Ok(old) = keyring::Entry::new(LEGACY_CREDENTIAL_SERVICE, &legacy_key) {
+                let _ = old.delete_credential();
+            }
+        }
+        Ok(())
     }
     #[cfg(not(windows))]
     {
@@ -367,11 +378,29 @@ pub fn load_mail_secret(cfg: &MailOtpConfig) -> Option<String> {
     }
     #[cfg(windows)]
     {
-        if let Some(secret) = read_keyring_mail_secret(cfg.provider, &cfg.credential_key()) {
+        let key = cfg.credential_key();
+        if let Some(secret) = read_keyring_mail_secret_in(CREDENTIAL_SERVICE, cfg.provider, &key) {
             return Some(secret);
         }
         if let Some(legacy_key) = cfg.legacy_credential_key() {
-            return read_keyring_mail_secret(cfg.provider, &legacy_key);
+            if let Some(secret) =
+                read_keyring_mail_secret_in(CREDENTIAL_SERVICE, cfg.provider, &legacy_key)
+            {
+                return Some(secret);
+            }
+        }
+        // 向下兼容旧版 `Peeko.Mail`，命中后自动回写至 `Pawkit.Mail`
+        let legacy_hit = read_keyring_mail_secret_in(LEGACY_CREDENTIAL_SERVICE, cfg.provider, &key)
+            .or_else(|| {
+                cfg.legacy_credential_key().and_then(|lk| {
+                    read_keyring_mail_secret_in(LEGACY_CREDENTIAL_SERVICE, cfg.provider, &lk)
+                })
+            });
+        if let Some(secret) = legacy_hit {
+            if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &key) {
+                let _ = entry.set_password(&secret);
+            }
+            return Some(secret);
         }
         None
     }
@@ -407,12 +436,14 @@ pub fn has_mail_secret(cfg: &MailOtpConfig) -> bool {
 pub fn delete_mail_secret(cfg: &MailOtpConfig) {
     #[cfg(windows)]
     {
-        if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &cfg.credential_key()) {
-            let _ = entry.delete_credential();
-        }
-        if let Some(legacy_key) = cfg.legacy_credential_key() {
-            if let Ok(entry) = keyring::Entry::new(CREDENTIAL_SERVICE, &legacy_key) {
+        for service in [CREDENTIAL_SERVICE, LEGACY_CREDENTIAL_SERVICE] {
+            if let Ok(entry) = keyring::Entry::new(service, &cfg.credential_key()) {
                 let _ = entry.delete_credential();
+            }
+            if let Some(legacy_key) = cfg.legacy_credential_key() {
+                if let Ok(entry) = keyring::Entry::new(service, &legacy_key) {
+                    let _ = entry.delete_credential();
+                }
             }
         }
     }

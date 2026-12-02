@@ -74,12 +74,12 @@ pub const OFFICIAL_DOWNLOADABLE_PETPACKS: &[RemotePetPackEntry] = &[
     },
 ];
 
-/// 用户角色包存放根目录：`%APPDATA%\Peeko\petpacks`
+/// 用户角色包存放根目录：`%APPDATA%\Pawkit\petpacks`
 pub fn user_petpacks_dir() -> PathBuf {
     config_dir().join("petpacks")
 }
 
-/// 扫描本机可选角色包（`%APPDATA%\Peeko\petpacks` + 程序旁 `petpacks`）。
+/// 扫描本机可选角色包（`%APPDATA%\Pawkit\petpacks` + 程序旁 `petpacks`）。
 pub fn discover_installed_packs() -> Vec<InstalledPetPack> {
     discover_packs(pack_search_roots())
 }

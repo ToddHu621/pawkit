@@ -25,8 +25,8 @@
 
 | 版本 | 文件名 | 适用场景 |
 | --- | --- | --- |
-| **图形安装版（推荐）** | `Pawkit-Setup-v0.2.0-x64.exe` | 标准安装向导，自动创建桌面快捷方式，支持无缝覆盖升级 |
-| **绿色便携版** | `Pawkit-v0.2.0-windows-x64.zip` | 免安装，解压后双击 `pawkit.exe` 即可运行 |
+| **图形安装版（推荐）** | `Pawkit-Setup-v0.2.1-x64.exe` | 标准安装向导，自动创建桌面快捷方式，支持无缝覆盖升级 |
+| **绿色便携版** | `Pawkit-v0.2.1-windows-x64.zip` | 免安装，解压后双击 `pawkit.exe` 即可运行 |
 
 > **系统要求**：Windows 10 / 11（64 位），静态链接零外部 C/C++ 运行库依赖。  
 > **关于 Windows SmartScreen 提示**：本项目为个人开源免费软件，暂未购买商业代码签名证书。首次运行若弹出「Windows 已保护你的电脑」，点击 **「更多信息」→「仍要运行」** 即可；所有代码 100% 开源，也可直接拉取源码本地编译验证。
@@ -178,11 +178,11 @@ Pawkit 坚持 **本地优先、零遥测（Zero Telemetry）**，不收集任何
 | 在线歌词检索 | 开启（可关） | 本地缓存优先，可在「设置 → 歌词」中关闭联网检索 |
 | 今日行情（Stock Watch） | 按需开关 | 仅在开启并配置自选时拉取公开行情接口，关闭即停刷 |
 | 日程 ICS 订阅 | **默认关闭** | 仅在主动开启并填写订阅链接时发起请求 |
-| 邮箱验证码（IMAP over TLS） | **默认关闭** | 授权码仅存于 Windows 凭据管理器（`Peeko.Mail`），不落明文配置 |
-| AI 额度 API / 中转站查询 | **默认关闭** | 仅针对主动配置的账号请求，密钥存于 Windows 凭据管理器（`Peeko.AiQuota`） |
+| 邮箱验证码（IMAP over TLS） | **默认关闭** | 授权码仅存于 Windows 凭据管理器（`Pawkit.Mail`），不落明文配置 |
+| AI 额度 API / 中转站查询 | **默认关闭** | 仅针对主动配置的账号请求，密钥存于 Windows 凭据管理器（`Pawkit.AiQuota`） |
 | 本机通知接口（Notice API） | **默认关闭** | 仅监听 `127.0.0.1` 回环地址并强制校验本地随机令牌 |
 
-> **数据目录说明**：用户配置、记录、角色包、外部插件与主题包均保存在 `%APPDATA%\Peeko`（支持环境变量 `PEEKO_DATA_DIR` 覆盖，卸载程序不会删除你的个人数据）。
+> **数据目录说明**：用户配置、记录、角色包、外部插件与主题包均保存在 `%APPDATA%\Pawkit`（老版本 `%APPDATA%\Peeko` 升级时自动无感迁移，支持环境变量 `PAWKIT_DATA_DIR` / `PEEKO_DATA_DIR` 覆盖，卸载程序不会删除你的个人数据）。
 
 ---
 
@@ -215,7 +215,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tooling\build\package-petp
 - `skills/pawkit-real-pet/`：真实宠物桌宠制作 AI Agent Skill（含动作/办公/贴边规范与 `check_petpack.py` 质检脚本）
 - `tooling/`：打包校验、NSIS 安装包脚本与美术导出工具
 - `third_party/`：随工作区维护的少量开源依赖本地补丁（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）
-- **双轨扩展**：支持在 `%APPDATA%\Peeko\plugins\` 放置外部进程 JSON IPC 插件、在 `%APPDATA%\Peeko\themes\` 放置 `.pawtheme.json` 主题包，或启用 `127.0.0.1` Notice API 让本地脚本/AI Agent 向小兜推送提醒。
+- **双轨扩展**：支持在 `%APPDATA%\Pawkit\plugins\` 放置外部进程 JSON IPC 插件、在 `%APPDATA%\Pawkit\themes\` 放置 `.pawtheme.json` 主题包，或启用 `127.0.0.1` Notice API 让本地脚本/AI Agent 向小兜推送提醒。
 
 </details>
 

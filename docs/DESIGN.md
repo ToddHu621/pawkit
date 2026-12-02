@@ -42,7 +42,7 @@ colors:
 | `LiquidGlass` | 液态玻璃 | 清透悬浮玻璃质感配实时背景亮度适配 |
 | `FollowDaylight` | 晨昏自动 | 随本地日出日落时段与系统深浅主题自动流转 |
 
-- **外部主题包扩展**：支持通过 `%APPDATA%\Peeko\themes\*.pawtheme.json` 定义纸墨单轴色板与语义覆盖色，自动执行 WCAG AA 对比度校准。
+- **外部主题包扩展**：支持通过 `%APPDATA%\Pawkit\themes\*.pawtheme.json` 定义纸墨单轴色板与语义覆盖色，自动执行 WCAG AA 对比度校准。
 - **双轨选中与高对比主按钮**：
   1. **Track A（容器滑块选中）**：导航顶栏、双城切换、周期与筛选胶囊在凹槽 `segmented_well` 内升起实体悬浮胶囊 `selected_pill`（浅色纯白浮起，深色冷岩灰 / 暗晶石浮起配柔和描边）。
   2. **Track B（语义条目选中）**：激活列表项与筛选胶囊采用主题色浸染 `selection_fill`。

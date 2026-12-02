@@ -1508,9 +1508,31 @@ impl Settings {
                 Self::default()
             }
         };
-        let migrated = s.migrate_legacy();
+        let mut migrated = s.migrate_legacy();
+        if let Some(active_dir) = p.parent() {
+            migrated |= s.remap_legacy_data_paths(active_dir);
+        }
         s.sanitize();
         (s, migrated, false)
+    }
+
+    /// 当用户数据目录由 `%APPDATA%\Peeko` 迁移至 `%APPDATA%\Pawkit` 后，
+    /// 自动重写仍指向旧目录的角色包、歌词目录与本地日历路径，确保升级零断链。
+    fn remap_legacy_data_paths(&mut self, active_data_dir: &std::path::Path) -> bool {
+        let mut changed = false;
+        for field in [
+            &mut self.active_petpack_dir,
+            &mut self.lyrics_local_dir,
+            &mut self.calendar_local_ics_path,
+        ] {
+            if let Some(remapped) =
+                pawkit_core::fs_util::remap_legacy_data_path(field, active_data_dir)
+            {
+                *field = remapped;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn paw_is_topmost(&self) -> bool {
@@ -3051,6 +3073,31 @@ mod tests {
         assert_eq!(std::fs::read(&backups[0]).unwrap(), raw);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_path_remaps_legacy_peeko_active_petpack_dir_to_pawkit() {
+        let root = std::env::temp_dir().join(format!("pawkit-cfg-remap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let new_root = root.join("Pawkit");
+        let legacy_root = root.join("Peeko");
+        let pack_new = new_root.join("petpacks").join("siamese-seal-point.petpack");
+        std::fs::create_dir_all(&pack_new).unwrap();
+
+        let mut raw = Settings::default();
+        raw.active_petpack_dir = legacy_root
+            .join("petpacks")
+            .join("siamese-seal-point.petpack")
+            .to_string_lossy()
+            .into_owned();
+        let settings_path = new_root.join("settings.json");
+        std::fs::write(&settings_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        let (loaded, should_save) = Settings::load_from_path(&settings_path);
+        assert!(should_save, "重映射旧 Peeko 路径后应触发回写 settings.json");
+        assert_eq!(loaded.active_petpack_dir, pack_new.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
