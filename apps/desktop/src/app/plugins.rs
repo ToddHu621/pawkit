@@ -126,9 +126,9 @@ pub(super) fn sync_builtin_disabled_entry(settings: &mut Settings, plugin_id: &s
     }
 }
 
-/// 按固定规范顺序返回全部 17 个内置 Pawkit 插件的元数据清单（供微内核注册表与设置页兜底视图共用）。
+/// 按固定规范顺序返回全部内置 Pawkit 插件的元数据清单（17 项核心能力 + 百宝袋独立小工具插件，共 23 项）。
 pub(crate) fn builtin_plugin_metas() -> Vec<PluginMeta> {
-    vec![
+    let mut list = vec![
         // 1. music
         crate::assist::lyrics::plugin_meta(),
         // 2. todo
@@ -226,7 +226,12 @@ pub(crate) fn builtin_plugin_metas() -> Vec<PluginMeta> {
         crate::assist::stock_watch::plugin_meta(),
         // 17. ai-sessions
         crate::assist::ai_sessions::plugin_meta(),
-    ]
+    ];
+    // 18..=23. 百宝袋独立小工具插件（自由安装/移除，启用后在「小工具」页以 App 图标呈现）
+    for tool in crate::assist::toolbox_data::ToolboxTool::ALL {
+        list.push(tool.plugin_meta());
+    }
+    list
 }
 
 /// 按固定顺序构建全部 17 个内置 Pawkit 插件的微内核注册表。
@@ -268,7 +273,7 @@ pub(super) fn theme_search_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// 判断给定插件 ID 是否属于宿主内置插件（17 项核心能力）。
+/// 判断给定插件 ID 是否属于宿主内置插件（17 项核心能力 + 百宝袋独立小工具）。
 pub(crate) fn is_builtin_plugin_id(plugin_id: &str) -> bool {
     matches!(
         plugin_id,
@@ -289,13 +294,37 @@ pub(crate) fn is_builtin_plugin_id(plugin_id: &str) -> bool {
             | "offwork"
             | "stock-watch"
             | "ai-sessions"
-    )
+    ) || crate::assist::toolbox_data::ToolboxTool::is_toolbox_plugin_id(plugin_id)
 }
 
-/// 在插件中心启停插件时同步持久化状态：
-/// - 内置插件维护 `settings.disabled_plugins` 并桥接对应内置模块的功能开关；
-/// - 外部插件严格维护显式白名单 `settings.enabled_external_plugins`，并保持 `disabled_plugins` 干净。
-pub(super) fn apply_builtin_plugin_toggle(
+/// 判断指定插件在 `Settings` 中是否处于生效启用状态（内置插件同时校验独立开关与 `disabled_plugins`，外部插件校验显式白名单）。
+pub(crate) fn plugin_enabled_in_settings(settings: &Settings, plugin_id: &str) -> bool {
+    if !is_builtin_plugin_id(plugin_id) {
+        return settings.enabled_external_plugins.contains(plugin_id);
+    }
+    if settings.disabled_plugins.contains(plugin_id) {
+        return false;
+    }
+    match plugin_id {
+        "music" => settings.lyrics_enabled,
+        "water" => settings.water_enabled,
+        "sedentary" => settings.sedentary_enabled,
+        "weather" => settings.weather_enabled,
+        "calendar" => settings.calendar_enabled,
+        "clipboard" => settings.safe_clipboard_enabled,
+        "mail-otp" => settings.mail_otp.enabled,
+        "ai-quota" => settings.ai_quota.enabled,
+        "ai-sessions" => settings.ai_sessions.enabled,
+        "stock-watch" => settings.stock_watch.enabled,
+        "messenger" => settings.wechat_flash_enabled,
+        "device-hud" => device_hud_enabled(settings),
+        "offwork" => settings.offwork_remind_enabled,
+        _ => true,
+    }
+}
+
+/// 统一设置插件启停状态并保持 `disabled_plugins`、模块独立 `.enabled` 开关与百宝袋分页可见性严格同步。
+pub(crate) fn set_plugin_enabled_in_settings(
     settings: &mut Settings,
     plugin_id: &str,
     enabled: bool,
@@ -313,7 +342,13 @@ pub(super) fn apply_builtin_plugin_toggle(
     match plugin_id {
         "mail-otp" => settings.mail_otp.enabled = enabled,
         "ai-quota" => settings.ai_quota.enabled = enabled,
-        "ai-sessions" => settings.ai_sessions.enabled = enabled,
+        "ai-sessions" => {
+            settings.ai_sessions.enabled = enabled;
+            if enabled && !settings.paw_enabled_tabs.contains(&PawTab::AiQuota) {
+                settings.paw_enabled_tabs.push(PawTab::AiQuota);
+                settings.sanitize();
+            }
+        }
         "stock-watch" => {
             settings.stock_watch.enabled = enabled;
             if enabled {
@@ -349,6 +384,15 @@ pub(super) fn apply_builtin_plugin_toggle(
     }
 }
 
+/// 在插件中心启停插件时同步持久化状态（委派至统一的 `set_plugin_enabled_in_settings`）。
+pub(super) fn apply_builtin_plugin_toggle(
+    settings: &mut Settings,
+    plugin_id: &str,
+    enabled: bool,
+) {
+    set_plugin_enabled_in_settings(settings, plugin_id, enabled);
+}
+
 /// 将拥有专属百宝袋标签页的内置插件 ID 映射至对应 `PawTab`。
 pub(super) fn builtin_plugin_paw_tab(plugin_id: &str) -> Option<PawTab> {
     match plugin_id {
@@ -367,6 +411,9 @@ pub(super) fn builtin_plugin_paw_tab(plugin_id: &str) -> Option<PawTab> {
         "pet-care" => Some(PawTab::Care),
         "device-hud" => Some(PawTab::Wireless),
         "stock-watch" => Some(PawTab::Stock),
+        id if crate::assist::toolbox_data::ToolboxTool::is_toolbox_plugin_id(id) => {
+            Some(PawTab::Toolbox)
+        }
         _ => None,
     }
 }
@@ -449,7 +496,11 @@ impl CompanionApp {
                 self.mail_svc.sync_config(self.settings.mail_otp.clone());
             }
             "ai-quota" => {
-                self.ai_quota_svc.sync_config(self.settings.ai_quota.clone());
+                let mut cfg = self.settings.ai_quota.clone();
+                if self.settings.disabled_plugins.contains("ai-quota") {
+                    cfg.enabled = false;
+                }
+                self.ai_quota_svc.sync_config(cfg);
             }
             "ai-sessions" => {
                 let enabled = self.settings.ai_sessions.enabled
@@ -519,6 +570,15 @@ impl CompanionApp {
                     self.sync_bubble_from_queue();
                 }
             }
+            id if crate::assist::toolbox_data::ToolboxTool::is_toolbox_plugin_id(id) => {
+                let vol_installed = crate::assist::toolbox_data::ToolboxTool::Volume
+                    .is_installed(&self.settings.disabled_plugins);
+                self.audio_mixer_svc.set_enabled(vol_installed);
+                self.renderer
+                    .paw_panel
+                    .toolbox_state
+                    .ensure_subview_installed(&self.settings.disabled_plugins);
+            }
             _ => {}
         }
     }
@@ -544,6 +604,13 @@ impl CompanionApp {
             self.plugin_registry
                 .sync_configs(&self.settings.plugin_configs);
             self.plugin_registry.sync_disabled_set(&cur_disabled);
+            let vol_installed = crate::assist::toolbox_data::ToolboxTool::Volume
+                .is_installed(&self.settings.disabled_plugins);
+            self.audio_mixer_svc.set_enabled(vol_installed);
+            self.renderer
+                .paw_panel
+                .toolbox_state
+                .ensure_subview_installed(&self.settings.disabled_plugins);
             self.last_plugin_sync_sig = (cur_disabled, self.settings.plugin_configs.clone());
         }
 
@@ -678,7 +745,7 @@ impl CompanionApp {
                         info.state = PluginRunState::Error;
                         info.status_text = err.to_string();
                     } else if snap.last_scan_ts.is_some()
-                        && !snap.codex_root_present
+                        && !snap.has_any_root()
                         && snap.sessions.is_empty()
                     {
                         info.state = PluginRunState::NeedsConfig;
@@ -775,9 +842,15 @@ mod tests {
                 "offwork",
                 "stock-watch",
                 "ai-sessions",
+                "toolbox-volume",
+                "toolbox-stopwatch",
+                "toolbox-notes",
+                "toolbox-anniversary",
+                "toolbox-salary",
+                "toolbox-muyu",
             ]
         );
-        assert_eq!(reg.len(), 17);
+        assert_eq!(reg.len(), 23);
         for info in &snap.plugins {
             assert_eq!(info.meta.origin, PluginOrigin::Builtin);
             assert!(is_builtin_plugin_id(&info.meta.id));
@@ -802,6 +875,12 @@ mod tests {
         assert_eq!(builtin_plugin_paw_tab("device-hud"), Some(PawTab::Wireless));
         assert_eq!(builtin_plugin_paw_tab("stock-watch"), Some(PawTab::Stock));
         assert_eq!(builtin_plugin_paw_tab("ai-sessions"), Some(PawTab::AiQuota));
+        assert_eq!(builtin_plugin_paw_tab("toolbox-volume"), Some(PawTab::Toolbox));
+        assert_eq!(builtin_plugin_paw_tab("toolbox-stopwatch"), Some(PawTab::Toolbox));
+        assert_eq!(builtin_plugin_paw_tab("toolbox-notes"), Some(PawTab::Toolbox));
+        assert_eq!(builtin_plugin_paw_tab("toolbox-anniversary"), Some(PawTab::Toolbox));
+        assert_eq!(builtin_plugin_paw_tab("toolbox-salary"), Some(PawTab::Toolbox));
+        assert_eq!(builtin_plugin_paw_tab("toolbox-muyu"), Some(PawTab::Toolbox));
         assert_eq!(builtin_plugin_paw_tab("offwork"), None);
         assert_eq!(builtin_plugin_paw_tab("external-demo"), None);
     }
@@ -822,10 +901,12 @@ mod tests {
         assert!(!s.ai_quota.enabled);
         assert!(s.disabled_plugins.contains("ai-quota"));
 
+        s.paw_enabled_tabs.retain(|t| *t != PawTab::AiQuota);
         apply_builtin_plugin_toggle(&mut s, "ai-sessions", true);
         assert!(s.ai_sessions.enabled);
         assert!(!s.disabled_plugins.contains("ai-sessions"));
         assert!(!effective_disabled_plugins(&s).contains("ai-sessions"));
+        assert!(s.paw_enabled_tabs.contains(&PawTab::AiQuota));
         apply_builtin_plugin_toggle(&mut s, "ai-sessions", false);
         assert!(!s.ai_sessions.enabled);
         assert!(s.disabled_plugins.contains("ai-sessions"));

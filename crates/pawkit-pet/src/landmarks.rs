@@ -114,6 +114,15 @@ impl LandmarkBook {
         }
     }
 
+    pub(crate) fn read_perch_marks<const COUNT: usize>(&mut self, keys: &Path, clip: &str) -> bool {
+        let Ok(bytes) = std::fs::read(keys.join(format!("{clip}.face.json"))) else { return false };
+        if bytes.len() > 16 * 1024 { return false; }
+        let Ok(frames) = serde_json::from_slice::<Vec<FrameLandmark>>(&bytes) else { return false };
+        if frames.len() != COUNT || !frames.iter().all(|f| f.face.iter().all(|p| (0.0..256.0).contains(p))) { return false; }
+        self.clips.insert(clip.into(), frames);
+        true
+    }
+
     pub fn walk_stride_stage_px(&self) -> Option<f64> {
         self.walk_stride_stage_px.filter(|stride| (12.0..=400.0).contains(stride))
     }

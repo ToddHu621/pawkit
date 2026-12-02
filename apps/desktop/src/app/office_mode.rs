@@ -1,5 +1,5 @@
 use super::CompanionApp;
-use crate::config::{PetDisplayMode, SittingAction};
+use crate::config::{PetDisplayMode};
 use crate::shell::office_input::{OfficeFrame, OfficeInput};
 use crate::ui::stage_view::StageCommand;
 use chrono::{DateTime, Local};
@@ -75,8 +75,7 @@ impl CompanionApp {
                     self.save_settings_with_feedback();
                 }
                 if office && (changed || was_docked) {
-                    self.stage.behavior.automatic = false;
-                    self.stage.behavior.request_sitting_action_for_secs(SittingAction::Blink, 5);
+                    self.stage.behavior.enter_office();
                 } else if !office && changed && self.settings.auto_schedule {
                     self.stage.behavior.resume_auto();
                 }

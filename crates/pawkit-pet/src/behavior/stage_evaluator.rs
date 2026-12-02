@@ -23,6 +23,8 @@ pub struct StageEvaluator {
     pub atlas: Jb6Atlas,
     pub behavior: Behavior,
     pub petting: Petting,
+    pub window_perch: Option<crate::window_perch::WindowPerch>,
+    pub bag_chase: Option<crate::bag_chase::BagChase>,
     pub touch: TouchRenderer,
     displayed: Option<Arc<PoseFrame>>,
     phase_from: Option<Arc<PoseFrame>>,
@@ -59,6 +61,8 @@ impl StageEvaluator {
             atlas,
             behavior,
             petting: Petting::default(),
+            window_perch: None,
+            bag_chase: None,
             touch,
             displayed: Some(initial.clone()),
             phase_from: Some(initial.clone()),
@@ -83,6 +87,60 @@ impl StageEvaluator {
     }
 
     #[inline]
+    pub fn display_position(&self) -> [f64; 2] {
+        let mut position = [self.behavior.x, self.behavior.y];
+        if let Some(chase) = self.bag_chase {
+            let [dx, dy] = chase.offset();
+            position[0] += dx;
+            position[1] += dy;
+            if let Some(angle) = chase.slope() {
+                let (_, _, _, left) = chase.pose(self.behavior.walk_stride_stage_px, self.behavior.walk_cycle_secs);
+                let [x, y] = angle.placement(left);
+                position[0] += x;
+                position[1] += y;
+            }
+        } else if let Some(perch) = &self.window_perch {
+            let delta = perch.offset();
+            position[0] += delta[0];
+            position[1] += delta[1];
+            if let Some(angle) = perch.bank() {
+                let [dx, dy] = angle.placement_on_corner(perch.ground_left(), perch.corner_position());
+                position[0] += dx;
+                position[1] += dy;
+            } else if perch.ground_pose(self.behavior.walk_stride_stage_px, self.behavior.walk_cycle_secs).is_none() {
+                position[1] += crate::window_perch::SUPPORT_OFFSET;
+                if perch.airborne_hop() {
+                    let (index, left) = perch.pose(false);
+                    let [dx, dy] = self.atlas.hop_registration(index, left);
+                    position[0] += dx;
+                    position[1] += dy;
+                }
+            }
+        }
+        position
+    }
+
+    /// Measure the leading solid toes on the character's actual contact frame.
+    /// Coordinates use the same 256px sprite, 320pt canvas and foot registration as drawing.
+    pub fn bag_swat_tip(&self) -> Option<[f64; 2]> {
+        let frame = self.atlas.key_frame("play", crate::jb6_book::PLAY_CONTACT_FRAME, false);
+        for x in (128..255).rev() {
+            let mut y_sum = 0usize;
+            let mut count = 0usize;
+            for y in 174..248 {
+                if frame.pixels[(y * 256 + x) * 4 + 3] > 160
+                    && frame.pixels[(y * 256 + x - 2) * 4 + 3] > 160 {
+                    y_sum += y;
+                    count += 1;
+                }
+            }
+            if count >= 3 {
+                return Some([(x as f64 - 127.5) * 1.25, (y_sum as f64 / count as f64 + 0.5) * 1.25 - 300.0]);
+            }
+        }
+        None
+    }
+
     pub fn canonical_pose(&self) -> CanonicalPose {
         self.behavior.canonical_pose()
     }
@@ -120,6 +178,8 @@ impl StageEvaluator {
 
     #[inline]
     fn accepts_hover_interaction(&self) -> bool {
+        if self.bag_chase.is_some() { return false; }
+        if let Some(perch) = &self.window_perch { return perch.resting(); }
         self.behavior.phase == Phase::Rest
             && match self.behavior.rest_clip() {
                 "frontsit" | "crouch" | "sleep" => true,
@@ -130,13 +190,35 @@ impl StageEvaluator {
     }
 
     #[inline]
+    fn seated_cat_detail(&self) -> Option<(&'static str, f64)> {
+        if !self.behavior.automatic || self.behavior.focus_locked || self.behavior.edge_peek
+            || self.behavior.phase != Phase::Rest || self.behavior.current != Activity::FrontSit
+            || self.behavior.active_sitting_action.is_some() || self.touch_busy()
+            || !self.atlas.has_clip(crate::window_perch::CLIMB_CLIP)
+        {
+            return None;
+        }
+        // Rest, listen with a slight head tilt, then blink once before settling.
+        let t = self.behavior.pose_time().rem_euclid(53.0) - 7.0;
+        let (clip, elapsed) = if (0.0..2.2).contains(&t) {
+            ("head-tilt", t)
+        } else if (2.55..3.99).contains(&t) {
+            ("blink", t - 2.55)
+        } else {
+            return None;
+        };
+        self.atlas.has_clip(clip).then_some((clip, elapsed))
+    }
+
     pub fn rest_clip_animating(&self) -> bool {
+        if self.bag_chase.is_some() { return true; }
+        if let Some(perch) = &self.window_perch { return !perch.resting(); }
         if self.behavior.phase != Phase::Rest || self.play_ball_clock.is_some() {
             return true;
         }
         let t = self.behavior.pose_time();
         match self.behavior.rest_clip() {
-            "frontsit" => (17.95..=18.90).contains(&t.rem_euclid(24.0)),
+            "frontsit" => self.seated_cat_detail().is_some() || (17.95..=18.90).contains(&t.rem_euclid(24.0)),
             "eat" if self.has_meal_bridge() => {
                 (EAT_BEFORE_FIRST_BITE_SECS..=EAT_HEAD_LIFT_SECS + 0.10).contains(&t)
             }
@@ -923,6 +1005,11 @@ impl StageEvaluator {
             }
             Phase::Rest => {
                 let rest = self.behavior.rest_clip();
+                if rest == "frontsit" {
+                    if let Some((clip, elapsed)) = self.seated_cat_detail() {
+                        return self.atlas.sample_clip(clip, elapsed, false, false, false);
+                    }
+                }
                 if rest == "crouch" {
                     let c0 = self.atlas.key_frame("crouch", 0, false);
                     self.atlas.breathe_crouch(&c0, self.life_time)
@@ -949,8 +1036,9 @@ impl StageEvaluator {
         let Some(disp) = &self.displayed else {
             return (false, false);
         };
-        let x = (point[0] - (self.behavior.x - 160.0)) * 0.8;
-        let y = (point[1] - (self.behavior.y - 300.0)) * 0.8;
+        let [cx, cy] = self.display_position();
+        let x = (point[0] - (cx - 160.0)) * 0.8;
+        let y = (point[1] - (cy - 300.0)) * 0.8;
         if !(-6.0..262.0).contains(&x) || !(-6.0..262.0).contains(&y) {
             return (false, false);
         }
@@ -999,7 +1087,13 @@ impl StageEvaluator {
 
         let was_resting = self.accepts_hover_interaction();
         if !dragging {
-            self.behavior.advance(dt);
+            if let Some(chase) = &mut self.bag_chase {
+                if !chase.advance(dt) { self.bag_chase = None; }
+            } else if let Some(perch) = &mut self.window_perch {
+                if !perch.advance(dt) { self.window_perch = None; }
+            } else {
+                self.behavior.advance(dt);
+            }
         }
 
         // Hover feedback can decorate an idle pose, while the action timeline keeps running.
@@ -1022,7 +1116,7 @@ impl StageEvaluator {
             0
         };
         let active_pet = self.petting.engaged;
-        let sleeping = self.behavior.phase == Phase::Rest && self.behavior.rest_clip() == "sleep";
+        let sleeping = self.window_perch.map_or_else(|| self.behavior.phase == Phase::Rest && self.behavior.rest_clip() == "sleep", |perch| perch.resting());
         if sleeping && active_pet {
             self.drowsy_head_lift = (self.drowsy_head_lift + dt * 2.1).min(1.0);
         } else {
@@ -1064,19 +1158,48 @@ impl StageEvaluator {
             self.phase_anchor = Some(anchor);
         }
 
-        let pose = self.daily_pose();
+        let pose = if let Some(chase) = self.bag_chase {
+            let (clip, time, bridge, left) = chase.pose(self.behavior.walk_stride_stage_px, self.behavior.walk_cycle_secs);
+            if let Some(angle) = chase.slope() {
+                self.atlas.wall_stride(time, angle, left)
+            } else if clip == "play" {
+                self.atlas.key_frame(clip, time as usize, left)
+            } else if self.atlas.has_clip(clip) {
+                self.atlas.sample_clip(clip, time, bridge, false, left)
+            } else {
+                self.atlas.key_frame("frontsit", 0, false)
+            }
+        } else if let Some(perch) = self.window_perch {
+            if let Some((clip, t, bridge)) = perch.ground_pose(self.behavior.walk_stride_stage_px, self.behavior.walk_cycle_secs) {
+                if let Some(angle) = perch.bank() {
+                    self.atlas.window_stride(t, angle, perch.ground_left(), perch.corner_position())
+                } else if self.atlas.has_clip(clip) {
+                    self.atlas.sample_clip(clip, t, bridge, false, perch.ground_left())
+                } else if clip == "wake-to-stand" {
+                    self.atlas.sample_clip("settle", 0.95 - t, true, false, perch.ground_left())
+                } else {
+                    self.atlas.key_frame("walk", 0, perch.ground_left())
+                }
+            } else {
+                let (index, mirror) = perch.pose(self.petting.engaged && head);
+                self.atlas.key_frame(crate::window_perch::CLIP, index, mirror)
+            }
+        } else {
+            self.daily_pose()
+        };
         self.displayed = Some(pose.clone());
 
+        let [pose_x, pose_y] = self.display_position();
         let local_hand = [
-            self.hand_point[0] - (self.behavior.x - 160.0),
-            self.hand_point[1] - (self.behavior.y - 300.0),
+            self.hand_point[0] - (pose_x - 160.0),
+            self.hand_point[1] - (pose_y - 300.0),
         ];
 
         let gaze_target = if accepts_hover && !sleeping {
             raw_gaze_pt.map(|pt| {
-                let mx = (pt[0] - (self.behavior.x - 160.0)) * 0.8;
-                let my = (pt[1] - (self.behavior.y - 300.0)) * 0.8;
-                let face = if self.behavior.rest_clip() == "frontsit" {
+                let mx = (pt[0] - (pose_x - 160.0)) * 0.8;
+                let my = (pt[1] - (pose_y - 300.0)) * 0.8;
+                let face = if self.window_perch.is_none() && self.behavior.rest_clip() == "frontsit" {
                     self.atlas.key_frame("frontsit", 0, false).landmark.face
                 } else {
                     pose.landmark.face
@@ -1145,7 +1268,7 @@ impl StageEvaluator {
     pub fn caption_text(&self, music_title: Option<&str>) -> String {
         if self.petting.engaged {
             let sleeping =
-                self.behavior.rest_clip() == "sleep" && self.behavior.phase == Phase::Rest;
+                self.window_perch.map_or_else(|| self.behavior.rest_clip() == "sleep" && self.behavior.phase == Phase::Rest, |perch| perch.resting());
             if sleeping {
                 "唔，梦里蹭蹭".into()
             } else if self.petting.head {
@@ -1234,6 +1357,8 @@ impl StageEvaluator {
 
     /// 热重载 `.petpack` 动作与道具图集（保留当前舞台位置与日常状态）。
     pub fn reload_atlas(&mut self, atlas: Jb6Atlas) {
+        self.window_perch = None;
+        self.bag_chase = None;
         Self::configure_motion(&atlas, &mut self.behavior);
         self.atlas = atlas;
         self.displayed = None;

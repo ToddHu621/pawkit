@@ -1,9 +1,11 @@
+pub mod bag_chase;
 pub mod behavior;
 pub mod jb6_book;
 pub mod landmarks;
 pub mod office;
 pub mod petpack;
 pub mod petting;
+pub mod window_perch;
 pub mod touch_deform;
 
 #[cfg(test)]
@@ -139,7 +141,7 @@ mod tests {
 
         let paths = AssetPaths::discover().expect("应能自动发现进宝 assets 目录");
         let atlas = Jb6Atlas::load(&paths).expect("原生动图画格图集应正常加载");
-        assert_eq!(atlas.total_frames, 206);
+        assert_eq!(atlas.total_frames, 206 + crate::window_perch::FRAME_COUNT + crate::window_perch::CLIMB_FRAMES);
         assert!(
             atlas.water_bowl.is_some(),
             "应自动加载独立静止水碗道具 water_bowl.png"

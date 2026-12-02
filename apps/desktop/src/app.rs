@@ -16,8 +16,9 @@ use crate::care::notify_queue::{
 use crate::care::reminders::{
     acknowledge_reminder_id, acknowledge_reminder_kind, dismiss_reminder_id,
     mark_reminder_presented, poll_due_snoozed_reminders_when, revert_presented_to_pending,
-    snooze_reminder, upsert_reminder, upsert_sedentary_reminder, upsert_water_reminder,
-    CalendarEventPhase, DEFAULT_CARE_VALID_SECS, DEFAULT_SNOOZE_SECS,
+    snooze_reminder, todo_reminder_id, upsert_reminder, upsert_sedentary_reminder,
+    upsert_todo_reminder, upsert_water_reminder, CalendarEventPhase, DEFAULT_CARE_VALID_SECS,
+    DEFAULT_SNOOZE_SECS, DEFAULT_TODO_VALID_SECS,
 };
 use crate::care::{CompanionTrigger, DualWeatherService, HealthAndCareRuntime};
 use crate::config::{
@@ -56,7 +57,9 @@ use eframe::egui::{self, Pos2, Rect, ViewportBuilder, ViewportClass, ViewportId}
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+mod bag_play;
 mod office_mode;
+mod window_perch;
 mod floating_paw;
 mod frame_updates;
 pub(crate) mod petpacks;
@@ -775,8 +778,11 @@ pub struct CompanionApp {
     pub ai_sessions_svc: LazyAiSessionService,
     ai_session_jump_rx: std::sync::mpsc::Receiver<(String, Result<(), String>)>,
     ai_session_jump_tx: std::sync::mpsc::Sender<(String, Result<(), String>)>,
+    pub(super) ai_session_transition_meta:
+        std::collections::HashMap<(String, String), (Option<String>, Option<String>)>,
     pub(crate) stock_svc: LazyStockWatchService,
     last_stock_visibility: Option<(bool, bool)>,
+    pub(crate) audio_mixer_svc: crate::assist::audio_mixer::AudioMixerService,
     pub plugin_registry: pawkit_core::PluginRegistry,
     external_plugins: Option<pawkit_ext::ExternalPluginHost>,
     pub theme_packs: pawkit_ext::ThemePackRegistry,
@@ -792,6 +798,8 @@ pub struct CompanionApp {
     pub settings_ui: SettingsBookUi,
     pub active_drawer: Option<ActiveDrawer>,
     office_input: office_mode::OfficeInputMonitor,
+    window_perch: window_perch::PerchController,
+    bag_play: bag_play::BagPlay,
     pub bubble: Option<SpeechBubble>,
     pub autostart: bool,
     pub compat_running: bool,
@@ -864,7 +872,7 @@ impl CompanionApp {
         health.restore_from_daily(&daily, &settings, now.timestamp());
 
         let mut behavior = Behavior::new(seed, settings.profile.personality);
-        behavior.automatic = settings.auto_schedule && !settings.office_mode;
+        behavior.automatic = settings.auto_schedule && settings.pet_display_mode() == crate::config::PetDisplayMode::Daily;
         behavior.set_use_bed_prop(settings.show_bed_when_sleeping);
         behavior.set_compact_mode(settings.compact_mode);
         behavior.set_edge_peek(settings.edge_dock.is_some());
@@ -872,7 +880,7 @@ impl CompanionApp {
         behavior.restore_daily_pet_quotas(&today_str, daily.pet_meals_today, daily.pet_drinks_today);
         if settings.edge_dock.is_none() {
             if settings.office_mode {
-                behavior.request_sitting_action_for_secs(SittingAction::Blink, 5);
+                behavior.enter_office();
             } else if behavior.current == Activity::FrontSit {
                 // 初次唤醒端坐时眯眼蹭蹭向主人撒娇问好，播完一遍立即进入安静陪伴停顿
                 behavior.request_sitting_action_for_secs(SittingAction::PetHead, 45);
@@ -944,6 +952,15 @@ impl CompanionApp {
         }
         let stock_svc = LazyStockWatchService::new(init_stock_cfg, ctx.clone());
 
+        let audio_ctx = ctx.clone();
+        let audio_vol_installed = crate::assist::toolbox_data::ToolboxTool::Volume
+            .is_installed(&settings.disabled_plugins);
+        let audio_mixer_svc = crate::assist::audio_mixer::AudioMixerService::start(
+            settings.toolbox.volume.clone(),
+            audio_vol_installed,
+            move || audio_ctx.request_repaint(),
+        );
+
         let plugin_registry = plugins::build_builtin_registry(&settings);
         let theme_packs = pawkit_ext::ThemePackRegistry::scan(&plugins::theme_search_roots());
         let last_plugin_sync_sig = (
@@ -956,6 +973,7 @@ impl CompanionApp {
 
         let mut renderer = StageRenderer::default();
         renderer.paw_panel.active_tab = settings.paw_default_tab;
+        renderer.paw_panel.toolbox_state.ensure_loaded();
 
         let mut notify_queue = NotifyQueue::new();
         let mut greeting_item = NotifyItem::simple(
@@ -989,8 +1007,10 @@ impl CompanionApp {
             ai_sessions_svc,
             ai_session_jump_rx,
             ai_session_jump_tx,
+            ai_session_transition_meta: std::collections::HashMap::new(),
             stock_svc,
             last_stock_visibility: None,
+            audio_mixer_svc,
             plugin_registry,
             external_plugins: None,
             theme_packs,
@@ -1003,6 +1023,8 @@ impl CompanionApp {
             settings_ui: SettingsBookUi::default(),
             active_drawer: None,
             office_input: office_mode::OfficeInputMonitor::default(),
+            window_perch: Default::default(),
+            bag_play: Default::default(),
             bubble: None,
             autostart,
             compat_running,
@@ -1182,7 +1204,21 @@ impl CompanionApp {
         });
         let base_ox = if self.settings.compact_mode { COMPACT_X_OFFSET } else { 0.0 };
         let cur_world_cat_x = self.stage.behavior.x as f32 + base_ox;
-        let corridor_rect = if self.settings.office_mode {
+        let corridor_rect = if let Some(perch) = self.stage.window_perch {
+            let (near, far) = perch.travel_extents();
+            let flight = Rect::from_min_max(
+                Pos2::new(cur_world_cat_x + near[0] as f32 - 158.0, WORLD_GROUND_Y + near[1] as f32 - 216.0),
+                Pos2::new(cur_world_cat_x + far[0] as f32 + 158.0, WORLD_GROUND_Y + far[1] as f32 + 182.0),
+            );
+            Some(corridor_rect.map_or(flight, |corridor| corridor.union(flight)))
+        } else if let Some(chase) = self.stage.bag_chase {
+            let [dx, dy] = chase.destination().map(|n| n as f32);
+            let route = Rect::from_min_max(
+                Pos2::new(cur_world_cat_x + dx.min(0.0) - 160.0, WORLD_GROUND_Y + dy.min(0.0) - 250.0),
+                Pos2::new(cur_world_cat_x + dx.max(0.0) + 160.0, WORLD_GROUND_Y + dy.max(0.0) + 22.0),
+            );
+            Some(corridor_rect.map_or(route, |corridor| corridor.union(route)))
+        } else if self.settings.office_mode {
             let desk = crate::ui::office::desk::world_bounds(
                 cur_world_cat_x, self.stage.atlas.office_scene_scale(),
             );
@@ -1218,7 +1254,7 @@ impl CompanionApp {
             cur_world_cat_x
         };
         let wa = self.last_work_area_px.unwrap_or((0, 0, 1920, 1040));
-        let ppp = ppp.clamp(0.5, 4.0);
+        let ppp = ppp.clamp(0.25, 4.0);
         let saved = if self.settings.compact_mode {
             self.settings.compact_pos
         } else {
@@ -1284,7 +1320,7 @@ impl CompanionApp {
             self.stage.behavior.set_prop_limits(None, visible_props);
             return;
         };
-        let ppp = ppp.clamp(0.5, 4.0);
+        let ppp = ppp.clamp(0.25, 4.0);
         let cat_x = self.stage.behavior.x as f32;
         let (visible_x, _) = resolved_cat_screen_anchor(Some(origin), cat_x, false, ppp, work_area);
         // Native placement already draws with this clamped origin. Adopt it
@@ -1391,9 +1427,40 @@ impl CompanionApp {
         let tx = self.ai_session_jump_tx.clone();
         let ctx = self.egui_ctx.clone();
         let tid = thread_id.clone();
-        if let Err(msg) = crate::shell::ai_session_jump::open_ai_session_async(
+        let snap = self.ai_sessions_svc.snapshot();
+        let target_provider = crate::assist::ai_sessions::AgentProvider::from_id_str(&provider);
+        let matched = snap.sessions.iter().find(|s| {
+            s.key.thread_id == thread_id
+                && (s.key.provider.id_str() == provider
+                    || target_provider == Some(s.key.provider))
+        });
+        let canonical_provider = target_provider
+            .map(|p| p.id_str().to_string())
+            .unwrap_or_else(|| provider.clone());
+        let cached_meta = self
+            .ai_session_transition_meta
+            .get(&(canonical_provider, thread_id.clone()))
+            .or_else(|| {
+                self.ai_session_transition_meta
+                    .get(&(provider.clone(), thread_id.clone()))
+            });
+        let cwd = matched
+            .and_then(|s| s.cwd.clone().filter(|c| !c.trim().is_empty()))
+            .or_else(|| {
+                matched
+                    .map(|s| s.project_name.trim().to_string())
+                    .filter(|p| !p.is_empty())
+            })
+            .or_else(|| cached_meta.and_then(|(c, _)| c.clone()));
+        let title = matched
+            .map(|s| s.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| cached_meta.and_then(|(_, t)| t.clone()));
+        if let Err(msg) = crate::shell::ai_session_jump::open_ai_session_with_context_async(
             provider,
             thread_id.clone(),
+            cwd,
+            title,
             move |res| {
                 let _ = tx.send((tid, res));
                 ctx.request_repaint();
@@ -1412,6 +1479,7 @@ impl CompanionApp {
             NotifyAction::DrinkWater => Some(BubbleAction::DrinkWater),
             NotifyAction::DoStretch => Some(BubbleAction::DoStretch),
             NotifyAction::MarkCareTask(id) => Some(BubbleAction::MarkCareTask(id.clone())),
+            NotifyAction::CompleteTodo(id) => Some(BubbleAction::CompleteTodo(id.clone())),
             NotifyAction::OpenCalendar(provider) => Some(BubbleAction::OpenCalendar(*provider)),
             NotifyAction::OpenYarnDrawer => Some(BubbleAction::OpenDrawer(ActiveDrawer::Yarn)),
             NotifyAction::OpenBowlDrawer => Some(BubbleAction::OpenDrawer(ActiveDrawer::Bowl)),
@@ -1468,6 +1536,7 @@ impl CompanionApp {
             Some(BubbleAction::DrinkWater) => NotifyAction::DrinkWater,
             Some(BubbleAction::DoStretch) => NotifyAction::DoStretch,
             Some(BubbleAction::MarkCareTask(id)) => NotifyAction::MarkCareTask(id),
+            Some(BubbleAction::CompleteTodo(id)) => NotifyAction::CompleteTodo(id),
             Some(BubbleAction::OpenDrawer(ActiveDrawer::Yarn)) => NotifyAction::OpenYarnDrawer,
             Some(BubbleAction::OpenDrawer(ActiveDrawer::Bowl)) => NotifyAction::OpenBowlDrawer,
             Some(BubbleAction::OpenDrawer(ActiveDrawer::Bed)) => NotifyAction::None,
@@ -1513,7 +1582,10 @@ impl CompanionApp {
                 item.can_snooze && item.category != NotifyCategory::MailOtp;
             if matches!(
                 item.category,
-                NotifyCategory::Hydration | NotifyCategory::Sedentary | NotifyCategory::Care
+                NotifyCategory::Hydration
+                    | NotifyCategory::Sedentary
+                    | NotifyCategory::Care
+                    | NotifyCategory::Todo
             ) {
                 let _ = mark_reminder_presented(&mut self.daily, &item.dedup_key);
             }
@@ -1559,9 +1631,14 @@ impl CompanionApp {
         });
     }
 
+    fn daily_pet_actions(&self) -> bool {
+        self.settings.pet_display_mode() == crate::config::PetDisplayMode::Daily
+            && !self.user_hidden && !self.pure_capsule_mode
+    }
+
     /// 当通知或新消息到来时（桌面陪伴模式下），让进宝抬头端坐或轻蹭撒娇提醒主人，避免打断干饭/喝水。
     fn nudge_sit_up_alert(&mut self, hold_secs: i64) {
-        if self.settings.edge_dock.is_some() {
+        if !self.daily_pet_actions() || self.stage.window_perch.is_some() || self.bag_play.busy() {
             return;
         }
         if self.stage.behavior.current == Activity::FrontSit {
@@ -1683,6 +1760,8 @@ impl CompanionApp {
         self.sync_music(media_snap.as_ref());
         let media_playing = media_snap.as_ref().is_some_and(|m| m.playing);
 
+        self.sync_bag_chase(locked, currently_dragging);
+        self.sync_window_perch(now_inst, locked, currently_dragging);
         let raw_stage_pos = self.advance_pet(
             frame_time, cursor_in_window, currently_dragging, locked, closed_before_render,
             media_playing,
@@ -1708,13 +1787,16 @@ impl CompanionApp {
             .paw_panel
             .set_stock_snapshot(std::sync::Arc::clone(&stock_snap));
         self.settings_ui.stock_snap = stock_snap;
+        self.renderer
+            .paw_panel
+            .set_audio_mixer_snapshot(self.audio_mixer_svc.snapshot());
         self.sync_plugins_and_themes_if_changed(ctx);
         self.poll_plugins_and_push_ui(ctx);
         self.poll_notice_api(ctx, now_inst);
         self.poll_ai_sessions_and_push_ui();
         self.sync_backdrop_luma_sampler(ctx);
         let monitors = self.monitor_areas.snapshot();
-        let main_ppp = ctx.pixels_per_point().max(0.5);
+        let main_ppp = ctx.pixels_per_point().max(0.25);
         let main_wa = self.last_work_area_px.unwrap_or_else(|| {
             monitors
                 .first()
@@ -2148,7 +2230,7 @@ impl CompanionApp {
     }
 
     fn handle_companion_trigger(&mut self, now: chrono::DateTime<Local>, trig: CompanionTrigger) {
-        let docked = self.settings.edge_dock.is_some();
+        let animate_pet = self.daily_pet_actions();
         let now_unix = now.timestamp();
         match trig {
             CompanionTrigger::WaterDue => {
@@ -2180,7 +2262,7 @@ impl CompanionApp {
                 if !upsert_sedentary_reminder(&mut self.daily, minutes, now_unix) {
                     return;
                 }
-                if !docked && self.pet_reminder_enabled(crate::config::ReminderGroup::Health) {
+                if animate_pet && self.pet_reminder_enabled(crate::config::ReminderGroup::Health) {
                     self.stage.behavior.request_gesture(true);
                 }
                 let mut item = NotifyItem::simple(
@@ -2199,7 +2281,7 @@ impl CompanionApp {
             CompanionTrigger::FocusFinished { minutes } => {
                 self.stage.behavior.focus_locked = false;
                 self.stage.behavior.release_manual_hold();
-                if !docked && self.pet_reminder_enabled(crate::config::ReminderGroup::Other) {
+                if animate_pet && self.pet_reminder_enabled(crate::config::ReminderGroup::Other) {
                     self.stage.behavior.request_gesture(true);
                 }
                 let mut item = NotifyItem::simple(
@@ -2241,7 +2323,7 @@ impl CompanionApp {
                 self.push_notify_item(item);
             }
             CompanionTrigger::OffWorkNow => {
-                if !docked && self.pet_reminder_enabled(crate::config::ReminderGroup::Other) {
+                if animate_pet && self.pet_reminder_enabled(crate::config::ReminderGroup::Other) {
                     self.stage.behavior.request_gesture(true);
                 }
                 let mut item = NotifyItem::simple(
@@ -2317,6 +2399,57 @@ impl CompanionApp {
                 item.can_snooze = false;
                 self.push_notify_item(item);
             }
+            CompanionTrigger::TodoDue {
+                todo_id,
+                title,
+                remind_time,
+                nag_until_done,
+                is_renudge,
+            } => {
+                let valid_secs = now
+                    .date_naive()
+                    .and_hms_opt(23, 59, 59)
+                    .and_then(|end_naive| end_naive.and_local_timezone(Local).earliest())
+                    .map(|end_dt| end_dt.timestamp().saturating_sub(now_unix).max(1800))
+                    .unwrap_or(DEFAULT_TODO_VALID_SECS);
+                if !upsert_todo_reminder(
+                    &mut self.daily,
+                    &todo_id,
+                    &title,
+                    &remind_time,
+                    now_unix,
+                    valid_secs,
+                ) {
+                    return;
+                }
+                if self.pet_reminder_enabled(crate::config::ReminderGroup::Calendar) {
+                    self.nudge_sit_up_alert(60);
+                    if self.settings.paw_emphasis_enabled
+                        && !self.settings.paw_reduce_motion
+                        && !self.main_fullscreen_hidden
+                    {
+                        self.renderer.trigger_gentle_emphasis();
+                    }
+                }
+                let heading = if is_renudge {
+                    format!("待办还在等你 · {remind_time}")
+                } else {
+                    format!("到点待办 · {remind_time}")
+                };
+                let mut item = NotifyItem::simple(
+                    todo_reminder_id(&todo_id),
+                    NotifyCategory::Todo,
+                    NotifyPriority::Normal,
+                    heading,
+                    title,
+                    25.0,
+                );
+                item.cooldown_secs = if nag_until_done { 60.0 } else { 300.0 };
+                item.action_label = Some("已完成".to_string());
+                item.action = NotifyAction::CompleteTodo(todo_id);
+                item.can_snooze = true;
+                self.push_notify_item(item);
+            }
         }
     }
 
@@ -2376,13 +2509,16 @@ impl CompanionApp {
     }
 
     pub fn execute_command(&mut self, now: chrono::DateTime<Local>, cmd: StageCommand) {
+        if !self.daily_pet_actions() && matches!(cmd,
+            StageCommand::RequestActivity(_) | StageCommand::RequestSittingAction(_)
+            | StageCommand::RequestWakeStrollShowcase | StageCommand::TriggerCatStretchOnly
+            | StageCommand::RequestGroom) {
+            return;
+        }
+        self.interrupt_bag_command(&cmd);
+        if self.intercept_perch_command(&cmd) { return; }
         match cmd {
             StageCommand::RequestActivity(act) => {
-                if self.settings.edge_dock.is_some() {
-                    self.settings.edge_dock = None;
-                    self.stage.behavior.set_edge_peek(false);
-                    self.save_settings_with_feedback();
-                }
                 let starting_travel = matches!(act, Activity::Stroll | Activity::Eat | Activity::Drink | Activity::Play);
                 self.update_desktop_travel_limits(self.egui_ctx.pixels_per_point(), starting_travel);
                 if self.stage.behavior.can_request_prop(act) {
@@ -2391,27 +2527,12 @@ impl CompanionApp {
                 }
             }
             StageCommand::RequestSittingAction(sa) => {
-                if self.settings.edge_dock.is_some() {
-                    self.settings.edge_dock = None;
-                    self.stage.behavior.set_edge_peek(false);
-                    self.save_settings_with_feedback();
-                }
                 self.stage.behavior.request_sitting_action(sa);
             }
             StageCommand::RequestWakeStrollShowcase => {
-                if self.settings.edge_dock.is_some() {
-                    self.settings.edge_dock = None;
-                    self.stage.behavior.set_edge_peek(false);
-                    self.save_settings_with_feedback();
-                }
                 self.stage.behavior.request_wake_stroll_showcase();
             }
             StageCommand::TriggerCatStretchOnly => {
-                if self.settings.edge_dock.is_some() {
-                    self.settings.edge_dock = None;
-                    self.stage.behavior.set_edge_peek(false);
-                    self.save_settings_with_feedback();
-                }
                 self.stage.behavior.request_gesture(true);
             }
             command @ (StageCommand::RequestStretch
@@ -2419,15 +2540,10 @@ impl CompanionApp {
             | StageCommand::RecordSedentaryStand) => {
                 match self.health.record_sedentary_stand(&mut self.daily, Instant::now()) {
                     Ok(true) => {
-                        if matches!(command, StageCommand::RequestStretch) && self.settings.edge_dock.is_some() {
-                            self.settings.edge_dock = None;
-                            self.stage.behavior.set_edge_peek(false);
-                            self.save_settings_with_feedback();
-                        }
                         self.notify_queue.clear_category(NotifyCategory::Sedentary);
                         self.sync_bubble_from_queue();
-                        if self.settings.edge_dock.is_none() {
-                            self.stage.behavior.request_gesture(true);
+                        if self.daily_pet_actions() {
+                            self.execute_command(now, StageCommand::TriggerCatStretchOnly);
                         }
                         if matches!(command, StageCommand::ConfirmUserStretched) {
                             self.say_bubble(
@@ -2451,22 +2567,17 @@ impl CompanionApp {
                 }
             }
             StageCommand::RequestGroom => {
-                if self.settings.edge_dock.is_some() {
-                    self.settings.edge_dock = None;
-                    self.stage.behavior.set_edge_peek(false);
-                    self.save_settings_with_feedback();
-                }
                 self.stage.behavior.request_gesture(false);
             }
             StageCommand::ResumeAutoSchedule => {
                 self.settings.auto_schedule = true;
                 self.save_settings_with_feedback();
-                self.stage.behavior.resume_auto();
+                if self.daily_pet_actions() { self.stage.behavior.resume_auto(); }
             }
             StageCommand::StartFocus(mins) => {
                 self.health.start_focus(mins);
                 self.stage.behavior.focus_locked = true;
-                if self.settings.edge_dock.is_none() {
+                if self.daily_pet_actions() {
                     self.update_desktop_travel_limits(self.egui_ctx.pixels_per_point(), true);
                     let sleep_act = if self.settings.show_bed_when_sleeping {
                         Activity::BedSleep
@@ -2533,7 +2644,10 @@ impl CompanionApp {
                                 CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
                                 COINIT_DISABLE_OLE1DDE,
                             };
-                            use windows::Win32::UI::Shell::ShellExecuteW;
+                            use windows::Win32::UI::Shell::{
+                                ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+                                SHELLEXECUTEINFOW,
+                            };
                             use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
                             let com = CoInitializeEx(
@@ -2543,14 +2657,15 @@ impl CompanionApp {
                             .is_ok();
                             let dir_w: Vec<u16> =
                                 target.as_os_str().encode_wide().chain(Some(0)).collect();
-                            let _ = ShellExecuteW(
-                                None,
-                                w!("explore"),
-                                PCWSTR(dir_w.as_ptr()),
-                                None,
-                                None,
-                                SW_SHOWNORMAL,
-                            );
+                            let mut info = SHELLEXECUTEINFOW {
+                                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                                fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+                                lpVerb: w!("explore"),
+                                lpFile: PCWSTR(dir_w.as_ptr()),
+                                nShow: SW_SHOWNORMAL.0,
+                                ..Default::default()
+                            };
+                            let _ = ShellExecuteExW(&mut info);
                             if com {
                                 CoUninitialize();
                             }
@@ -2566,11 +2681,13 @@ impl CompanionApp {
                 self.health.record_drink(&mut self.daily, now);
                 let _ = acknowledge_reminder_kind(&mut self.daily, PersistedReminderKind::Water);
                 self.notify_queue.clear_category(NotifyCategory::Hydration);
-                if self.settings.edge_dock.is_none() {
+                if self.daily_pet_actions() {
                     self.update_desktop_travel_limits(self.egui_ctx.pixels_per_point(), true);
                     if self.stage.behavior.can_request_prop(Activity::Drink) {
                         self.renderer.acknowledge_prop_action(Activity::Drink);
-                        self.stage.trigger_drink();
+                        if !self.intercept_perch_command(&StageCommand::RequestActivity(Activity::Drink)) {
+                            self.stage.trigger_drink();
+                        }
                     }
                 } else {
                     self.renderer.trigger_water_cup(5.0);
@@ -2659,6 +2776,20 @@ impl CompanionApp {
                 if let Some(title) = done_title {
                     self.say_bubble(format!("已完成「{title}」"), "", None, None, 4.5);
                 }
+            }
+            StageCommand::CompleteTodo(id) => {
+                let today_str = now.format("%Y-%m-%d").to_string();
+                let done_title = self.daily.complete_todo_by_id(&id, &today_str);
+                let rem_id = todo_reminder_id(&id);
+                let _ = acknowledge_reminder_id(&mut self.daily, &rem_id);
+                self.renderer.paw_panel.forget_retained_notice(&rem_id);
+                self.reviewed_reminder.take_if(|(rk, _)| rk == &rem_id);
+                self.notify_queue.clear_key(&rem_id);
+                self.sync_bubble_from_queue();
+                if let Some(t) = done_title {
+                    self.say_bubble(format!("已完成「{t}」"), "", None, None, 4.0);
+                }
+                self.egui_ctx.request_repaint();
             }
             StageCommand::ResetFoodBag => {
                 self.settings.food.opened_date = now.format("%Y-%m-%d").to_string();
@@ -3150,6 +3281,7 @@ impl CompanionApp {
                     PawBagAction::DrinkWater => Some(BubbleAction::DrinkWater),
                     PawBagAction::DoStretch => Some(BubbleAction::DoStretch),
                     PawBagAction::MarkCareDone(id) => Some(BubbleAction::MarkCareTask(id)),
+                    PawBagAction::CompleteTodo(id) => Some(BubbleAction::CompleteTodo(id)),
                     PawBagAction::OpenTab(crate::config::PawTab::Calendar) => Some(BubbleAction::OpenCalendar(
                         if item.icon == crate::ui::theme::PawBagIcon::TencentMeeting {
                             crate::assist::calendar::MeetingProvider::TencentMeeting
@@ -3336,7 +3468,7 @@ impl CompanionApp {
             StageCommand::TriggerPreview(showcase) => {
                 self.user_hidden = false;
                 self.active_drawer = None;
-                let docked = self.settings.edge_dock.is_some();
+                let animate_pet = self.daily_pet_actions();
                 match showcase {
                     PreviewShowcase::Messenger => {
                         self.flash_svc.preview();
@@ -3372,7 +3504,7 @@ impl CompanionApp {
                         );
                     }
                     PreviewShowcase::Sedentary => {
-                        if !docked {
+                        if animate_pet {
                             self.stage.behavior.request_gesture(true);
                         }
                         let mins = self.settings.sedentary_mins;
@@ -3387,7 +3519,7 @@ impl CompanionApp {
                     }
                     PreviewShowcase::FocusFinished => {
                         let mins = self.settings.focus_default_mins;
-                        if !docked {
+                        if animate_pet {
                             self.stage.behavior.request_gesture(true);
                         }
                         self.set_preview_bubble(
@@ -3457,7 +3589,7 @@ impl CompanionApp {
                         );
                     }
                     PreviewShowcase::OffWork => {
-                        if !docked {
+                        if animate_pet {
                             self.stage.behavior.request_gesture(true);
                         }
                         self.set_preview_bubble(
@@ -3727,6 +3859,24 @@ impl CompanionApp {
                 self.nudge_sit_up_alert(6);
                 self.egui_ctx.request_repaint();
             }
+            StageCommand::UpdateToolboxConfig(cfg) => {
+                let mut next = *cfg;
+                next.sanitize();
+                if self.settings.toolbox != next {
+                    let vol_changed = self.settings.toolbox.volume != next.volume;
+                    self.settings.toolbox = next;
+                    if vol_changed {
+                        self.audio_mixer_svc
+                            .update_config(self.settings.toolbox.volume.clone());
+                    }
+                    self.save_settings_with_feedback();
+                    self.egui_ctx.request_repaint();
+                }
+            }
+            StageCommand::AudioMixer(cmd) => {
+                self.audio_mixer_svc.send(cmd);
+                self.egui_ctx.request_repaint();
+            }
         }
     }
 }
@@ -3840,7 +3990,7 @@ impl CompanionApp {
         self.save_settings_with_feedback();
 
         // 同步桌宠舞台状态与行为参数
-        self.stage.behavior.automatic = self.settings.auto_schedule && !self.settings.office_mode;
+        self.stage.behavior.automatic = self.settings.auto_schedule && self.daily_pet_actions();
         self.stage.behavior.set_use_bed_prop(self.settings.show_bed_when_sleeping);
         self.stage.behavior.set_compact_mode(self.settings.compact_mode);
         self.stage.behavior.set_edge_peek(self.settings.edge_dock.is_some());
@@ -3884,6 +4034,15 @@ impl CompanionApp {
             stock_cfg.enabled = false;
         }
         self.stock_svc.update_config(stock_cfg);
+        self.audio_mixer_svc
+            .update_config(self.settings.toolbox.volume.clone());
+        let vol_installed = crate::assist::toolbox_data::ToolboxTool::Volume
+            .is_installed(&self.settings.disabled_plugins);
+        self.audio_mixer_svc.set_enabled(vol_installed);
+        self.renderer
+            .paw_panel
+            .toolbox_state
+            .ensure_subview_installed(&self.settings.disabled_plugins);
         self.bt_svc.sync_enabled(
             !self.settings.disabled_plugins.contains("device-hud")
                 && (self.settings.bluetooth_battery_remind
@@ -3929,8 +4088,15 @@ impl CompanionApp {
     }
 
     fn poll_notice_api(&mut self, ctx: &egui::Context, now_inst: Instant) {
-        self.notice_server
-            .sync(self.settings.notice_api_enabled, self.settings.notice_api_port, ctx);
+        let ai_sessions_active = self.settings.ai_sessions.enabled
+            && !self.settings.disabled_plugins.contains("ai-sessions");
+        let server_enabled = self.settings.notice_api_enabled || ai_sessions_active;
+        self.notice_server.sync_with_fallback(
+            server_enabled,
+            self.settings.notice_api_port,
+            !self.settings.notice_api_enabled,
+            ctx,
+        );
         crate::shell::notice_server::set_ui_snapshot(
             ctx,
             self.notice_server.snapshot(self.settings.notice_api_port),
@@ -3985,7 +4151,7 @@ impl CompanionApp {
                 }
                 crate::shell::notice_server::NoticeApiEvent::PetSignal { signal } => {
                     use crate::shell::notice_server::NoticePetSignal;
-                    let can_animate = self.settings.edge_dock.is_none()
+                    let can_animate = self.daily_pet_actions()
                         && !self.user_hidden
                         && !self.main_fullscreen_hidden;
                     match signal {

@@ -374,6 +374,14 @@ pub struct PawCushionStyle {
 }
 
 impl PawCushionStyle {
+    pub(crate) fn floating_size(ui_scale: f32) -> f32 {
+        (38.0 * ui_scale.min(1.12)).clamp(34.0, 42.0)
+    }
+
+    pub(crate) fn body_radius(size: f32) -> f32 {
+        17.0 * (size / 40.0).max(0.35)
+    }
+
     pub fn from_paw_color(paw: PawColor) -> Self {
         let base = paw_color_to_color32(paw);
         let luma = paw.luma();
@@ -588,7 +596,7 @@ fn paint_sphere_body_rotated(
     let hover_t = hover_t.clamp(0.0, 1.0);
     let s = (size / 40.0).max(0.35);
     let c = center + Vec2::new(0.0, -0.9 * hover_t * s);
-    let r = 17.0 * s;
+    let r = PawCushionStyle::body_radius(size);
 
     // 0. 饱满同色 3D 球面调色板：完全由 base 本色派生，中心保留纯正饱和本色，杜绝过曝发白
     let light =
@@ -836,6 +844,7 @@ pub enum PawBagIcon {
     Message,
     Calendar,
     TencentMeeting,
+    Todo,
     Battery,
     Bluetooth,
     Volume,
@@ -868,6 +877,7 @@ impl PawBagIcon {
             Self::DingTalk => "钉钉有新提醒",
             Self::Calendar => "日程即将开始",
             Self::TencentMeeting => "腾讯会议提醒",
+            Self::Todo => "待办提醒",
             Self::Message => "新消息",
             Self::Battery => "外设低电量",
             Self::Bluetooth => "蓝牙连接状态",
@@ -1048,6 +1058,7 @@ pub fn paint_treasure_bag_cushion_rotated(
         | PawBagIcon::Ai
         | PawBagIcon::Weather
         | PawBagIcon::OffWork
+        | PawBagIcon::Todo
         | PawBagIcon::Message => {
             paint_reminder_glyph(painter, c, badge_r, icon, white, spin_rad);
         }
@@ -1201,6 +1212,7 @@ pub fn event_icon_colors(icon: PawBagIcon) -> (Color32, Color32) {
             Color32::from_rgb(255, 239, 238),
         ),
         PawBagIcon::TencentMeeting => (Color32::from_rgb(0, 108, 255), SAPPHIRE_LIGHT),
+        PawBagIcon::Todo => (SAGE, SAGE_LIGHT),
         PawBagIcon::Message => (SAGE, SAGE_LIGHT),
         PawBagIcon::Battery => (CORAL_WARN, CORAL_LIGHT),
         PawBagIcon::Bluetooth | PawBagIcon::Volume => (SAPPHIRE, SAPPHIRE_LIGHT),
@@ -1286,6 +1298,14 @@ fn semantic_glyph_palette(icon: PawBagIcon, is_dark: bool) -> (Color32, Color32)
         (PawBagIcon::OffWork, false) => (
             Color32::from_rgb(5, 150, 105),
             Color32::from_rgb(255, 255, 255),
+        ),
+        (PawBagIcon::Todo, true) => (
+            Color32::from_rgb(52, 211, 153),
+            Color32::from_rgb(16, 46, 36),
+        ),
+        (PawBagIcon::Todo, false) => (
+            Color32::from_rgb(16, 138, 92),
+            Color32::from_rgb(236, 253, 245),
         ),
         (PawBagIcon::Battery, true) => (
             Color32::from_rgb(248, 113, 113),
@@ -1971,6 +1991,21 @@ fn paint_reminder_glyph(
             line(at(0.0, -0.55), at(0.59, -0.05));
             box_shape(0.0, 0.21, 0.77, 0.47);
         }
+        PawBagIcon::Todo => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    at(-0.46, -0.46),
+                    at(0.46, -0.46),
+                    at(0.46, 0.46),
+                    at(-0.46, 0.46),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![at(-0.26, 0.02), at(-0.05, 0.24), at(0.28, -0.20)],
+                Stroke::new((radius * 0.16).max(0.95), ink),
+            ));
+        }
         PawBagIcon::Message => {
             box_shape(0.0, -0.07, 1.07, 0.68);
             painter.add(egui::Shape::convex_polygon(
@@ -2063,6 +2098,24 @@ pub fn paint_semantic_event_badge(
                 (2.05 * s).max(1.2),
                 primary,
             );
+        }
+        PawBagIcon::Todo => {
+            let box_r = Rect::from_center_size(center, Vec2::splat(13.6 * s));
+            let sw = (1.65 * s).max(1.1_f32);
+            painter.rect_filled(
+                box_r,
+                3.1 * s,
+                with_alpha_scaled(raw_primary, if skin.is_dark { 0.20 } else { 0.14 } * alpha),
+            );
+            painter.rect_stroke(box_r, 3.1 * s, Stroke::new(sw, primary), StrokeKind::Inside);
+            painter.add(egui::Shape::line(
+                vec![
+                    center + Vec2::new(-3.4 * s, 0.3 * s),
+                    center + Vec2::new(-0.7 * s, 3.0 * s),
+                    center + Vec2::new(3.8 * s, -2.5 * s),
+                ],
+                Stroke::new((1.85 * s).max(1.2_f32), primary),
+            ));
         }
         PawBagIcon::Mail => {
             let env = Rect::from_center_size(center, Vec2::new(16.2 * s, 11.8 * s));

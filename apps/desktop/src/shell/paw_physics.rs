@@ -547,6 +547,26 @@ impl PawGestureState {
         )
     }
 
+    /// A paw strike starts an ordinary, grabbable flight, without a new player launch event.
+    pub fn swat(&mut self, monitor: MonitorWorkArea, center_px: (i32, i32), angle: f32) -> bool {
+        if !self.is_idle() { return false; }
+        let bounds = MonitorBoundsPt::from_monitor(monitor, FLOATING_PAW_RADIUS_PT);
+        let center = bounds.clamp_center(bounds.px_to_local_pt(center_px.0, center_px.1));
+        let (sin, cos) = angle.sin_cos();
+        let mut velocity = Vec2::new(cos, sin) * 740.0;
+        // A swat close to a screen edge sends the toy back into reach.
+        if (center.x < bounds.min_x + 36.0 && velocity.x < 0.0)
+            || (center.x > bounds.max_x - 36.0 && velocity.x > 0.0) { velocity.x = -velocity.x; }
+        if (center.y < bounds.top_snap_y + 25.0 && velocity.y < 0.0)
+            || (center.y > bounds.max_y - 36.0 && velocity.y > 0.0) { velocity.y = -velocity.y; }
+        *self = Self::Flying {
+            locked_monitor: monitor, bounds, pos_pt: center, vel_pt_s: velocity,
+            bounces: 0, elapsed_secs: 0.0, spin_angle: 0.0,
+            angular_vel: if velocity.x < 0.0 { -22.0 } else { 22.0 }, taskbar_target: None,
+        };
+        true
+    }
+
     pub fn is_aiming(&self) -> bool {
         matches!(self, Self::Aiming { .. })
     }

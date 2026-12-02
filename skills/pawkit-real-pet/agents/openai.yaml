@@ -1,4 +1,4 @@
 interface:
   display_name: "小兜 · Pawkit 桌宠制作"
-  short_description: "制作真实感猫狗桌宠，验证日常动作、办公打字与趴睡、贴边眨眼和角色包"
-  default_prompt: "用 $pawkit-real-pet 更新这只小兜 · Pawkit 桌宠，沿用定稿外观，把办公打字、趴睡衔接和贴边眨眼做到可验收。"
+  short_description: "制作真实感猫狗桌宠，验证猫的爬窗与追拍、办公打字、趴睡和贴边眨眼"
+  default_prompt: "用 $pawkit-real-pet 更新这只小兜 · Pawkit 桌宠，沿用定稿外观，按所需的日常、办公或贴边动作制作，并验证动作衔接。"

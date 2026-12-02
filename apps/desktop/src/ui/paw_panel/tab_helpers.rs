@@ -116,6 +116,24 @@ pub(super) fn fit_single_line_galley(
     painter.layout_job(job)
 }
 
+/// 提取 `Galley` 首行基线 Y 偏移，用于分字号数值（如 `00:00` 与 `.00`）与顶栏日期/时间严格基线对齐。
+pub(super) fn galley_baseline_y(galley: &egui::Galley) -> f32 {
+    galley
+        .rows
+        .first()
+        .and_then(|row| row.glyphs.first())
+        .map_or(galley.size().y * 0.8, |glyph| glyph.pos.y)
+}
+
+/// 判断 `WS_EX_NOACTIVATE` 非激活窗口下 `TextEdit` 是否正请求或持有键盘焦点：
+/// egui 的 `resp.has_focus()` 在 `i.focused == false` 时恒为 `false`，会导致无法触发窗口激活的死锁；
+/// 因此必须联合检查 `memory.has_focus(id)` 与本帧点击/获焦状态。
+pub(super) fn text_edit_wants_focus(resp: &egui::Response) -> bool {
+    resp.has_focus()
+        || resp.ctx.memory(|m| m.has_focus(resp.id))
+        || ((resp.clicked() || resp.gained_focus()) && resp.enabled())
+}
+
 /// 绘制全系列同源纸墨双阶矢量空状态插画（遵循 `Paper → Ink` 单轴美学）。
 pub(super) fn paint_empty_illustration(
     painter: &egui::Painter,

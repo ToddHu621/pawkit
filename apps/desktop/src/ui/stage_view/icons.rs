@@ -456,6 +456,24 @@ pub(super) fn paint_bubble_kind_icon(
             );
             painter.circle_filled(center + Vec2::new(0.0, 1.8 * s), 1.2 * s, accent);
         }
+        BubbleKind::Todo => {
+            // 极简圆角待办勾选框 + 利落对勾
+            let box_r = Rect::from_center_size(center, Vec2::splat(7.8 * s));
+            painter.rect_stroke(
+                box_r,
+                1.8 * s,
+                Stroke::new(1.25 * s, accent),
+                StrokeKind::Inside,
+            );
+            painter.add(epaint::Shape::line(
+                vec![
+                    center + Vec2::new(-2.1 * s, 0.2 * s),
+                    center + Vec2::new(-0.4 * s, 1.9 * s),
+                    center + Vec2::new(2.4 * s, -1.6 * s),
+                ],
+                Stroke::new(1.45 * s, accent),
+            ));
+        }
         BubbleKind::AiSession => {
             // 四角星芒 + 右上小星点，表达 AI 会话智能运转与就绪反馈
             let v_diamond = vec![

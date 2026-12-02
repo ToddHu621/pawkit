@@ -1,4 +1,4 @@
-"""Read-only checks for Pawkit petpacks, office strips and edge blink landmarks."""
+"""Read-only checks for Pawkit petpacks, window perches, office strips and edge blinks."""
 
 import argparse
 import json
@@ -41,10 +41,10 @@ def asset_path(root, name, value, *, forbid_parent=False):
     return path
 
 
-def read_alpha(path, size=None):
+def read_alpha(path, size=None, formats=("PNG",)):
     with Image.open(path) as image:
-        if image.format != "PNG":
-            raise ValueError(f"{path.name}: expected a PNG")
+        if image.format not in formats:
+            raise ValueError(f"{path.name}: expected a {' or '.join(formats)}")
         if size and image.size != size:
             raise ValueError(f"{path.name}: size {image.size}, expected {size}")
         return image.convert("RGBA").getchannel("A")
@@ -56,6 +56,45 @@ def check_alpha(alpha, label, threshold=0):
         raise ValueError(f"{label}: no visible pixels")
     if minimum > threshold:
         raise ValueError(f"{label}: missing transparent background")
+
+
+def check_perch_clip(keys, clip, count):
+    for index in range(count):
+        stem = f"{clip}-{index:02d}"
+        path = keys / f"{stem}.webp"
+        if not path.is_file():
+            path = keys / f"{stem}.png"
+        if not path.is_file():
+            raise ValueError(f"{keys}: missing {stem}.webp or {stem}.png")
+        alpha = read_alpha(path, (FRAME_SIZE, FRAME_SIZE), ("WEBP", "PNG"))
+        check_alpha(alpha, path.name)
+
+    marks = keys / f"{clip}.face.json"
+    with marks.open("rb") as stream:
+        raw = stream.read(16 * 1024 + 1)
+    if len(raw) > 16 * 1024:
+        raise ValueError(f"{marks.name}: exceeds the 16 KiB loader limit")
+    frames = json.loads(raw.decode("utf-8"))
+    if not isinstance(frames, list) or len(frames) != count:
+        raise ValueError(f"{marks.name}: expected an array with {count} frame landmarks")
+    for index, frame in enumerate(frames):
+        if not isinstance(frame, dict) or not coordinate(frame.get("face")):
+            raise ValueError(f"{marks.name}: invalid face in frame {index:02d}")
+        eyes = frame.get("eyes")
+        if not isinstance(eyes, list) or not all(coordinate(eye) for eye in eyes):
+            raise ValueError(f"{marks.name}: invalid eyes in frame {index:02d}")
+    print(f"OK {clip}: {count} transparent frames and matching landmarks")
+
+
+def check_perch_dir(keys):
+    check_perch_clip(keys, "window-perch", 12)
+    climb_assets = (keys / "window-climb.face.json").is_file() or any(
+        keys.glob("window-climb-*.webp")
+    ) or any(keys.glob("window-climb-*.png"))
+    if climb_assets:
+        check_perch_clip(keys, "window-climb", 4)
+    else:
+        print("Note: this directory does not supply the optional window-climb clip.")
 
 
 def check_office_strip(path, frames, visible_rows=FRAME_SIZE):
@@ -296,6 +335,7 @@ def check_petpack(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path, nargs="?", help="petpack directory")
+    parser.add_argument("--perch-dir", type=Path, help="check window-perch art and any window-climb art in one resolved keys directory")
     parser.add_argument("--edge", action="store_true", help="require left and bottom edge images in the pack")
     parser.add_argument("--edge-dir", type=Path, help="check standalone edge assets in the given keys directory")
     parser.add_argument("--edge-blink", action="store_true", help="require eye landmarks for both edge images")
@@ -303,7 +343,7 @@ def main():
     parser.add_argument("--office-strip", type=Path, help="check a standalone eight-frame office bow strip")
     parser.add_argument("--office-nap-strip", type=Path, help="check a standalone 12-frame Jinbao-style nap strip")
     args = parser.parse_args()
-    if not (args.pack or args.edge_dir or args.office_strip or args.office_nap_strip):
+    if not (args.pack or args.perch_dir or args.edge_dir or args.office_strip or args.office_nap_strip):
         parser.error("provide a petpack directory or an asset to check")
     if args.pack and args.edge_dir:
         parser.error("check pack edges or a standalone edge directory in each invocation")
@@ -314,6 +354,8 @@ def main():
     try:
         if args.pack:
             check_petpack(args)
+        if args.perch_dir:
+            check_perch_dir(args.perch_dir)
         if args.edge_dir:
             check_edge_sprites(args.edge_dir, require_images=True, require_blink=args.edge_blink)
         for path, frames in ((args.office_strip, BOW_FRAMES), (args.office_nap_strip, JINBAO_NAP_FRAMES)):

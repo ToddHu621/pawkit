@@ -1,7 +1,8 @@
 use super::drawers::split_row_right_first;
 use super::icons::paint_bubble_kind_icon;
 use super::{
-    ActiveDrawer, BubbleAction, BubbleKind, SpeechBubble, StageCommand, StageRenderer,
+    safe_clamp_f32, ActiveDrawer, BubbleAction, BubbleKind, SpeechBubble, StageCommand,
+    StageRenderer,
 };
 use crate::config::{DailyState, EdgeDock, Settings};
 use crate::pet::behavior::StageEvaluator;
@@ -14,17 +15,6 @@ use crate::ui::theme::{
 use eframe::egui::{
     self, epaint, Color32, CursorIcon, Id, Order, Pos2, Rect, Sense, Stroke, Vec2,
 };
-
-#[inline]
-fn safe_clamp_f32(val: f32, lo: f32, hi: f32) -> f32 {
-    let lo = if lo.is_finite() { lo } else { 0.0 };
-    let hi = if hi.is_finite() { hi.max(lo) } else { lo };
-    if val.is_finite() {
-        val.clamp(lo, hi)
-    } else {
-        lo
-    }
-}
 
 #[inline]
 fn safe_clamp_centered(val: f32, lo: f32, hi: f32, fallback_mid: f32) -> f32 {
@@ -1051,6 +1041,7 @@ impl StageRenderer {
                     BubbleAction::DrinkWater => commands.push(StageCommand::DrinkWater),
                     BubbleAction::DoStretch => commands.push(StageCommand::ConfirmUserStretched),
                     BubbleAction::MarkCareTask(id) => commands.push(StageCommand::MarkCareDone(id)),
+                    BubbleAction::CompleteTodo(id) => commands.push(StageCommand::CompleteTodo(id)),
                     BubbleAction::OpenDrawer(d) => *active_drawer = Some(d),
                     BubbleAction::OpenMessenger(u) => {
                         commands.push(StageCommand::OpenMessenger(u))

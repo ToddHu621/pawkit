@@ -32,10 +32,10 @@ flowchart TB
 | 层级 | 路径 | 核心职责 |
 | --- | --- | --- |
 | **微内核 SDK** | `crates/pawkit-core` | 定义 `PawkitPlugin` Trait、`PluginRegistry` 生命周期调度器、声明式 `WidgetTree` / `WidgetNode` / `CapsuleSummary`、`PawThemePack` 清单校验、桌宠共享基础类型 `pet_types`、进程级并发通道 `Lane`（如 `PLUGIN_SCAN`、`PLUGIN_IPC`、`THEME_SCAN`）、原子落盘 `fs_util`、系统代理回退 `net` 与媒体 DTO `media` |
-| **桌宠独立引擎** | `crates/pawkit-pet` | 纯 Rust 桌宠行为状态机 `behavior`、画格图集解码 `jb6_book`、特征点 `landmarks`、办公道具 `office`、抚摸互动 `petting` 与触碰形变 `touch_deform`，与宿主窗口/UI 零耦合 |
+| **桌宠独立引擎** | `crates/pawkit-pet` | 纯 Rust 桌宠行为状态机 `behavior`、窗沿攀爬/趴窗 `window_perch`、百宝袋追玩 `bag_chase`、画格图集解码 `jb6_book`、特征点 `landmarks`、办公道具 `office`、抚摸互动 `petting` 与触碰形变 `touch_deform`，与宿主窗口/UI 零耦合 |
 | **外部扩展运行时** | `crates/pawkit-ext` | 扫描 `%APPDATA%\Peeko\plugins\` 与 `%APPDATA%\Peeko\themes\`；通过 `PawkitPlugin` 适配器托管外部可执行程序，执行 Win32 Job Object 隔离、超时熔断与单行 JSON 协议编解码；校验并加载 `.pawtheme.json` 主题包 |
-| **内置独立插件（10 个）** | `plugins/*` | 10 个独立领域 Rust Crate，仅依赖 `pawkit-core` 与各自必需协议库，零 UI 耦合、可独立运行单元测试 |
-| **宿主门面** | `apps/desktop/src/`（含 `assist/`） | 装配桌宠引擎、内置插件与外部扩展，把 `PluginRegistrySnapshot` 零锁渲染到模块化百宝袋面板与桌面胶囊，并消费 `NoticeRequest` 与 `PetSignal` 驱动桌宠反馈 |
+| **内置独立插件（10 个 Crate）** | `plugins/*` | 10 个独立领域 Rust Crate，仅依赖 `pawkit-core` 与各自必需协议库，零 UI 耦合、可独立运行单元测试 |
+| **宿主门面** | `apps/desktop/src/`（含 `assist/`） | 装配桌宠引擎、23 项内置插件（17 项核心能力 + 6 款百宝袋独立小工具插件）与外部扩展，把 `PluginRegistrySnapshot` 零锁渲染到模块化百宝袋面板与桌面胶囊，并消费 `NoticeRequest` 与 `PetSignal` 驱动桌宠反馈 |
 
 ### 角色包与办公渲染
 

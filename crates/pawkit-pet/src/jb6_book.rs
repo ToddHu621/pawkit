@@ -650,7 +650,75 @@ pub struct Jb6Atlas {
     pub office: Option<OfficeAssets>,
     frame_cache: Mutex<FrameLruCache>,
     walk_right_cache: Mutex<Vec<Option<Arc<PoseFrame>>>>,
+    hop_offsets: OnceLock<[[f64; 2]; 2]>,
     breath_cache: BreathCache,
+}
+
+/// Unwrap the outside of the window corner into the character's original walking silhouette.
+/// On the side the feet point horizontally, on the rail they point down. At the corner
+/// the forequarters can already be on top while the hind feet are still on the wall.
+struct StrideWarp {
+    angle: crate::window_perch::WallAngle,
+    sin: f64,
+    cos: f64,
+    foot: [f64; 2],
+    framing: crate::window_perch::CornerFrame,
+    along: f64,
+    bend: f64,
+}
+
+impl StrideWarp {
+    fn new(angle: crate::window_perch::WallAngle, corner: Option<i16>) -> Self {
+        let (sin, cos) = angle.trig();
+        let bend = angle.corner_bend(corner);
+        Self {
+            angle, sin, cos, foot: angle.project(127.5, 238.0),
+            framing: crate::window_perch::CornerFrame::new(bend),
+            along: f64::from(corner.unwrap_or(0)), bend,
+        }
+    }
+
+    fn source(&self, x: f64, y: f64) -> (f64, f64) {
+        let dx = self.framing.expand(x) - self.foot[0];
+        let dy = self.framing.expand(y) - self.foot[1];
+        let sx = 127.5 + self.cos * dx - self.sin * dy;
+        let sy = 238.0 + self.sin * dx + self.cos * dy;
+        if self.bend == 0.0 { return (sx, sy); }
+        let u = dx + self.along.max(0.0);
+        let v = dy + (-self.along).max(0.0);
+        let spread = |height: f64| 0.69 * height / (1.0 + height / 125.0);
+        let (distance, height) = if u < 0.0 && v < 0.0 {
+            let h = (u * u + v * v).sqrt();
+            let turn = (-v).atan2(-u) * std::f64::consts::FRAC_2_PI;
+            (spread(h) * (2.0 * turn - 1.0), h)
+        } else if v >= 0.0 && u <= v {
+            (-v - spread((-u).max(0.0)) / (1.0 + v / 96.0), -u)
+        } else {
+            (u + spread((-v).max(0.0)) / (1.0 + u / 96.0), -v)
+        };
+        (sx + self.bend * (127.5 + distance - self.along - sx),
+         sy + self.bend * (238.0 - height - sy))
+    }
+
+    fn project(&self, sx: f64, sy: f64) -> [f64; 2] {
+        let mut at = self.angle.project(sx, sy).map(|p| self.framing.fit(p));
+        if self.bend == 0.0 { return at; }
+        // Invert the same sampling map for the handful of face/eye landmarks.
+        for _ in 0..12 {
+            let (x, y) = (at[0], at[1]);
+            let (a, b) = self.source(x, y);
+            let (ex, ey) = (sx - a, sy - b);
+            if ex.abs() + ey.abs() < 0.05 { break; }
+            let (ax, bx) = self.source(x + 0.5, y);
+            let (ay, by) = self.source(x, y + 0.5);
+            let (a1, b1, a2, b2) = (2.0*(ax-a), 2.0*(bx-b), 2.0*(ay-a), 2.0*(by-b));
+            let det = a1*b2 - b1*a2;
+            if det.abs() < 0.001 { break; }
+            at[0] += ((ex*b2-ey*a2)/det).clamp(-18.0, 18.0);
+            at[1] += ((ey*a1-ex*b1)/det).clamp(-18.0, 18.0);
+        }
+        at
+    }
 }
 
 impl Jb6Atlas {
@@ -659,7 +727,25 @@ impl Jb6Atlas {
     }
 
     pub fn load(paths: &AssetPaths) -> Result<Self, String> {
-        let landmarks = LandmarkBook::load(paths.landmarks_json.as_deref());
+        let mut landmarks = LandmarkBook::load(paths.landmarks_json.as_deref());
+        use crate::window_perch::{CLIMB_CLIP, CLIMB_FRAMES, CLIP, FRAME_COUNT};
+        // Installed copies of our earlier packs may lack the new art. Only match these
+        // known manifest IDs; never substitute another animal's coat in a custom pack.
+        let supplement = paths.keys_dir.parent()
+            .and_then(|p| std::fs::read(p.join("pet-manifest.json")).ok())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|m| match m.get("id")?.as_str()? {
+                "peek-gray-cat" => Some("peek-gray-cat"),
+                "siamese-seal-point" => Some("siamese-seal-point"),
+                "orange-tabby-real-walk" => Some("orange-tabby-real-walk"),
+                _ => None,
+            })
+            .and_then(|id| AssetPaths::discover().ok().map(|base| base.keys_dir.join("perch-roles").join(id)));
+        let candidates = || std::iter::once(paths.keys_dir.as_path()).chain(supplement.as_deref());
+        let perch_keys = candidates().find(|p| (0..FRAME_COUNT).all(|i| resolve_key_image_path(p,&format!("{CLIP}-{i:02}")).is_file())
+            && landmarks.read_perch_marks::<FRAME_COUNT>(p, CLIP));
+        let climb_keys = candidates().find(|p| (0..CLIMB_FRAMES).all(|i| resolve_key_image_path(p,&format!("{CLIMB_CLIP}-{i:02}")).is_file())
+            && landmarks.read_perch_marks::<CLIMB_FRAMES>(p, CLIMB_CLIP));
         let shared_landmarks = Arc::new(landmarks.clone());
         let mut clips = HashMap::new();
 
@@ -751,6 +837,16 @@ impl Jb6Atlas {
         if let Some(actions_dir) = &paths.actions_dir {
             Self::load_custom_gifs_from_dir(actions_dir, &shared_landmarks, &mut clips);
         }
+        // This optional action has its own contact poses. An incomplete add-on must
+        // not prevent an older character from playing its normal daily actions.
+        for (name, count, dir) in [(CLIP, FRAME_COUNT, perch_keys), (CLIMB_CLIP, CLIMB_FRAMES, climb_keys)] {
+            clips.remove(name);
+            if let Some(dir) = dir {
+                if let Ok(clip) = Self::load_key_clip(dir, name, count, vec![100;count], &shared_landmarks) {
+                    clips.insert(name.to_owned(), clip);
+                }
+            }
+        }
         Self::attach_nuzzle_endpoints(&mut clips, &shared_landmarks);
 
         let total_frames: usize = clips.values().map(|c| c.frame_count()).sum();
@@ -773,6 +869,7 @@ impl Jb6Atlas {
             office: paths.office_json.as_deref().and_then(OfficeAssets::load),
             frame_cache: Mutex::new(FrameLruCache::new(FRAME_CACHE_CAPACITY)),
             walk_right_cache: Mutex::new(Vec::new()),
+            hop_offsets: OnceLock::new(),
             breath_cache: BreathCache::new(BREATH_CACHE_CAPACITY),
         })
     }
@@ -1666,6 +1763,104 @@ impl Jb6Atlas {
         }
     }
 
+    /// Draw the installed cat's walk cycle with its feet on the real window side.
+    /// The normal frame LRU bounds these temporary rotations just like mirrored poses.
+    pub fn wall_stride(&self, time: f64, angle: crate::window_perch::WallAngle, left: bool) -> Arc<PoseFrame> {
+        self.window_stride(time, angle, left, None)
+    }
+
+    pub(crate) fn window_stride(
+        &self,
+        time: f64,
+        angle: crate::window_perch::WallAngle,
+        left: bool,
+        corner: Option<i16>,
+    ) -> Arc<PoseFrame> {
+        let (index, _, _) = self.clips["walk"].sample(time, false, false);
+        if angle.0 == 0 {
+            return self.key_frame("walk", index, left);
+        }
+        let direction_key = index * 46 + usize::from(angle.0);
+        let (name, key) = match corner {
+            Some(distance) => ("window-corner-stride", direction_key * 256 + usize::from((distance.clamp(-128, 127) + 128) as u8)),
+            None => ("window-wall-stride", direction_key),
+        };
+        if let Some(hit) = self
+            .frame_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name, key, left)
+        {
+            return hit;
+        }
+        let walk = self.key_frame("walk", index, false);
+        let warp = StrideWarp::new(angle, corner);
+        let mut pixels: Box<[u8; FRAME_BYTES]> =
+            vec![0; FRAME_BYTES].into_boxed_slice().try_into().unwrap();
+        for (i, out) in pixels.chunks_exact_mut(4).enumerate() {
+            let x = (i % FRAME_SIZE) as f64;
+            let y = (i / FRAME_SIZE) as f64;
+            let (sx, sy) = warp.source(if left { 255.0 - x } else { x }, y);
+            let rgba = Self::sample_rgba_bilinear(&walk.pixels, sx as f32, sy as f32);
+            for (out_c, v) in out.iter_mut().zip(rgba) {
+                *out_c = v.round() as u8;
+            }
+        }
+        let point = |[x, y]: [f32; 2]| {
+            let [rx, ry] = warp.project(f64::from(x), f64::from(y));
+            [rx as f32, ry as f32]
+        };
+        let mut mark = FrameLandmark {
+            face: point(walk.landmark.face),
+            eyes: walk.landmark.eyes.iter().copied().map(point).collect(),
+        };
+        if left {
+            mark = mark.mirrored();
+        }
+        let frame = Arc::new(PoseFrame {
+            pixels,
+            pose: Some(PoseRef {
+                name: if left {
+                    format!("{name}-left")
+                } else {
+                    name.to_owned()
+                },
+                position: key as f64,
+            }),
+            landmark: mark,
+        });
+        self.frame_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((name.to_owned(), key, left), frame.clone());
+        frame
+    }
+
+    /// The launch drawings in older role packs have different canvas origins. Register
+    /// their silhouettes to the crouch so switching drawings cannot create another apex.
+    pub fn hop_registration(&self, index: usize, left: bool) -> [f64; 2] {
+        let corrections = self.hop_offsets.get_or_init(|| {
+            let center = |index| {
+                let frame = self.key_frame(crate::window_perch::CLIP, index, false);
+                let (mut x, mut y, mut mass) = (0_u64, 0_u64, 0_u64);
+                for (i, pixel) in frame.pixels.chunks_exact(4).enumerate() {
+                    let a = u64::from(pixel[3]);
+                    x += (i % FRAME_SIZE) as u64 * a;
+                    y += (i / FRAME_SIZE) as u64 * a;
+                    mass += a;
+                }
+                [x as f64 / mass.max(1) as f64, y as f64 / mass.max(1) as f64]
+            };
+            let coil = center(1);
+            [2, 3].map(|idx| {
+                let at = center(idx);
+                [(coil[0] - at[0]) * 1.25, (coil[1] - at[1]) * 1.25]
+            })
+        });
+        let [x, y] = corrections[index - 2];
+        [if left { -x } else { x }, y]
+    }
+
     pub fn key_frame(&self, name: &str, index: usize, flip: bool) -> Arc<PoseFrame> {
         let clip = &self.clips[name];
         let idx = index.min(clip.frame_count().saturating_sub(1));
@@ -2384,5 +2579,27 @@ mod tests {
             .expect("load disguised png edge-peek")
             .image
             .hit(0.5, 0.5));
+    }
+}
+
+
+#[cfg(test)]
+mod rail_corner_contact {
+    use super::StrideWarp;
+    use crate::window_perch::WallAngle;
+
+    #[test]
+    fn forepaws_can_stand_on_top_while_hind_paws_still_touch_the_side() {
+        let bend = StrideWarp::new(WallAngle(23), Some(0));
+        let [x, y] = bend.foot;
+        let (fore, fore_y) = bend.source(bend.framing.fit(x + 36.), bend.framing.fit(y));
+        let (rear, rear_y) = bend.source(bend.framing.fit(x), bend.framing.fit(y + 36.));
+        assert!((fore - 163.5).abs() < 0.1 && (rear - 91.5).abs() < 0.1);
+        assert!((fore_y - 238.).abs() < 0.1 && (rear_y - 238.).abs() < 0.1);
+        for landmark in [[153., 156.], [107., 176.], [163.5, 238.], [91.5, 238.]] {
+            let [px, py] = bend.project(landmark[0], landmark[1]);
+            let (sx, sy) = bend.source(px, py);
+            assert!((landmark[0] - sx).hypot(landmark[1] - sy) < 1.0);
+        }
     }
 }

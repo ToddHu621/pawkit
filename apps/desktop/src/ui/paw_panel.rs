@@ -28,10 +28,10 @@ use crate::shell::native_stage::{
 };
 use crate::shell::paw_physics::PawPressKind;
 use crate::ui::motion::{
-    animate_count_up, magnetic_pull_offset,
+    animate_count_up, ease_out_cubic, magnetic_pull_offset,
     paint_border_beam, paint_horizontal_edge_fade, paint_odometer_clock,
-    poll_one_shot, stagger_item_scope, step_spring_1d, step_stagger_group, trigger_one_shot,
-    SpringPreset,
+    poll_one_shot, smoothstep, stagger_item_scope, step_spring_1d, step_stagger_group,
+    trigger_one_shot, SpringPreset,
 };
 use crate::ui::stage_view::{BubbleAction, BubbleKind, SpeechBubble, StageCommand};
 use crate::ui::theme::{
@@ -77,7 +77,8 @@ pub(crate) mod stock_tab;
 mod tab_helpers;
 mod todo_tab;
 mod todo_theme;
-mod top;
+pub mod toolbox_tab;
+pub(crate) mod top;
 pub(crate) use top::pick_capsule_wireless_devices;
 mod water_tab;
 mod weather_forecast;
@@ -347,6 +348,10 @@ pub struct PawPanelState {
     todo_composer: TodoComposer,
     todo_repeat_open: bool,
     todo_focus_input: bool,
+    pub(super) todo_remind_time: String,
+    pub(super) todo_nag: bool,
+    pub(super) todo_time_open: bool,
+    pub(super) todo_templates_open: bool,
     weather_home: bool,
     clipboard_tab: clipboard_tab::ClipboardTab,
     shelf_tab: shelf_tab::ShelfTab,
@@ -434,9 +439,11 @@ pub struct PawPanelState {
     pub ai_sessions_snapshot: Option<std::sync::Arc<crate::assist::ai_sessions::AgentSessionSnapshot>>,
     pub ai_subtab: AiSubTab,
     ai_subtab_user_chosen: bool,
+    pub ai_session_provider_filter: Option<crate::assist::ai_sessions::AgentProvider>,
     pub ai_session_jump_feedback: Option<(String, String, std::time::Instant)>,
     pub(super) stock_snapshot: Option<std::sync::Arc<crate::assist::stock_watch::StockStateSnapshot>>,
     pub(crate) stock_state: stock_tab::StockTabUiState,
+    pub toolbox_state: toolbox_tab::ToolboxUiState,
     pub wireless_focus_id: Option<String>,
     pub(crate) revealed_otp_key: Option<String>,
     pub(super) weather_solar_open: bool,
@@ -489,6 +496,10 @@ impl Default for PawPanelState {
             todo_composer: TodoComposer::default(),
             todo_repeat_open: false,
             todo_focus_input: false,
+            todo_remind_time: String::new(),
+            todo_nag: false,
+            todo_time_open: false,
+            todo_templates_open: false,
             weather_home: false,
             clipboard_tab: clipboard_tab::ClipboardTab::default(),
             shelf_tab: shelf_tab::ShelfTab::default(),
@@ -574,9 +585,11 @@ impl Default for PawPanelState {
             ai_sessions_snapshot: None,
             ai_subtab: AiSubTab::default(),
             ai_subtab_user_chosen: false,
+            ai_session_provider_filter: None,
             ai_session_jump_feedback: None,
             stock_snapshot: None,
             stock_state: stock_tab::StockTabUiState::default(),
+            toolbox_state: toolbox_tab::ToolboxUiState::default(),
             wireless_focus_id: None,
             revealed_otp_key: None,
             weather_solar_open: false,
@@ -658,6 +671,7 @@ impl PawPanelState {
         self.notice_popover_open = false;
         self.show_context_menu = false;
         self.reminders_page_open = false;
+        self.ai_session_provider_filter = None;
         self.live_notice_key = None;
         self.live_notice_remaining = 0.0;
         self.top_hover_dwell = 0.0;
@@ -950,8 +964,11 @@ impl PawPanelState {
         let Some(snap) = self.ai_sessions_snapshot.as_ref() else {
             return;
         };
+        let filter = self.ai_session_provider_filter;
         for session in &snap.sessions {
-            if session.phase == crate::assist::ai_sessions::SessionPhase::Completed {
+            if session.phase == crate::assist::ai_sessions::SessionPhase::Completed
+                && filter.is_none_or(|p| session.key.provider == p)
+            {
                 let id = session.key.canonical_id();
                 self.ai_session_completed_acked
                     .entry(id)
@@ -977,11 +994,19 @@ impl PawPanelState {
             .is_some_and(|&seen_ts| seen_ts >= updated_ts)
     }
 
-    pub fn open_ai_sessions_tab(&mut self) {
+    pub fn open_ai_sessions_tab_for(
+        &mut self,
+        provider: Option<crate::assist::ai_sessions::AgentProvider>,
+    ) {
         self.ai_subtab = AiSubTab::Sessions;
         self.ai_subtab_user_chosen = true;
+        self.ai_session_provider_filter = provider;
         self.acknowledge_completed_ai_sessions();
         self.open_with_tab(Some(PawTab::AiQuota), PawTab::AiQuota);
+    }
+
+    pub fn open_ai_sessions_tab(&mut self) {
+        self.open_ai_sessions_tab_for(None);
     }
 
     pub fn open_ai_quota_tab(&mut self) {
@@ -1132,6 +1157,7 @@ impl PawPanelState {
         self.stock_state.reset_ephemeral();
         self.revealed_otp_key = None;
         self.wireless_focus_id = None;
+        self.ai_session_provider_filter = None;
         self.weather_solar_open = false;
         self.weather_solar_opened_at = 0.0;
         self.calendar_composer_open = false;
@@ -1281,13 +1307,6 @@ fn step_panel_anim(cur: &mut f32, open: bool, dt: f32, reduce_motion: bool) -> b
     step_anim(cur, target, dt, speed, reduce_motion)
 }
 
-#[cfg(test)]
-#[inline]
-fn ease_out_cubic(t: f32) -> f32 {
-    let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
-}
-
 fn top_capsule_hover_bridge_rect(
     stage_min_y: f32,
     paw_rect: Rect,
@@ -1365,27 +1384,7 @@ fn split_row(
     left: impl FnOnce(&mut egui::Ui),
     right: impl FnOnce(&mut egui::Ui),
 ) {
-    let w = ui.available_width().max(24.0);
-    ui.allocate_ui_with_layout(
-        Vec2::new(w, height),
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            ui.set_max_width(w);
-            right(ui);
-            let rem = ui.available_width().max(12.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(rem, height),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_max_width(rem);
-                    ui.set_max_height(height);
-                    let clip = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-                    ui.set_clip_rect(clip);
-                    left(ui);
-                },
-            );
-        },
-    );
+    crate::ui::theme::controls::split_row_layout(ui, height, 24.0, 12.0, true, left, right);
 }
 
 pub(super) fn small_circle_btn(
@@ -2355,6 +2354,7 @@ mod tests {
             PawTab::AiQuota,
             PawTab::Care,
             PawTab::Wireless,
+            PawTab::Toolbox,
         ];
         let expected_h = 168.0 + 10.0;
 
@@ -2428,7 +2428,7 @@ mod tests {
             );
         }
 
-        // 天气 / 日程 / 股市仍保持各自原有高度
+        // 天气 / 日程 / 股市保持各自高页高度（小工具页与音乐等标准页保持统一高度）
         for (tab, min_h) in [
             (PawTab::Calendar, 200.0),
             (PawTab::Weather, 240.0),

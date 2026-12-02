@@ -3,13 +3,101 @@
 use super::super::hit_test::{hit_state, top_paw_hit_state, HitSnapshot};
 use super::{MAIN_STAGE_HWND, REGION_GENERATION, TOP_PAW_HWND};
 use std::sync::atomic::Ordering as AtomicOrdering;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CAPTION_BUTTON_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, DeleteObject, ExtCreateRegion, SetWindowRgn, HRGN, RDH_RECTANGLES,
-    RGNDATAHEADER, RGN_OR,
+    RGNDATAHEADER, RGN_DIFF, RGN_OR,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+};
+
+#[derive(Default)]
+pub(super) struct CaptionButtons {
+    frame: Option<(HWND, i32, i32, Instant)>,
+    relative: Option<RECT>,
+}
+
+impl CaptionButtons {
+    pub(super) unsafe fn overlap(
+        &mut self,
+        stage: HWND,
+        snap: &HitSnapshot,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let cat = snap.cat_rect_px;
+        if snap.hidden || ((cat.0 >= cat.2 || cat.1 >= cat.3) && snap.props.is_empty()) {
+            return None;
+        }
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg == stage {
+            return None;
+        }
+        let mut window = RECT::default();
+        let mut pet = RECT::default();
+        GetWindowRect(fg, &mut window).ok()?;
+        GetWindowRect(stage, &mut pet).ok()?;
+        if pet.right <= window.left
+            || window.right <= pet.left
+            || pet.bottom <= window.top
+            || window.bottom <= pet.top
+        {
+            return None;
+        }
+        let width = window.right - window.left;
+        let height = window.bottom - window.top;
+        // DWM reports coordinates relative to the whole window. Reuse the metrics
+        // between frames, but follow a moving window with its current screen origin.
+        if !self.frame.is_some_and(|(hwnd, w, h, at)| {
+            hwnd == fg && w == width && h == height && at.elapsed() < Duration::from_secs(1)
+        }) {
+            self.frame = Some((fg, width, height, Instant::now()));
+            self.relative = None;
+            let mut pid = 0;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid == 0
+                || pid == GetCurrentProcessId()
+                || IsIconic(fg).as_bool()
+                || !IsWindowVisible(fg).as_bool()
+            {
+                return None;
+            }
+            let mut buttons = RECT::default();
+            DwmGetWindowAttribute(
+                fg,
+                DWMWA_CAPTION_BUTTON_BOUNDS,
+                (&mut buttons as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .ok()?;
+            if buttons.left < 0
+                || buttons.top < 0
+                || buttons.right > width
+                || buttons.bottom > height
+                || buttons.left >= buttons.right
+                || buttons.top >= buttons.bottom
+            {
+                return None;
+            }
+            self.relative = Some(buttons);
+        }
+        let buttons = self.relative?;
+        let dx = window.left - pet.left;
+        let dy = window.top - pet.top;
+        let cut = (
+            dx + buttons.left,
+            dy + buttons.top,
+            dx + buttons.right,
+            dy + buttons.bottom,
+        );
+        let overlaps =
+            |(l, t, r, b)| l < r && t < b && l < cut.2 && cut.0 < r && t < cut.3 && cut.1 < b;
+        (overlaps(cat) || snap.props.iter().any(|p| overlaps(p.rect_px))).then_some(cut)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct StageRegion {
@@ -297,20 +385,6 @@ unsafe fn build_outline_hrgn(snap: &HitSnapshot, w: i32, h: i32) -> Option<HRGN>
     } else {
         0
     };
-    for &(l, t, r, b) in snap
-        .ui_rects_px
-        .iter()
-        .chain(snap.visual_extra_rects_px.iter())
-    {
-        if r > l && b > t {
-            union_rect((
-                l - ui_shadow_pad,
-                t - ui_shadow_pad,
-                r + ui_shadow_pad,
-                b + ui_shadow_pad,
-            ));
-        }
-    }
     for hit in &snap.props {
         if let Some(prop) = &hit.prop {
             let (l, t, r, b) = hit.rect_px;
@@ -323,6 +397,29 @@ unsafe fn build_outline_hrgn(snap: &HitSnapshot, w: i32, h: i32) -> Option<HRGN>
             }
         } else {
             union_rect(hit.rect_px);
+        }
+    }
+    // Remove system controls from the actual cross-process window region. An
+    // explicitly opened Pawkit menu is added last and still owns its own buttons.
+    if let Some((l, t, r, b)) = snap.caption_buttons_px {
+        let cut = CreateRectRgn(l, t, r, b);
+        if !cut.0.is_null() {
+            let _ = CombineRgn(base, base, cut, RGN_DIFF);
+            let _ = DeleteObject(cut);
+        }
+    }
+    for &(l, t, r, b) in snap
+        .ui_rects_px
+        .iter()
+        .chain(snap.visual_extra_rects_px.iter())
+    {
+        if r > l && b > t {
+            union_rect((
+                l - ui_shadow_pad,
+                t - ui_shadow_pad,
+                r + ui_shadow_pad,
+                b + ui_shadow_pad,
+            ));
         }
     }
     Some(base)
@@ -391,7 +488,10 @@ fn morph_envelope_skips_contained_frames_and_expands_smoothly() {
 
     // Collapsing / shrinking -> always contained, skip SetWindowRgn completely (None).
     let need_shrink = morph_ui_bounds(&[(140, 12, 260, 44)], 500, 400).unwrap();
-    assert_eq!(expand_morph_envelope(Some(env1), need_shrink, 500, 400), None);
+    assert_eq!(
+        expand_morph_envelope(Some(env1), need_shrink, 500, 400),
+        None
+    );
 
     // Expanding past margin -> union with previous envelope + 24px margin, clamped to window.
     let need3 = morph_ui_bounds(&[(60, 10, 360, 180)], 500, 400).unwrap();
@@ -462,4 +562,51 @@ fn visual_extra_rects_expand_hrgn_for_notch_ears_without_expanding_hit_test() {
     assert!(snap.contains_window_px(100, 10));
     assert!(!snap.contains_window_px(45, 10));
     assert!(!snap.contains_window_px(235, 10));
+}
+
+#[cfg(test)]
+#[test]
+fn system_caption_buttons_pass_through_pet_and_props_but_open_menu_stays_usable() {
+    use crate::shell::native_stage::PropHitBox;
+    use windows::Win32::Graphics::Gdi::PtInRegion;
+
+    let mut snap = HitSnapshot {
+        cat_rect_px: (0, 0, 80, 80),
+        props: vec![PropHitBox {
+            rect_px: (80, 10, 120, 60),
+            prop: None,
+        }],
+        caption_buttons_px: Some((50, 20, 110, 45)),
+        ui_rects_px: vec![(70, 23, 77, 33)],
+        ..Default::default()
+    };
+    snap.cat_mask.bits.fill(u64::MAX);
+    let geometry = snap.outline_signature();
+    for (point, expected) in [
+        ((49, 30), true),
+        ((50, 30), false),
+        ((63, 20), false),
+        ((90, 44), false),
+        ((90, 45), true),
+        ((110, 30), true),
+        ((74, 27), true),
+    ] {
+        assert_eq!(
+            snap.contains_window_px(point.0, point.1),
+            expected,
+            "{point:?}"
+        );
+        unsafe {
+            let rgn = build_outline_hrgn(&snap, 128, 90).unwrap();
+            assert_eq!(
+                PtInRegion(rgn, point.0, point.1).as_bool(),
+                expected,
+                "{point:?}"
+            );
+            let _ = DeleteObject(rgn);
+        }
+    }
+    snap.caption_buttons_px = None;
+    assert_ne!(snap.outline_signature(), geometry);
+    assert!(snap.contains_window_px(63, 20));
 }

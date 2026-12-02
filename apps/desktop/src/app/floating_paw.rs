@@ -101,6 +101,7 @@ impl CompanionApp {
             cat_visible: cat_visible_for_paw, top_presents, weather, recent_otps, media, lyrics, calendar,
         } = frame;
         let FrameTime { now, now_inst, dt, .. } = time;
+        self.strike_bag_on_contact(monitors);
         let media_playing = media.is_some_and(|m| m.playing);
         // 6b. 独立悬浮百宝袋视口（支持 TopFixed / FreeStay / 拖动与弹射飞行，每块屏幕独立全屏避让）
         let mut top_paw_animating = false;
@@ -310,6 +311,15 @@ impl CompanionApp {
                     self.settings.capsule_clock_show_seconds,
                 );
                 ctx.request_repaint_after(wait);
+            }
+            if is_top_capsule && !self.top_paw_stage.is_fullscreen_hidden() {
+                if let Some(wait) = self
+                    .renderer
+                    .paw_panel
+                    .collapsed_capsule_toolbox_tick_wait(now, &self.settings)
+                {
+                    ctx.request_repaint_after(wait);
+                }
             }
 
             // 停靠收起静止时应用 OLED 防烧屏像素偏移（仅沿不贴边自由轴移动 ±3 物理像素）
@@ -567,6 +577,7 @@ impl CompanionApp {
 
         // 推进百宝袋拖动 / 瞄准 / 物理弹射与安全中止（锁屏/Esc）
         if !self.paw_gesture.is_idle() {
+            let was_flying = self.paw_gesture.is_flying();
             let outcome = if locked {
                 self.paw_gesture.cancel_safely(monitors)
             } else {
@@ -653,6 +664,8 @@ impl CompanionApp {
                         !self.renderer.paw_panel.show_context_menu;
                 }
                 GestureOutcome::EnteredDrag | GestureOutcome::EnteredAiming => {
+                    self.bag_play.player_shot = false;
+                    self.release_bag_target();
                     if matches!(outcome, GestureOutcome::EnteredAiming) {
                         self.cached_taskbar_geom = None;
                     }
@@ -663,7 +676,7 @@ impl CompanionApp {
                         self.save_settings_with_feedback();
                         self.say_bubble(
                             "百宝袋小玩法",
-                            "拖动可吸顶或嵌任务栏，长按/右键可弹弓发射",
+                            "长按或用右键拉开再松手；弹到桌面停住后，日常模式的小猫会追过去拍它。",
                             None,
                             None,
                             4.5,
@@ -671,6 +684,7 @@ impl CompanionApp {
                     }
                 }
                 GestureOutcome::Launched => {
+                    self.bag_play.player_shot = self.daily_pet_actions() && !locked;
                     top_paw_animating = true;
                 }
                 GestureOutcome::CanceledAim {
@@ -678,6 +692,7 @@ impl CompanionApp {
                     monitor_index,
                     rel_pos,
                 } => {
+                    self.bag_play.player_shot = false;
                     self.settings.paw_anchor_mode = restore_mode;
                     if restore_mode == PawAnchorMode::FreeStay {
                         self.settings.paw_free_monitor = Some(monitor_index);
@@ -691,6 +706,8 @@ impl CompanionApp {
                     rel_pos,
                     taskbar_use_alt_band,
                 } => {
+                    self.finish_bag_gesture(was_flying, locked, mode,
+                        monitors.iter().copied().find(|m| m.index == monitor_index), rel_pos);
                     self.settings.paw_anchor_mode = mode;
                     self.settings.paw_top_x = top_x;
                     self.settings.paw_top_monitor = Some(monitor_index);
@@ -713,7 +730,7 @@ impl CompanionApp {
 
         // 未弹/未固定到顶部且停留在桌面其他区域时，闲置到达设定分钟后自动回到进宝身边
         if !self.user_hidden && self.settings.paw_anchor_mode == PawAnchorMode::FreeStay {
-            let interacting = !self.paw_gesture.is_idle()
+            let interacting = self.bag_play.busy() || !self.paw_gesture.is_idle()
                 || self.renderer.paw_panel.open
                 || self.renderer.paw_panel.show_context_menu
                 || self.renderer.paw_panel.top_hover_t > 0.05;

@@ -8,7 +8,7 @@ pub use aim_overlay::AimOverlayStage;
 pub(super) use region::refresh_regions_for_ole_drag;
 pub use top_paw::TopPawStage;
 
-use self::region::{empty_region, set_stage_region, StageRegion};
+use self::region::{empty_region, set_stage_region, CaptionButtons, StageRegion};
 use super::geometry::{
     clamp_stage_rect_to_work_area, resolve_desktop_placement_with_extra, StageViewport,
     COMPACT_STAGE_W, COMPACT_X_OFFSET, PEEK_DEFAULT_ALONG_SIDE, WORLD_GROUND_Y,
@@ -16,7 +16,7 @@ use super::geometry::{
 use super::hit_test::{hit_state, top_paw_hit_state, HitSnapshot};
 use super::monitors::note_monitor_layout_message;
 use crate::config::EdgeDock;
-use eframe::egui::{Pos2, Rect};
+use eframe::egui::{self, Pos2, Rect};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
@@ -34,13 +34,14 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, SetFocus, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const SUBCLASS_ID: usize = 0x4A49_4E42; // "JINB"
 const TOP_PAW_SUBCLASS_ID: usize = 0x504B_5450; // "PKTP"
+static PERCH_REPAINT: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
 static FG_CHANGED: AtomicBool = AtomicBool::new(false);
 static DRAWER_OPEN: AtomicBool = AtomicBool::new(false);
 static DESKTOP_GAZE_WATCH: AtomicBool = AtomicBool::new(false);
@@ -202,6 +203,25 @@ unsafe extern "system" fn on_foreground_event(
     _thread: u32,
     _time: u32,
 ) {
+    if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_LOCATIONCHANGE) {
+        if _obj == OBJID_WINDOW.0 && _child == 0 && !hwnd.0.is_null() {
+            let wake = if event == EVENT_OBJECT_LOCATIONCHANGE {
+                crate::shell::env_sense::perch::record_support_change(hwnd.0 as isize)
+            } else {
+                crate::shell::env_sense::perch::record_window_open(hwnd)
+            };
+            if wake {
+                if let Some(ctx) = PERCH_REPAINT.get() {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
+        }
+        return;
+    }
+    if event == EVENT_SYSTEM_MOVESIZESTART && !hwnd.0.is_null() {
+        crate::shell::env_sense::perch::record_move_start(hwnd);
+        return;
+    }
     if event != EVENT_SYSTEM_FOREGROUND || hwnd.0.is_null() {
         return;
     }
@@ -280,6 +300,9 @@ unsafe fn apply_window_style(hwnd: HWND, editing: bool, topmost: bool, force_z: 
         && GetForegroundWindow() != hwnd
     {
         let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            let _ = SetFocus(hwnd);
+        }
     }
 }
 
@@ -515,7 +538,10 @@ fn spawn_proximity_watcher(hwnd: HWND, ctx: eframe::egui::Context) {
 pub struct NativeStage {
     hwnd: HWND,
     hook: HWINEVENTHOOK,
+    show_hook: HWINEVENTHOOK,
+    location_hook: HWINEVENTHOOK,
     region: StageRegion,
+    caption_buttons: CaptionButtons,
     applied_topmost: Option<bool>,
     fullscreen_hidden: bool,
     last_fs_check: Instant,
@@ -538,7 +564,7 @@ impl NativeStage {
             let _ = SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0);
             SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_MOVESIZESTART,
                 None,
                 Some(on_foreground_event),
                 0,
@@ -547,13 +573,22 @@ impl NativeStage {
             )
         };
 
+        let _ = PERCH_REPAINT.set(cc.egui_ctx.clone());
+        let location_hook = unsafe { SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None,
+            Some(on_foreground_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
+        let show_hook = unsafe { SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None,
+            Some(on_foreground_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
+        crate::shell::env_sense::perch::set_move_hook_ready(!hook.is_invalid());
         MAIN_STAGE_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         spawn_proximity_watcher(hwnd, cc.egui_ctx.clone());
 
         Some(Self {
             hwnd,
             hook,
+            show_hook,
+            location_hook,
             region: StageRegion::default(),
+            caption_buttons: CaptionButtons::default(),
             applied_topmost: Some(topmost),
             fullscreen_hidden: false,
             last_fs_check: Instant::now() - Duration::from_secs(2),
@@ -992,6 +1027,7 @@ impl NativeStage {
         snapshot.hidden = effective_hidden;
 
         unsafe {
+            snapshot.caption_buttons_px = self.caption_buttons.overlap(self.hwnd, &snapshot);
             self.region.sync(self.hwnd, &snapshot);
 
             let keep_topmost = topmost && !effective_hidden;
@@ -1033,6 +1069,12 @@ impl NativeStage {
 impl Drop for NativeStage {
     fn drop(&mut self) {
         MAIN_STAGE_KEEP_TOPMOST.store(false, Ordering::Relaxed);
+        crate::shell::env_sense::perch::set_move_hook_ready(false);
+        crate::shell::env_sense::perch::watch_window_moves(false);
+        crate::shell::env_sense::perch::watch_new_windows(false);
+        crate::shell::env_sense::perch::watch_support(None);
+        if !self.location_hook.is_invalid() { unsafe { let _ = UnhookWinEvent(self.location_hook); } }
+        if !self.show_hook.is_invalid() { unsafe { let _ = UnhookWinEvent(self.show_hook); } }
         MAIN_STAGE_HWND.store(0, Ordering::Relaxed);
         unsafe {
             let _ = RemoveWindowSubclass(self.hwnd, Some(subclass_proc), SUBCLASS_ID);

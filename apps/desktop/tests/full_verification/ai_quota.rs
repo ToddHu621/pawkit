@@ -487,10 +487,11 @@ fn ordinary_user_recursive_stress_12_tabs_5_ai_accounts_otp_privacy_care_and_820
     .expect("应反序列化旧版 11 页签配置");
     assert!(legacy_all.migrate_legacy());
     legacy_all.sanitize();
-    assert_eq!(legacy_all.paw_enabled_tabs.len(), 13);
+    assert_eq!(legacy_all.paw_enabled_tabs.len(), 14);
     assert!(legacy_all.paw_enabled_tabs.contains(&PawTab::AiQuota));
     assert!(legacy_all.paw_enabled_tabs.contains(&PawTab::Wireless));
-    assert_eq!(Settings::default().paw_enabled_tabs.len(), 9);
+    assert!(legacy_all.paw_enabled_tabs.contains(&PawTab::Toolbox));
+    assert_eq!(Settings::default().paw_enabled_tabs.len(), 10);
 
     let ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&ctx);

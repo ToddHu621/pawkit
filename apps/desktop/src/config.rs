@@ -650,7 +650,21 @@ impl PawMusicBarMode {
     }
 }
 
-/// 猫爪多功能面板默认与当前分页（14 个单一主题页，左右切换与圆点分页共用）。
+/// 百宝袋「小工具箱」专属分页配置（含最近打开的子工具与 Bolume 风格音量混音规则）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolboxConfig {
+    pub last_tool: crate::assist::toolbox_data::ToolboxTool,
+    pub volume: crate::assist::audio_mixer::VolumeMixerConfig,
+}
+
+impl ToolboxConfig {
+    pub fn sanitize(&mut self) {
+        self.volume.sanitize();
+    }
+}
+
+/// 猫爪多功能面板默认与当前分页（15 个单一主题页，左右切换与圆点分页共用）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub enum PawTab {
     #[default]
@@ -668,6 +682,7 @@ pub enum PawTab {
     Care,
     Wireless,
     Stock,
+    Toolbox,
 }
 
 impl<'de> Deserialize<'de> for PawTab {
@@ -700,6 +715,9 @@ impl<'de> Deserialize<'de> for PawTab {
                     "stock" | "stock_watch" | "stock-watch" | "stocks" | "quote" | "行情" | "今日行情" | "股市行情" | "自选行情" => {
                         PawTab::Stock
                     }
+                    "toolbox" | "tools" | "tool_box" | "tool-box" | "utility" | "小工具" | "工具" | "工具箱" | "百宝袋" => {
+                        PawTab::Toolbox
+                    }
                     _ => PawTab::Music,
                 })
             }
@@ -712,7 +730,7 @@ impl<'de> Deserialize<'de> for PawTab {
 }
 
 impl PawTab {
-    pub const ALL: [PawTab; 14] = [
+    pub const ALL: [PawTab; 15] = [
         PawTab::Music,
         PawTab::Todo,
         PawTab::Water,
@@ -727,9 +745,10 @@ impl PawTab {
         PawTab::Care,
         PawTab::Wireless,
         PawTab::Stock,
+        PawTab::Toolbox,
     ];
 
-    pub const CORE_PRESET: [PawTab; 9] = [
+    pub const CORE_PRESET: [PawTab; 10] = [
         PawTab::Music,
         PawTab::Todo,
         PawTab::Water,
@@ -739,6 +758,7 @@ impl PawTab {
         PawTab::Shelf,
         PawTab::Clipboard,
         PawTab::Wireless,
+        PawTab::Toolbox,
     ];
 
     pub fn label(self) -> &'static str {
@@ -757,6 +777,7 @@ impl PawTab {
             PawTab::Care => "养宠",
             PawTab::Wireless => "无线设备",
             PawTab::Stock => "今日行情",
+            PawTab::Toolbox => "小工具",
         }
     }
 
@@ -1020,6 +1041,9 @@ pub struct Settings {
     // 宠物档案与日常自主陪伴
     pub profile: PetProfile,
     pub auto_schedule: bool,
+    pub window_perch_enabled: bool,
+    pub window_perch_auto: bool,
+    pub window_perch_on_open: bool,
     pub offwork_remind_enabled: bool,
     pub offwork_time: String, // "HH:MM"
 
@@ -1101,9 +1125,13 @@ pub struct Settings {
     #[serde(default)]
     pub stock_watch: crate::assist::stock_watch::StockWatchConfig,
     #[serde(default)]
+    pub toolbox: ToolboxConfig,
+    #[serde(default)]
     pub ai_quota_tab_migrated_v1: bool,
     #[serde(default)]
     pub wireless_tab_migrated_v1: bool,
+    #[serde(default)]
+    pub toolbox_tab_migrated_v1: bool,
     pub active_petpack_dir: String,
 
     // 顶部灵动胶囊组件编排与无线设备常驻配置
@@ -1232,6 +1260,9 @@ impl Default for Settings {
 
             profile: PetProfile::default(),
             auto_schedule: true,
+            window_perch_enabled: true,
+            window_perch_auto: false,
+            window_perch_on_open: true,
             offwork_remind_enabled: true,
             offwork_time: "18:00".to_string(),
 
@@ -1288,8 +1319,10 @@ impl Default for Settings {
             ai_quota: crate::assist::ai_quota::AiQuotaConfig::default(),
             ai_sessions: crate::assist::ai_sessions::AiSessionsConfig::default(),
             stock_watch: crate::assist::stock_watch::StockWatchConfig::default(),
+            toolbox: ToolboxConfig::default(),
             ai_quota_tab_migrated_v1: true,
             wireless_tab_migrated_v1: true,
+            toolbox_tab_migrated_v1: true,
             active_petpack_dir: String::new(),
             capsule_order: Self::default_capsule_order(),
             capsule_show_clock: true,
@@ -1347,7 +1380,7 @@ impl Settings {
     pub const LYRICS_OFFSET_MS_RANGE: std::ops::RangeInclusive<i32> = -15_000..=15_000;
     pub const LYRICS_OFFSET_STEP_MS: i32 = 100;
 
-    pub const STAGE_SCALE_RANGE: std::ops::RangeInclusive<i32> = 65..=125;
+    pub const STAGE_SCALE_RANGE: std::ops::RangeInclusive<i32> = 40..=125;
     pub const STAGE_SCALE_STEP: i32 = 5;
     pub const DEFAULT_STAGE_SCALE: f32 = 0.80;
 
@@ -1517,6 +1550,14 @@ impl Settings {
                 self.paw_enabled_tabs.push(PawTab::Wireless);
             }
         }
+        let mut migrated_toolbox_tab = false;
+        if !self.toolbox_tab_migrated_v1 {
+            self.toolbox_tab_migrated_v1 = true;
+            migrated_toolbox_tab = true;
+            if !self.paw_enabled_tabs.contains(&PawTab::Toolbox) {
+                self.paw_enabled_tabs.push(PawTab::Toolbox);
+            }
+        }
         let migrated_schema_v2 = self.schema_version < SETTINGS_SCHEMA_VERSION;
         if migrated_schema_v2 {
             self.schema_version = SETTINGS_SCHEMA_VERSION;
@@ -1525,6 +1566,7 @@ impl Settings {
             || migrated_lyrics
             || migrated_ai_tab
             || migrated_wireless_tab
+            || migrated_toolbox_tab
             || migrated_schema_v2
     }
 
@@ -1572,6 +1614,7 @@ impl Settings {
         self.calendar_remind_mins = self.calendar_remind_mins.clamp(0, 60);
         self.ai_quota.sanitize();
         self.ai_sessions.sanitize();
+        self.toolbox.sanitize();
         self.paw_enabled_tabs = self.effective_paw_enabled_tabs();
         if !self.paw_enabled_tabs.contains(&self.paw_default_tab) {
             self.paw_default_tab = self.paw_enabled_tabs[0];
@@ -1801,23 +1844,90 @@ pub fn backup_current_settings_before_import(now: chrono::DateTime<chrono::Local
     Some(dest)
 }
 
-/// 轻量待办事项（支持 7 位星期重复掩码，跨天纯函数恢复）。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// 生成稳定的全局唯一待办 ID（毫秒十六进制 + 进程内原子递增序号）。
+pub fn generate_todo_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("todo-{millis:x}-{seq}")
+}
+
+/// 职场常用定时待办一键预设（仅定时提醒，不含周报生成）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TodoPreset {
+    /// 上下班打卡（工作日 上班时间 + 下班时间，持续催办）
+    WorkClockInOut,
+    /// 周五交周报（每周五 16:30，持续催办）
+    FridayWeeklyReport,
+}
+
+/// 轻量待办事项（支持 7 位星期重复掩码、可选定时提醒与持续温和催办，跨天纯函数恢复）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TodoItem {
+    #[serde(default)]
+    pub id: String,
     pub text: String,
-    pub repeat_mask: u8, // 0 = 单次；bit 0..6 = 周一..周日
+    /// 0 = 单次；bit 0..6 = 周一..周日
+    #[serde(default)]
+    pub repeat_mask: u8,
+    #[serde(default)]
     pub done_once: bool,
+    #[serde(default)]
     pub done_on: Option<String>,
+    /// 可选定时提醒时刻（"HH:MM"，24 小时制）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_time: Option<String>,
+    /// 到点未完成时是否持续挂胶囊/百宝袋并周期温和催办，直到当天勾选完成
+    #[serde(default)]
+    pub nag_until_done: bool,
 }
 
 impl TodoItem {
     pub fn new(text: String, repeat_mask: u8) -> Self {
+        Self::new_scheduled(text, repeat_mask, None, false)
+    }
+
+    pub fn new_scheduled(
+        text: String,
+        repeat_mask: u8,
+        remind_time: Option<String>,
+        nag_until_done: bool,
+    ) -> Self {
+        let normalized_time = remind_time
+            .as_deref()
+            .and_then(Settings::parse_hhmm)
+            .map(|m| format!("{:02}:{:02}", m / 60, m % 60));
+        let nag = normalized_time.is_some() && nag_until_done;
         Self {
+            id: generate_todo_id(),
             text,
             repeat_mask: repeat_mask & 0b0111_1111,
             done_once: false,
             done_on: None,
+            remind_time: normalized_time,
+            nag_until_done: nag,
         }
+    }
+
+    pub fn normalized_remind_time(&self) -> Option<String> {
+        self.remind_minutes()
+            .map(|m| format!("{:02}:{:02}", m / 60, m % 60))
+    }
+
+    pub fn remind_minutes(&self) -> Option<u16> {
+        self.remind_time.as_deref().and_then(Settings::parse_hhmm)
+    }
+
+    pub fn is_due_undone(&self, today: NaiveDate, today_str: &str, now_minutes: u16) -> bool {
+        if !self.scheduled_on(today) || self.is_done(today_str) {
+            return false;
+        }
+        self.remind_minutes()
+            .is_some_and(|target| now_minutes >= target)
     }
 
     pub fn is_repeating(&self) -> bool {
@@ -1877,6 +1987,7 @@ pub enum PersistedReminderKind {
     Water,
     Sedentary,
     Care,
+    Todo,
 }
 
 /// 提醒生命周期状态（短气泡消失只代表弹窗结束，不代表用户已完成或忽略）。
@@ -1901,6 +2012,8 @@ pub struct PersistedReminder {
     pub expires_unix: i64,
     pub snooze_until_unix: Option<i64>,
     pub care_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_id: Option<String>,
 }
 
 impl Default for PersistedReminder {
@@ -1914,6 +2027,7 @@ impl Default for PersistedReminder {
             expires_unix: 0,
             snooze_until_unix: None,
             care_task_id: None,
+            todo_id: None,
         }
     }
 }
@@ -1950,18 +2064,141 @@ pub(crate) enum TodoEdit {
         index: usize,
         text: String,
         repeat_mask: u8,
+        remind_time: Option<String>,
+        nag_until_done: bool,
     },
 }
 
 impl DailyState {
+    fn prune_todo_reminders_for_id(&mut self, todo_id: &str) -> bool {
+        let todo_id = todo_id.trim();
+        if todo_id.is_empty() {
+            return false;
+        }
+        let expected_rem_id = format!("todo-due-{todo_id}");
+        let before = self.reminders.len();
+        self.reminders.retain(|r| {
+            !(r.kind == PersistedReminderKind::Todo
+                && (r.todo_id.as_deref() == Some(todo_id) || r.id == expected_rem_id))
+        });
+        self.reminders.len() != before
+    }
+
+    pub fn add_todo_item(&mut self, mut item: TodoItem) {
+        let trimmed = item.text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        item.text = trimmed.to_owned();
+        item.repeat_mask &= 0b0111_1111;
+        item.remind_time = item.normalized_remind_time();
+        if item.remind_time.is_none() {
+            item.nag_until_done = false;
+        }
+        let trimmed_id = item.id.trim().to_owned();
+        if trimmed_id.is_empty() || self.todos.iter().any(|existing| existing.id == trimmed_id) {
+            let mut next_id = generate_todo_id();
+            while self.todos.iter().any(|existing| existing.id == next_id) {
+                next_id = generate_todo_id();
+            }
+            item.id = next_id;
+        } else {
+            item.id = trimmed_id;
+        }
+        self.todos.push(item);
+        self.save();
+    }
+
+    pub fn complete_todo_by_id(&mut self, id: &str, today_str: &str) -> Option<String> {
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let title = {
+            let item = self.todos.iter_mut().find(|t| t.id == id)?;
+            if item.is_repeating() {
+                item.done_on = Some(today_str.to_owned());
+            } else {
+                item.done_once = true;
+            }
+            item.text.clone()
+        };
+        self.prune_todo_reminders_for_id(id);
+        self.save();
+        Some(title)
+    }
+
+    pub fn apply_workplace_todo_preset(
+        &mut self,
+        preset: TodoPreset,
+        work_start: &str,
+        offwork_time: &str,
+    ) -> usize {
+        let normalize_or = |raw: &str, fallback: &str| -> String {
+            Settings::parse_hhmm(raw.trim())
+                .map(|m| format!("{:02}:{:02}", m / 60, m % 60))
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        let mut to_add = Vec::new();
+        match preset {
+            TodoPreset::WorkClockInOut => {
+                let start = normalize_or(work_start, "09:00");
+                let end = normalize_or(offwork_time, "18:00");
+                if !self.todos.iter().any(|t| t.text.trim() == "上班打卡") {
+                    to_add.push(TodoItem::new_scheduled(
+                        "上班打卡".to_owned(),
+                        0b0001_1111,
+                        Some(start),
+                        true,
+                    ));
+                }
+                if !self.todos.iter().any(|t| t.text.trim() == "下班打卡") {
+                    to_add.push(TodoItem::new_scheduled(
+                        "下班打卡".to_owned(),
+                        0b0001_1111,
+                        Some(end),
+                        true,
+                    ));
+                }
+            }
+            TodoPreset::FridayWeeklyReport => {
+                if !self
+                    .todos
+                    .iter()
+                    .any(|t| matches!(t.text.trim(), "周五交周报" | "提交周报"))
+                {
+                    to_add.push(TodoItem::new_scheduled(
+                        "周五交周报".to_owned(),
+                        0b0001_0000,
+                        Some("16:30".to_owned()),
+                        true,
+                    ));
+                }
+            }
+        }
+
+        let added = to_add.len();
+        for mut item in to_add {
+            while item.id.trim().is_empty()
+                || self.todos.iter().any(|existing| existing.id == item.id)
+            {
+                item.id = generate_todo_id();
+            }
+            self.todos.push(item);
+        }
+        if added > 0 {
+            self.save();
+        }
+        added
+    }
+
     pub(crate) fn add_todo(&mut self, draft: &mut String, repeat_mask: u8) -> bool {
         let text = draft.trim();
         if text.is_empty() {
             return false;
         }
-        self.todos.push(TodoItem::new(text.to_owned(), repeat_mask));
+        self.add_todo_item(TodoItem::new(text.to_owned(), repeat_mask));
         draft.clear();
-        self.save();
         true
     }
 
@@ -1976,26 +2213,66 @@ impl DailyState {
                 TodoEdit::Toggle(index) => {
                     if let Some(item) = self.todos.get_mut(index) {
                         item.toggle(today);
+                        let done_now = item.is_done(today);
+                        let todo_id = item.id.clone();
+                        if done_now {
+                            self.prune_todo_reminders_for_id(&todo_id);
+                        }
                         changed = true;
                     }
                 }
                 TodoEdit::Remove(index) if index < self.todos.len() => {
-                    self.todos.remove(index);
+                    let removed = self.todos.remove(index);
+                    self.prune_todo_reminders_for_id(&removed.id);
                     changed = true;
                 }
                 TodoEdit::Remove(_) => {}
-                TodoEdit::Update { index, text, repeat_mask } => {
+                TodoEdit::Update {
+                    index,
+                    text,
+                    repeat_mask,
+                    remind_time,
+                    nag_until_done,
+                } => {
                     if let Some(item) = self.todos.get_mut(index) {
                         let text = text.trim();
                         let repeat_mask = repeat_mask & 0b0111_1111;
-                        if !text.is_empty() && (item.text != text || item.repeat_mask != repeat_mask) {
+                        let normalized_time = remind_time
+                            .as_deref()
+                            .and_then(Settings::parse_hhmm)
+                            .map(|m| format!("{:02}:{:02}", m / 60, m % 60));
+                        let effective_nag = normalized_time.is_some() && nag_until_done;
+                        if !text.is_empty()
+                            && (item.text != text
+                                || item.repeat_mask != repeat_mask
+                                || item.remind_time != normalized_time
+                                || item.nag_until_done != effective_nag)
+                        {
                             let was_done = item.is_done(today);
                             if item.is_repeating() != (repeat_mask != 0) {
                                 item.done_once = repeat_mask == 0 && was_done;
-                                item.done_on = (repeat_mask != 0 && was_done).then(|| today.to_owned());
+                                item.done_on =
+                                    (repeat_mask != 0 && was_done).then(|| today.to_owned());
                             }
+                            let time_changed = item.remind_time != normalized_time;
+                            let todo_id = item.id.clone();
                             item.text = text.to_owned();
                             item.repeat_mask = repeat_mask;
+                            item.remind_time = normalized_time.clone();
+                            item.nag_until_done = effective_nag;
+                            if normalized_time.is_none() || time_changed {
+                                self.prune_todo_reminders_for_id(&todo_id);
+                            } else if let Some(rt) = &normalized_time {
+                                let expected_rem_id = format!("todo-due-{todo_id}");
+                                for rem in &mut self.reminders {
+                                    if rem.kind == PersistedReminderKind::Todo
+                                        && (rem.todo_id.as_deref() == Some(todo_id.as_str())
+                                            || rem.id == expected_rem_id)
+                                    {
+                                        rem.summary = format!("{text} · {rt}");
+                                    }
+                                }
+                            }
                             changed = true;
                         }
                     }
@@ -2051,6 +2328,53 @@ impl DailyState {
         if !self.water_elapsed_secs.is_finite() || self.water_elapsed_secs < 0.0 {
             self.water_elapsed_secs = 0.0;
         }
+        let mut seen_ids = BTreeSet::new();
+        for (idx, item) in self.todos.iter_mut().enumerate() {
+            item.repeat_mask &= 0b0111_1111;
+            item.remind_time = item.normalized_remind_time();
+            if item.remind_time.is_none() {
+                item.nag_until_done = false;
+            }
+            let trimmed = item.id.trim().to_owned();
+            if trimmed.is_empty() || !seen_ids.insert(trimmed.clone()) {
+                let mut candidate = format!("todo-legacy-{idx}");
+                let mut suffix = 1usize;
+                while !seen_ids.insert(candidate.clone()) {
+                    candidate = format!("todo-legacy-{idx}-{suffix}");
+                    suffix += 1;
+                }
+                item.id = candidate;
+            } else {
+                item.id = trimmed;
+            }
+        }
+        let today = self.today.clone();
+        let valid_todos: BTreeMap<String, bool> = self
+            .todos
+            .iter()
+            .map(|t| {
+                let is_done = if t.is_repeating() {
+                    !today.is_empty() && t.is_done(&today)
+                } else {
+                    t.done_once
+                };
+                (t.id.clone(), is_done)
+            })
+            .collect();
+        self.reminders.retain(|r| {
+            if r.kind != PersistedReminderKind::Todo {
+                return true;
+            }
+            let tid = r
+                .todo_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| r.id.strip_prefix("todo-due-").filter(|s| !s.trim().is_empty()));
+            match tid.and_then(|id| valid_todos.get(id)) {
+                Some(&is_done_today) => !is_done_today,
+                None => false,
+            }
+        });
     }
 
     fn try_load_last_good(path: &std::path::Path) -> Option<Self> {
@@ -2181,13 +2505,17 @@ impl DailyState {
 
     pub fn prune_expired_reminders(&mut self, now_unix: i64) {
         self.reminders.retain(|r| {
-            matches!(
+            let state_keepable = matches!(
                 r.state,
                 PersistedReminderState::Pending
                     | PersistedReminderState::Presented
                     | PersistedReminderState::Snoozed
-            ) && r.expires_unix > now_unix
-                && r.created_unix <= now_unix + 300
+            ) || (r.kind == PersistedReminderKind::Todo
+                && matches!(
+                    r.state,
+                    PersistedReminderState::Dismissed | PersistedReminderState::Acknowledged
+                ));
+            state_keepable && r.expires_unix > now_unix && r.created_unix <= now_unix + 300
         });
     }
 
@@ -2331,7 +2659,8 @@ mod tests {
         assert_eq!(s.paw_music_bar_mode, PawMusicBarMode::LyricOrTitle);
         assert_eq!(s.paw_default_tab, PawTab::Music);
         assert_eq!(s.paw_enabled_tabs, Settings::default_paw_enabled_tabs());
-        assert_eq!(s.paw_enabled_tabs.len(), 9);
+        assert_eq!(s.paw_enabled_tabs.len(), 10);
+        assert!(s.paw_enabled_tabs.contains(&PawTab::Toolbox));
         assert!(s.paw_treasure_bag_events);
         assert!(!s.paw_reduce_motion);
         assert!(s.lyrics_network_enabled);
@@ -2427,7 +2756,7 @@ mod tests {
             DesktopSkinPreset::LiquidGlass
         );
         assert_eq!(DesktopSkinPreset::FollowDaylight.label(), "晨昏自动");
-        assert_eq!(PawTab::ALL.len(), 14);
+        assert_eq!(PawTab::ALL.len(), 15);
         assert_eq!(
             serde_json::from_str::<PawTab>(r#""AiQuota""#).unwrap(),
             PawTab::AiQuota
@@ -2444,13 +2773,23 @@ mod tests {
             serde_json::from_str::<PawTab>(r#""bt""#).unwrap(),
             PawTab::Wireless
         );
+        assert_eq!(
+            serde_json::from_str::<PawTab>(r#""toolbox""#).unwrap(),
+            PawTab::Toolbox
+        );
+        assert_eq!(
+            serde_json::from_str::<PawTab>(r#""小工具""#).unwrap(),
+            PawTab::Toolbox
+        );
         assert_eq!(PawTab::Wireless.label(), "无线设备");
         assert_eq!(PawTab::Stock.label(), "今日行情");
+        assert_eq!(PawTab::Toolbox.label(), "小工具");
         assert!((s.paw_panel_width_pt - 420.0).abs() < 1e-5);
         assert!(s.paw_capsule_hover_expand);
-        assert_eq!(PawTab::Music.prev(), PawTab::Stock);
+        assert_eq!(PawTab::Music.prev(), PawTab::Toolbox);
         assert_eq!(PawTab::Wireless.next(), PawTab::Stock);
-        assert_eq!(PawTab::Stock.next(), PawTab::Music);
+        assert_eq!(PawTab::Stock.next(), PawTab::Toolbox);
+        assert_eq!(PawTab::Toolbox.next(), PawTab::Music);
         assert_eq!(s.effective_capsule_order(), CapsuleWidget::DEFAULT_ORDER.to_vec());
         assert!(s.capsule_show_clock);
         assert!(s.capsule_show_battery);
@@ -2461,8 +2800,8 @@ mod tests {
         assert!(!s.stock_watch.enabled);
         assert!(!s.capsule_wireless_ring_only);
         assert!(s.capsule_wireless_pinned.is_empty());
-        assert_eq!(PawTab::Music.prev_in(&PawTab::CORE_PRESET), PawTab::Wireless);
-        assert_eq!(PawTab::Wireless.next_in(&PawTab::CORE_PRESET), PawTab::Music);
+        assert_eq!(PawTab::Music.prev_in(&PawTab::CORE_PRESET), PawTab::Toolbox);
+        assert_eq!(PawTab::Toolbox.next_in(&PawTab::CORE_PRESET), PawTab::Music);
         let legacy_today: Settings =
             serde_json::from_str(r#"{"paw_default_tab":"Today","auto_schedule":false}"#).unwrap();
         assert_eq!(legacy_today.paw_default_tab, PawTab::Music);
@@ -2521,6 +2860,7 @@ mod tests {
                 expires_unix: 2000,
                 snooze_until_unix: None,
                 care_task_id: None,
+                todo_id: None,
             },
             PersistedReminder {
                 id: "expired-water".into(),
@@ -2531,6 +2871,7 @@ mod tests {
                 expires_unix: 1400,
                 snooze_until_unix: None,
                 care_task_id: None,
+                todo_id: None,
             },
             PersistedReminder {
                 id: "dismissed-sit".into(),
@@ -2541,6 +2882,7 @@ mod tests {
                 expires_unix: 3000,
                 snooze_until_unix: None,
                 care_task_id: None,
+                todo_id: None,
             },
         ];
         d.prune_expired_reminders(1500);
@@ -2582,8 +2924,9 @@ mod tests {
         let mut s: Settings = serde_json::from_str(legacy_full_12).unwrap();
         assert!(s.migrate_legacy());
         s.sanitize();
-        assert_eq!(s.paw_enabled_tabs.len(), 13);
+        assert_eq!(s.paw_enabled_tabs.len(), 14);
         assert!(s.paw_enabled_tabs.contains(&PawTab::Wireless));
+        assert!(s.paw_enabled_tabs.contains(&PawTab::Toolbox));
         let order = s.effective_capsule_order();
         assert_eq!(order.len(), CapsuleWidget::DEFAULT_ORDER.len());
         assert_eq!(order[0], CapsuleWidget::Clock);
@@ -2744,8 +3087,9 @@ mod tests {
                 PawTab::Shelf,
                 PawTab::Clipboard,
                 PawTab::Wireless,
+                PawTab::Toolbox,
             ],
-            "默认百宝袋页签应固定为精选 9 项"
+            "默认百宝袋页签应固定为精选 10 项（含小工具箱）"
         );
 
         // 模拟首次启动落盘后再次重启：不应再视为首次运行
@@ -3094,5 +3438,189 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_todo_json_deserializes_and_sanitize_backfills_ids_and_drops_orphan_reminders() {
+        let legacy_json = r#"{
+            "today": "2026-11-27",
+            "todos": [
+                {"text": "旧版单次待办", "repeat_mask": 0, "done_once": false, "done_on": null},
+                {"text": "已勾完的重复待办", "repeat_mask": 31, "done_once": false, "done_on": "2026-11-27", "remind_time": "9:5", "nag_until_done": true},
+                {"id": "dup-id", "text": "重复 ID 首条", "repeat_mask": 0, "remind_time": "bad-time", "nag_until_done": true},
+                {"id": "dup-id", "text": "重复 ID 次条", "repeat_mask": 0, "remind_time": "09:30", "nag_until_done": true}
+            ],
+            "reminders": [
+                {"id": "todo-due-todo-legacy-0", "kind": "Todo", "state": "Pending", "summary": "旧版单次待办 · 09:00", "created_unix": 1000, "expires_unix": 9000, "todo_id": "todo-legacy-0"},
+                {"id": "todo-due-todo-legacy-1", "kind": "Todo", "state": "Pending", "summary": "已完成应清理", "created_unix": 1000, "expires_unix": 9000, "todo_id": "todo-legacy-1"},
+                {"id": "todo-due-ghost", "kind": "Todo", "state": "Pending", "summary": "孤儿待办", "created_unix": 1000, "expires_unix": 9000, "todo_id": "ghost"}
+            ]
+        }"#;
+        let mut state: DailyState = serde_json::from_str(legacy_json).expect("legacy DailyState JSON");
+        state.sanitize_loaded();
+
+        assert_eq!(state.todos[0].id, "todo-legacy-0");
+        assert_eq!(state.todos[0].remind_time, None);
+        assert!(!state.todos[0].nag_until_done);
+
+        assert_eq!(state.todos[1].id, "todo-legacy-1");
+        assert_eq!(state.todos[1].remind_time.as_deref(), Some("09:05"));
+        assert!(state.todos[1].nag_until_done);
+
+        assert_eq!(state.todos[2].id, "dup-id");
+        assert_eq!(state.todos[2].remind_time, None);
+        assert!(!state.todos[2].nag_until_done, "无效时刻应关闭持续催办");
+
+        assert_eq!(state.todos[3].id, "todo-legacy-3");
+        assert_eq!(state.todos[3].remind_time.as_deref(), Some("09:30"));
+
+        assert_eq!(state.reminders.len(), 1);
+        assert_eq!(state.reminders[0].id, "todo-due-todo-legacy-0");
+    }
+
+    #[test]
+    fn workplace_todo_presets_are_idempotent_and_normalize_times() {
+        let mut daily = DailyState {
+            today: "2026-11-27".into(),
+            ..Default::default()
+        };
+        let added = daily.apply_workplace_todo_preset(TodoPreset::WorkClockInOut, "8:45", "invalid");
+        assert_eq!(added, 2);
+        assert_eq!(daily.todos.len(), 2);
+        assert_eq!(daily.todos[0].text, "上班打卡");
+        assert_eq!(daily.todos[0].repeat_mask, 0b0001_1111);
+        assert_eq!(daily.todos[0].remind_time.as_deref(), Some("08:45"));
+        assert!(daily.todos[0].nag_until_done);
+        assert_eq!(daily.todos[1].text, "下班打卡");
+        assert_eq!(daily.todos[1].repeat_mask, 0b0001_1111);
+        assert_eq!(daily.todos[1].remind_time.as_deref(), Some("18:00"));
+        assert!(daily.todos[1].nag_until_done);
+
+        // 再次应用上下班打卡应幂等去重
+        assert_eq!(
+            daily.apply_workplace_todo_preset(TodoPreset::WorkClockInOut, "09:00", "18:30"),
+            0
+        );
+        assert_eq!(daily.todos.len(), 2);
+
+        // 周五交周报预设：每周五 16:30，持续催办，且与「提交周报」互斥去重
+        assert_eq!(
+            daily.apply_workplace_todo_preset(TodoPreset::FridayWeeklyReport, "09:00", "18:00"),
+            1
+        );
+        let fri_item = daily.todos.last().unwrap();
+        assert_eq!(fri_item.text, "周五交周报");
+        assert_eq!(fri_item.repeat_mask, 0b0001_0000);
+        assert_eq!(fri_item.remind_time.as_deref(), Some("16:30"));
+        assert!(fri_item.nag_until_done);
+        assert_eq!(
+            daily.apply_workplace_todo_preset(TodoPreset::FridayWeeklyReport, "09:00", "18:00"),
+            0
+        );
+
+        let mut alt = DailyState::default();
+        alt.add_todo_item(TodoItem::new("提交周报".into(), 0b0001_0000));
+        assert_eq!(
+            alt.apply_workplace_todo_preset(TodoPreset::FridayWeeklyReport, "09:00", "18:00"),
+            0
+        );
+    }
+
+    #[test]
+    fn complete_todo_by_id_and_edit_todos_clean_persisted_todo_reminders() {
+        let today = "2026-11-27";
+        let fri = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+        let mut daily = DailyState {
+            today: today.into(),
+            ..Default::default()
+        };
+        let t1 = TodoItem::new_scheduled("上班打卡".into(), 0b0001_1111, Some("09:00".into()), true);
+        let t2 = TodoItem::new_scheduled("单次提交材料".into(), 0, Some("14:00".into()), true);
+        let t3 = TodoItem::new_scheduled("下班打卡".into(), 0b0001_1111, Some("18:00".into()), true);
+        let id1 = t1.id.clone();
+        let id2 = t2.id.clone();
+        let id3 = t3.id.clone();
+        assert!(t1.is_due_undone(fri, today, 9 * 60));
+        assert!(!t1.is_due_undone(fri, today, 8 * 60 + 59));
+
+        daily.add_todo_item(t1);
+        daily.add_todo_item(t2);
+        daily.add_todo_item(t3);
+        for (tid, summary) in [
+            (&id1, "上班打卡 · 09:00"),
+            (&id2, "单次提交材料 · 14:00"),
+            (&id3, "下班打卡 · 18:00"),
+        ] {
+            daily.reminders.push(PersistedReminder {
+                id: format!("todo-due-{tid}"),
+                kind: PersistedReminderKind::Todo,
+                state: PersistedReminderState::Pending,
+                summary: summary.into(),
+                created_unix: 1000,
+                expires_unix: 5000,
+                snooze_until_unix: None,
+                care_task_id: None,
+                todo_id: Some(tid.clone()),
+            });
+        }
+
+        // 1. complete_todo_by_id 完成重复待办并清理对应持久化提醒
+        assert_eq!(daily.complete_todo_by_id(&id1, today).as_deref(), Some("上班打卡"));
+        assert!(daily.todos[0].is_done(today));
+        assert!(!daily.todos[0].is_due_undone(fri, today, 10 * 60));
+        assert!(!daily.reminders.iter().any(|r| r.todo_id.as_deref() == Some(id1.as_str())));
+
+        // 2. edit_todos(Update) 清除定时时刻时立即清理对应持久化提醒
+        daily.edit_todos(
+            today,
+            [TodoEdit::Update {
+                index: 1,
+                text: "单次提交材料".into(),
+                repeat_mask: 0,
+                remind_time: None,
+                nag_until_done: true,
+            }],
+        );
+        assert_eq!(daily.todos[1].remind_time, None);
+        assert!(!daily.todos[1].nag_until_done);
+        assert!(!daily.reminders.iter().any(|r| r.todo_id.as_deref() == Some(id2.as_str())));
+
+        // 3. edit_todos(Toggle -> done) 与 Remove 均立即清理对应持久化提醒
+        daily.edit_todos(today, [TodoEdit::Toggle(2)]);
+        assert!(daily.todos[2].is_done(today));
+        assert!(!daily.reminders.iter().any(|r| r.todo_id.as_deref() == Some(id3.as_str())));
+
+        // 重新放入一条提醒后测试 Remove 清理
+        daily.reminders.push(PersistedReminder {
+            id: format!("todo-due-{id3}"),
+            kind: PersistedReminderKind::Todo,
+            state: PersistedReminderState::Pending,
+            summary: "下班打卡 · 18:00".into(),
+            created_unix: 1000,
+            expires_unix: 5000,
+            snooze_until_unix: None,
+            care_task_id: None,
+            todo_id: Some(id3.clone()),
+        });
+        daily.edit_todos(today, [TodoEdit::Remove(2)]);
+        assert!(daily.reminders.is_empty());
+    }
+
+    #[test]
+    fn settings_parse_hhmm_normalizes_fullwidth_colon_and_rejects_extra_segments() {
+        assert_eq!(Settings::parse_hhmm("9:00"), Some(540));
+        assert_eq!(Settings::parse_hhmm("9:5"), Some(545));
+        assert_eq!(Settings::parse_hhmm("09:30"), Some(570));
+        assert_eq!(Settings::parse_hhmm("09：30"), Some(570));
+        assert_eq!(Settings::parse_hhmm("09:30:extra"), None);
+        assert_eq!(Settings::parse_hhmm("09:30:00"), None);
+
+        let valid = TodoItem::new_scheduled("晨会".into(), 0, Some("09：30".into()), true);
+        assert_eq!(valid.remind_time.as_deref(), Some("09:30"));
+        assert!(valid.nag_until_done);
+
+        let rejected = TodoItem::new_scheduled("异常时间".into(), 0, Some("09:30:extra".into()), true);
+        assert_eq!(rejected.remind_time, None);
+        assert!(!rejected.nag_until_done);
     }
 }

@@ -1105,7 +1105,7 @@ impl PawPanelState {
         let skin = active_desktop_skin(ui.ctx());
         let cfg = &body.settings.ai_quota;
 
-        if !cfg.enabled {
+        if !super::ai_quota_is_active(body.settings) {
             self.render_ai_quota_empty_card(
                 ui,
                 &skin,

@@ -3377,6 +3377,7 @@ fn execute_account_fetch(
     acc: &AiAccount,
     secret_override: Option<&str>,
     now_ts: i64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<AiAccountSnapshot, FetchError> {
     let resolve_optional_secret = || -> Result<Option<String>, FetchError> {
         if let Some(raw) = secret_override.filter(|s| !s.trim().is_empty()) {
@@ -3402,7 +3403,7 @@ fn execute_account_fetch(
             let secret = resolve_optional_secret()?;
             extra_providers::fetch_workbuddy(secret.as_deref(), now_ts)
         }
-        AiProvider::Antigravity => extra_providers::fetch_antigravity(now_ts),
+        AiProvider::Antigravity => extra_providers::fetch_antigravity(now_ts, cancel),
         AiProvider::CursorGrok => {
             let secret = resolve_optional_secret()?;
             extra_providers::fetch_cursor_grok(secret.as_deref(), now_ts)
@@ -3442,12 +3443,20 @@ pub fn spawn_verify_account(
     let _ = std::thread::Builder::new()
         .name("pawkit-ai-verify".into())
         .spawn(move || {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             let t0 = Instant::now();
             let now_ts = Utc::now().timestamp();
-            let res = execute_account_fetch(&account, raw_secret.as_deref(), now_ts)
-                .map(|snap| (snap, t0.elapsed().as_millis() as u64))
-                .map_err(|e| e.message);
-            if !cancel.load(Ordering::Relaxed) {
+            let res = execute_account_fetch(
+                &account,
+                raw_secret.as_deref(),
+                now_ts,
+                Some(cancel.as_ref()),
+            )
+            .map(|snap| (snap, t0.elapsed().as_millis() as u64))
+            .map_err(|e| e.message);
+            if !cancel.load(Ordering::Acquire) {
                 let _ = tx.send(res);
                 on_done();
             }
@@ -3725,7 +3734,7 @@ fn worker_loop(
                 cooldowns.remove(&cd_key);
             }
 
-            let fetch_res = execute_account_fetch(acc, None, now_ts);
+            let fetch_res = execute_account_fetch(acc, None, now_ts, None);
             if let Ok(mut guard) = state.lock() {
                 match fetch_res {
                     Ok(snap) => {
@@ -4496,5 +4505,28 @@ mod tests {
         prune_local_provider_caches(&disabled_cfg);
         assert!(CODEX_SESSION_CACHE.lock().unwrap().is_empty());
         assert!(CLAUDE_TOKEN_CACHE.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn spawn_verify_account_respects_cancel_flag_without_invoking_callback() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let called = Arc::new(AtomicBool::new(false));
+        let called_bg = Arc::clone(&called);
+        let rx = spawn_verify_account(
+            AiAccount {
+                provider: AiProvider::Antigravity,
+                ..Default::default()
+            },
+            None,
+            cancel,
+            move || {
+                called_bg.store(true, Ordering::Release);
+            },
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "pre-cancelled verify must disconnect immediately without sending result"
+        );
+        assert!(!called.load(Ordering::Acquire));
     }
 }

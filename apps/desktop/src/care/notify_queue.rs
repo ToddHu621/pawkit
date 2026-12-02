@@ -20,6 +20,7 @@ pub enum NotifyCategory {
     Messenger,
     MailOtp,
     CalendarMeeting,
+    Todo,
     Battery,
     Bluetooth,
     SystemVolume,
@@ -69,7 +70,7 @@ impl NotifyCategory {
         match self {
             Self::Messenger => Some(ReminderGroup::Messages),
             Self::Hydration | Self::Sedentary => Some(ReminderGroup::Health),
-            Self::CalendarMeeting => Some(ReminderGroup::Calendar),
+            Self::CalendarMeeting | Self::Todo => Some(ReminderGroup::Calendar),
             Self::MailOtp
             | Self::Battery
             | Self::Bluetooth
@@ -102,6 +103,7 @@ pub enum NotifyAction {
     DrinkWater,
     DoStretch,
     MarkCareTask(String),
+    CompleteTodo(String),
     OpenCalendar(crate::assist::calendar::MeetingProvider),
     OpenYarnDrawer,
     OpenBowlDrawer,
@@ -247,10 +249,11 @@ impl NotifyQueue {
             }
         }
 
-        // 若正处于活跃状态且 dedup_key 相同：原地刷新内容，不重复排队。
+        // 若正处于活跃状态且 dedup_key 相同：原地刷新内容与分发时间戳，不重复排队。
         if let Some(active) = &mut self.active {
             if active.item.dedup_key == item.dedup_key {
                 active.remaining_secs = item.duration_secs;
+                active.dispatched_at = now;
                 active.item = item;
                 return true;
             }
@@ -448,6 +451,38 @@ impl NotifyQueue {
         if self.active.is_none() {
             self.dispatch_next(now);
         }
+    }
+
+    pub fn retain_category(
+        &mut self,
+        category: NotifyCategory,
+        mut keep: impl FnMut(&str) -> bool,
+    ) -> bool {
+        let mut removed = false;
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.item.category == category && !keep(&active.item.dedup_key))
+        {
+            self.active = None;
+            removed = true;
+        }
+        let pending_before = self.pending.len();
+        self.pending
+            .retain(|entry| entry.item.category != category || keep(&entry.item.dedup_key));
+        if self.pending.len() != pending_before {
+            removed = true;
+        }
+        let snoozed_before = self.snoozed.len();
+        self.snoozed
+            .retain(|entry| entry.item.category != category || keep(&entry.item.dedup_key));
+        if self.snoozed.len() != snoozed_before {
+            removed = true;
+        }
+        if self.active.is_none() && removed {
+            self.dispatch_next(Instant::now());
+        }
+        removed
     }
 
     /// 若当前正展示某类别的气泡则原地更新；否则按正常优先级入队。
@@ -744,5 +779,76 @@ mod tests {
             q2.dismiss_active_at(t0 + Duration::from_secs(1));
             assert!(q2.active().is_none());
         }
+    }
+
+    #[test]
+    fn todo_category_is_non_transient_and_grouped_under_calendar() {
+        assert_eq!(NotifyCategory::Todo.transient_timeout(), None);
+        assert_eq!(
+            NotifyCategory::Todo.reminder_group(),
+            Some(crate::config::ReminderGroup::Calendar)
+        );
+        let mut item = NotifyItem::simple(
+            "todo-due-todo-1",
+            NotifyCategory::Todo,
+            NotifyPriority::High,
+            "上班打卡",
+            "定时 09:00 · 未完成",
+            20.0,
+        );
+        item.action_label = Some("已完成".into());
+        item.action = NotifyAction::CompleteTodo("todo-1".into());
+        let mut q = NotifyQueue::new();
+        assert!(q.push_at(item, Instant::now()));
+        assert_eq!(
+            q.active().unwrap().item.action,
+            NotifyAction::CompleteTodo("todo-1".into())
+        );
+    }
+
+    #[test]
+    fn retain_category_prunes_stale_entries_across_active_pending_and_snoozed_and_refreshes_dispatch_time() {
+        let mut q = NotifyQueue::new();
+        let t0 = Instant::now();
+        assert!(q.push_at(
+            NotifyItem::simple("todo-due-t1", NotifyCategory::Todo, NotifyPriority::High, "任务1", "09:00", 20.0),
+            t0
+        ));
+        // 原地更新同一活跃 dedup_key 时必须刷新 dispatched_at
+        let t_refresh = t0 + Duration::from_secs(5);
+        assert!(q.push_at(
+            NotifyItem::simple("todo-due-t1", NotifyCategory::Todo, NotifyPriority::High, "任务1（更新）", "09:00", 20.0),
+            t_refresh
+        ));
+        assert_eq!(q.active().unwrap().dispatched_at, t_refresh);
+
+        // 将 t1 稍后提醒，再压入 t2（活跃）、t3（排队）与一条饮水提醒
+        assert!(q.snooze_active_at(300.0, t_refresh + Duration::from_secs(1)));
+        assert!(q.push_at(
+            NotifyItem::simple("todo-due-t2", NotifyCategory::Todo, NotifyPriority::High, "任务2", "10:00", 20.0),
+            t_refresh + Duration::from_secs(2)
+        ));
+        assert!(q.push_at(
+            NotifyItem::simple("todo-due-t3", NotifyCategory::Todo, NotifyPriority::High, "任务3", "10:30", 20.0),
+            t_refresh + Duration::from_secs(2)
+        ));
+        assert!(q.push_at(
+            NotifyItem::simple("water-due", NotifyCategory::Hydration, NotifyPriority::Normal, "喝水", "喝一杯", 15.0),
+            t_refresh + Duration::from_secs(2)
+        ));
+        assert_eq!(q.active().unwrap().item.dedup_key, "todo-due-t2");
+        assert_eq!(q.pending_len(), 2);
+        assert_eq!(q.snoozed_len(), 1);
+
+        // 仅保留 todo-due-t3：清除活跃 t2 与 snoozed t1，自动出队 t3，且保留非 Todo 分类
+        assert!(q.retain_category(NotifyCategory::Todo, |key| key == "todo-due-t3"));
+        assert_eq!(q.active().unwrap().item.dedup_key, "todo-due-t3");
+        assert_eq!(q.pending_len(), 1);
+        assert_eq!(q.snoozed_len(), 0);
+        assert!(!q.retain_category(NotifyCategory::Todo, |key| key == "todo-due-t3"));
+
+        // 清除全部 Todo 后自动切到排队中的 water-due
+        assert!(q.retain_category(NotifyCategory::Todo, |_| false));
+        assert_eq!(q.active().unwrap().item.dedup_key, "water-due");
     }
 }

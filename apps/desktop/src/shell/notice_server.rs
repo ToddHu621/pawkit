@@ -5,13 +5,13 @@
 
 use crate::config::{atomic_write, config_dir};
 use eframe::egui;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 const MAX_REQ_PER_SOURCE_WINDOW: usize = 20;
 const MAX_RATE_LOG_SOURCES: usize = 256;
 const MAX_QUEUED_EVENTS: usize = 128;
+const MAX_CONCURRENT_CLIENTS: usize = 8;
 const UI_SNAPSHOT_KEY: &str = "peeko_notice_server_snapshot";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +226,76 @@ pub fn regenerate_token_at(path: &Path) -> Result<String, String> {
     let token = generate_hex_token();
     atomic_write(path, token.as_bytes()).map_err(|e| format!("保存令牌失败：{e}"))?;
     Ok(token)
+}
+
+#[derive(Serialize, Deserialize)]
+struct HookBridgeEndpoint {
+    port: u16,
+    token: String,
+}
+
+fn hook_bridge_endpoint_path() -> PathBuf {
+    pawkit_core::fs_util::config_dir().join("ai-hook-bridge.json")
+}
+
+pub fn write_hook_bridge_endpoint_at(path: &Path, port: u16, token: &str) {
+    let tok = token.trim().to_ascii_lowercase();
+    if port == 0 || !valid_hex_token(&tok) {
+        return;
+    }
+    let payload = HookBridgeEndpoint { port, token: tok };
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = pawkit_core::fs_util::atomic_write(path, &bytes);
+    }
+}
+
+pub fn write_hook_bridge_endpoint(port: u16, token: &str) {
+    write_hook_bridge_endpoint_at(&hook_bridge_endpoint_path(), port, token);
+}
+
+pub fn read_hook_bridge_endpoint_at(path: &Path) -> Option<(u16, String)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let ep: HookBridgeEndpoint = serde_json::from_str(raw.trim()).ok()?;
+    let tok = ep.token.trim().to_ascii_lowercase();
+    if ep.port == 0 || !valid_hex_token(&tok) {
+        return None;
+    }
+    Some((ep.port, tok))
+}
+
+pub fn read_hook_bridge_endpoint() -> Option<(u16, String)> {
+    read_hook_bridge_endpoint_at(&hook_bridge_endpoint_path())
+}
+
+pub fn remove_hook_bridge_endpoint_at(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+pub fn remove_hook_bridge_endpoint() {
+    remove_hook_bridge_endpoint_at(&hook_bridge_endpoint_path());
+}
+
+/// 将归一化后的外部 Hook 载荷编码为本地 `NoticeServer` NDJSON 请求帧。
+pub fn format_ai_hook_forward_frame(
+    token: &str,
+    fwd: &pawkit_plugin_ai_sessions::NormalizedHookForward,
+) -> Option<Vec<u8>> {
+    let mut frame = serde_json::to_vec(&json!({
+        "version": PROTOCOL_VERSION,
+        "token": token,
+        "source": format!("ai-hook:{}", fwd.provider.id_str()),
+        "method": "ai_session",
+        "provider": fwd.provider.id_str(),
+        "thread_id": fwd.thread_id,
+        "turn_id": fwd.turn_id,
+        "event": fwd.event,
+        "title": fwd.title,
+        "cwd": fwd.cwd,
+        "reason": fwd.reason,
+    }))
+    .ok()?;
+    frame.push(b'\n');
+    Some(frame)
 }
 
 #[derive(Deserialize)]
@@ -441,16 +512,17 @@ impl ServerShared {
                 cwd,
                 reason,
             } => {
-                let provider = match provider {
+                let provider_raw = match provider {
                     None => "codex".to_string(),
                     Some(raw) => raw.trim().to_ascii_lowercase(),
                 };
-                if !matches!(
-                    provider.as_str(),
-                    "codex" | "claude_code" | "cursor_agent"
-                ) {
+                if !pawkit_plugin_ai_sessions::AgentProvider::is_known_hook_provider(&provider_raw)
+                {
                     return (json!({"ok": false, "error": "invalid_provider"}), false);
                 }
+                let provider = pawkit_plugin_ai_sessions::AgentProvider::from_id_str(&provider_raw)
+                    .map(|p| p.id_str().to_string())
+                    .unwrap_or(provider_raw);
                 if !crate::shell::ai_session_jump::validate_session_thread_id(&thread_id) {
                     return (json!({"ok": false, "error": "invalid_thread_id"}), false);
                 }
@@ -481,6 +553,29 @@ impl ServerShared {
 }
 
 /// 绑定在 `127.0.0.1:<port>` 的本地通知 TCP 服务实例。
+struct ActiveClientGuard(Arc<AtomicUsize>);
+
+impl ActiveClientGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_CLIENTS {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct NoticeServer {
     addr: SocketAddrV4,
     shared: Arc<Mutex<ServerShared>>,
@@ -505,6 +600,7 @@ impl NoticeServer {
         let shared_bg = shared.clone();
         let stop_bg = stop.clone();
         let wake_fn = Arc::new(wake);
+        let active_clients = Arc::new(AtomicUsize::new(0));
         let handle = thread::Builder::new()
             .name("pawkit-notice-api".into())
             .spawn(move || {
@@ -521,7 +617,21 @@ impl NoticeServer {
                     if stop_bg.load(Ordering::Relaxed) {
                         break;
                     }
-                    let _ = handle_client(stream, &shared_bg, &*wake_fn);
+                    let Some(guard) = ActiveClientGuard::try_acquire(&active_clients) else {
+                        let mut busy_stream = stream;
+                        let _ = busy_stream.set_write_timeout(Some(Duration::from_millis(100)));
+                        let _ = busy_stream.write_all(b"{\"ok\":false,\"error\":\"server_busy\"}\n");
+                        let _ = busy_stream.flush();
+                        continue;
+                    };
+                    let shared_conn = Arc::clone(&shared_bg);
+                    let wake_conn = Arc::clone(&wake_fn);
+                    let _ = thread::Builder::new()
+                        .name("pawkit-notice-client".into())
+                        .spawn(move || {
+                            let _guard = guard;
+                            let _ = handle_client(stream, &shared_conn, &*wake_conn);
+                        });
                 }
             })
             .map_err(|e| format!("无法启动本地通知线程：{e}"))?;
@@ -655,6 +765,7 @@ pub struct NoticeServerManager {
     token: String,
     server: Option<NoticeServer>,
     active_port: u16,
+    configured_port: Option<u16>,
     last_error: Option<String>,
 }
 
@@ -673,6 +784,7 @@ impl NoticeServerManager {
             token,
             server: None,
             active_port: DEFAULT_NOTICE_PORT,
+            configured_port: None,
             last_error: None,
         }
     }
@@ -686,18 +798,33 @@ impl NoticeServerManager {
         self.token = next.clone();
         if let Some(srv) = &self.server {
             srv.set_token(next.clone());
+            if !cfg!(test) {
+                write_hook_bridge_endpoint(self.active_port, &self.token);
+            }
         }
         Ok(next)
     }
 
     pub fn sync(&mut self, enabled: bool, port: u16, ctx: &egui::Context) {
+        self.sync_with_fallback(enabled, port, false, ctx);
+    }
+
+    pub fn sync_with_fallback(
+        &mut self,
+        enabled: bool,
+        port: u16,
+        allow_ephemeral_fallback: bool,
+        ctx: &egui::Context,
+    ) {
         if !enabled {
             self.stop();
             self.last_error = None;
             return;
         }
         let target_port = if port < 1024 { DEFAULT_NOTICE_PORT } else { port };
-        if self.server.is_some() && self.active_port == target_port {
+        if self.server.is_some()
+            && (self.active_port == target_port || self.configured_port == Some(target_port))
+        {
             return;
         }
         self.stop();
@@ -705,22 +832,41 @@ impl NoticeServerManager {
             return;
         }
         let wake_ctx = ctx.clone();
-        match NoticeServer::start(target_port, self.token.clone(), move || {
+        let started = NoticeServer::start(target_port, self.token.clone(), move || {
             wake_ctx.request_repaint();
-        }) {
+        })
+        .or_else(|err| {
+            if allow_ephemeral_fallback {
+                let wake_ctx2 = ctx.clone();
+                NoticeServer::start(0, self.token.clone(), move || {
+                    wake_ctx2.request_repaint();
+                })
+                .map_err(|_| err)
+            } else {
+                Err(err)
+            }
+        });
+        match started {
             Ok(srv) => {
                 self.active_port = srv.bound_addr().port();
+                self.configured_port = Some(target_port);
+                write_hook_bridge_endpoint(self.active_port, &self.token);
                 self.server = Some(srv);
                 self.last_error = None;
             }
             Err(err) => {
+                self.configured_port = None;
                 self.last_error = Some(err);
             }
         }
     }
 
     pub fn stop(&mut self) {
-        self.server = None;
+        let had_server = self.server.take().is_some();
+        self.configured_port = None;
+        if had_server && !cfg!(test) {
+            remove_hook_bridge_endpoint();
+        }
     }
 
     pub fn drain_events(&self) -> Vec<NoticeApiEvent> {
@@ -747,6 +893,12 @@ impl NoticeServerManager {
             token: self.token.clone(),
             error: self.last_error.clone(),
         }
+    }
+}
+
+impl Drop for NoticeServerManager {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1106,5 +1258,124 @@ mod tests {
             "Slowloris 连接必须在总体截止时间内结束，实测 {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn ai_hook_bridge_endpoint_and_multi_provider_forward_round_trip() {
+        let token = generate_hex_token();
+        let server = NoticeServer::start(0, token.clone(), || {})
+            .expect("start ephemeral notice server");
+        let addr = server.bound_addr();
+
+        let bridge_path = std::env::temp_dir().join(format!(
+            "pawkit-hook-bridge-test-{}.json",
+            std::process::id()
+        ));
+        remove_hook_bridge_endpoint_at(&bridge_path);
+        assert!(read_hook_bridge_endpoint_at(&bridge_path).is_none());
+
+        write_hook_bridge_endpoint_at(&bridge_path, addr.port(), &token);
+        let (port, read_tok) = read_hook_bridge_endpoint_at(&bridge_path).expect("read endpoint");
+        assert_eq!(port, addr.port());
+        assert_eq!(read_tok, token);
+
+        // Canonicalizes mainstream aliases (e.g. "agy" -> "antigravity", "workbuddy" -> "work_buddy")
+        let r_agy = send_json(
+            addr,
+            &json!({
+                "version": 1,
+                "token": token,
+                "method": "ai_session",
+                "provider": "agy",
+                "thread_id": "agy_sess_1",
+                "event": "turn_complete",
+                "title": "Antigravity 测试"
+            }),
+        );
+        assert_eq!(r_agy["ok"], true);
+
+        // Full stdin normalize -> format_ai_hook_forward_frame -> TCP round trip
+        let fwd = pawkit_plugin_ai_sessions::normalize_external_hook_payload(
+            "workbuddy",
+            r#"{"hook_event_name":"PermissionRequest","session_id":"wb-42","cwd":"D:\\repo\\demo","tool_name":"bash"}"#,
+        )
+        .expect("normalize workbuddy hook");
+        let frame = format_ai_hook_forward_frame(&read_tok, &fwd).expect("format frame");
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).unwrap();
+        let resp: Value = serde_json::from_str(&resp_line).unwrap();
+        assert_eq!(resp["ok"], true);
+
+        let events = server.drain_events();
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            NoticeApiEvent::AiSessionEvent {
+                provider,
+                thread_id,
+                event,
+                ..
+            } => {
+                assert_eq!(provider, "antigravity");
+                assert_eq!(thread_id, "agy_sess_1");
+                assert_eq!(event, "turn_complete");
+            }
+            other => panic!("unexpected event[0]: {other:?}"),
+        }
+        match &events[1] {
+            NoticeApiEvent::AiSessionEvent {
+                provider,
+                thread_id,
+                event,
+                ..
+            } => {
+                assert_eq!(provider, "work_buddy");
+                assert_eq!(thread_id, "wb-42");
+                assert_eq!(event, "approval_required");
+            }
+            other => panic!("unexpected event[1]: {other:?}"),
+        }
+
+        remove_hook_bridge_endpoint_at(&bridge_path);
+        assert!(read_hook_bridge_endpoint_at(&bridge_path).is_none());
+    }
+
+    #[test]
+    fn slow_client_does_not_stall_concurrent_ai_hook_requests() {
+        let token = "11223344556677889900aabbccddeeff".to_string();
+        let server = NoticeServer::start(0, token.clone(), || {}).unwrap();
+        let addr = server.bound_addr();
+
+        // Client A connects and holds the socket open without sending '\n' for 900ms.
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.write_all(b"{\"version\":1").unwrap();
+        slow.flush().unwrap();
+
+        let started = Instant::now();
+        let fast = send_json(
+            addr,
+            &json!({
+                "version": 1,
+                "token": token,
+                "method": "ai_session",
+                "provider": "cursor",
+                "thread_id": "concurrent_1",
+                "event": "turn_complete",
+                "title": "并发测试"
+            }),
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(fast["ok"], true);
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "concurrent hook stalled for {elapsed:?}"
+        );
+
+        drop(slow);
+        let events = server.drain_events();
+        assert_eq!(events.len(), 1);
     }
 }

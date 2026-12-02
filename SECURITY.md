@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` | Yes |
+| `0.2.x` | Yes |
+| `0.1.x` | Security fixes only |
 
 ## Reporting a Vulnerability
 
@@ -29,11 +30,13 @@ Pawkit is designed as a **local-first, zero-telemetry** Windows desktop client. 
 - Secrets are never written to `settings.json`, `daily-state.json`, or cache files.
 - Authenticated AI quota probes disable automatic HTTP redirects to prevent `Authorization` or `Cookie` header leakage across origins.
 
-### 3. Read-Only Local Monitoring
+### 3. Read-Only Local Monitoring & Opt-In Hooks
 - **Messenger alerts** (`plugins/messenger`) use two strictly read-only local paths and never read or store chat content, window DOMs, or message bodies:
   - **Primary path (all supported chat apps)**: observes taskbar window flashing via `RegisterShellHookWindow` only.
   - **Optional QQ Windows notification path** (`plugins/messenger/src/qq_toasts.rs`): active only when the user enables QQ alerts and grants Windows Notification Access (`UserNotificationListener`). It reads OS toast metadata (`Id`, `CreationTime`, and `AppUserModelId`) to detect new QQ notifications while QQ is minimized to the tray. When a Windows desktop toast omits `AppUserModelId`, `qq_toasts.rs` performs a read-only lookup (`SQLITE_OPEN_READONLY`) against local `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db` strictly to match that toast's source app identifier (`NotificationHandler.PrimaryId`), never reading or storing message body content. Users can decline or revoke Windows Notification Access or disable QQ alerts / the Messenger plugin at any time.
-- **Local AI CLI / Session monitors** (`plugins/ai-quota`, `plugins/ai-sessions`) perform strictly read-only inspection of local CLI metadata and logs without modifying credentials or triggering OAuth token refreshes.
+- **Local AI CLI / Session monitors** (`plugins/ai-quota`, `plugins/ai-sessions`) perform strictly read-only inspection of local CLI metadata, JSONL logs, and SQLite databases (via Windows built-in `winsqlite3.dll` with `SQLITE_OPEN_READONLY`) without modifying credentials or triggering OAuth token refreshes. When Windows Notification Access is granted and `ai-sessions` is enabled, `wpn_toasts.rs` optionally reads toast metadata for supported AI coding apps to surface real-time status transitions without replaying historical notifications.
+- **Optional AI Hook Installer** (`plugins/ai-sessions/src/hook_installer.rs`) is strictly opt-in and only runs when the user explicitly clicks install/reinstall/remove in Settings. Before modifying any supported AI tool's local configuration, Pawkit writes a timestamped backup (`<config>.pawkit-backup.<unix>`), preserves all existing user hooks, atomically writes the updated config, and forwards normalized lifecycle events strictly to local loopback Notice API (`127.0.0.1`). Session deep links enforce a strict allowlist (`codex://threads/<thread_id>`) and never forward arbitrary URIs.
+- **Built-in Toolbox & WASAPI Audio Mixer** (`apps/desktop/src/assist/audio_mixer.rs`, `toolbox_data.rs`) operate 100% locally with zero network requests; toolbox state is persisted atomically to `%APPDATA%\Peeko\toolbox.json`.
 - **Safe Clipboard** (`plugins/safe-clipboard`) filters entries from known password managers and sensitive patterns; captured OTP codes auto-mask after 60 seconds.
 
 ### 4. Local Notice API (`127.0.0.1`)

@@ -472,6 +472,17 @@ fn parse_claude_line(line: &str, file_stem: &str, fallback_ts: i64) -> Option<Pa
             if v.get("isMeta").and_then(|x| x.as_bool()).unwrap_or(false) {
                 return None;
             }
+            // `<task-notification>` 是后台子代理完成回调标签，绝不污染会话标题或误判父轮状态
+            if contains_task_notification_tag(&v) {
+                return Some(ParsedClaudeLine {
+                    session_id,
+                    is_sidechain,
+                    cwd,
+                    title_hint: None,
+                    ts,
+                    kind: ClaudeEventKind::Activity,
+                });
+            }
             let title_hint = slug_hint.or_else(|| extract_user_prompt_hint(&v));
             Some(ParsedClaudeLine {
                 session_id,
@@ -498,6 +509,17 @@ fn parse_claude_line(line: &str, file_stem: &str, fallback_ts: i64) -> Option<Pa
                 });
             }
 
+            if contains_task_notification_tag(&v) {
+                return Some(ParsedClaudeLine {
+                    session_id,
+                    is_sidechain,
+                    cwd,
+                    title_hint: slug_hint,
+                    ts,
+                    kind: ClaudeEventKind::Activity,
+                });
+            }
+
             let has_tool_use = content
                 .and_then(|c| c.as_array())
                 .is_some_and(|arr| {
@@ -521,6 +543,9 @@ fn parse_claude_line(line: &str, file_stem: &str, fallback_ts: i64) -> Option<Pa
             })
         }
         "system" => {
+            if contains_task_notification_tag(&v) {
+                return None;
+            }
             let sub = v.get("subtype").and_then(|x| x.as_str()).unwrap_or("");
             if sub == "turn_duration" {
                 Some(ParsedClaudeLine {
@@ -537,6 +562,31 @@ fn parse_claude_line(line: &str, file_stem: &str, fallback_ts: i64) -> Option<Pa
         }
         _ => None,
     }
+}
+
+fn contains_task_notification_tag(v: &Value) -> bool {
+    let check_str = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("<task-notification>") || lower.contains("<task-notification ")
+    };
+    if let Some(content) = v.pointer("/message/content").or_else(|| v.get("content")) {
+        if let Some(s) = content.as_str() {
+            if check_str(s) {
+                return true;
+            }
+        } else if let Some(arr) = content.as_array() {
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                    if check_str(t) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    v.get("text")
+        .and_then(|x| x.as_str())
+        .is_some_and(check_str)
 }
 
 fn detect_interactive_tool_block(content: Option<&Value>) -> Option<String> {
@@ -746,5 +796,45 @@ mod tests {
         assert_eq!(done_out.transitions.len(), 1);
         assert_eq!(done_out.transitions[0].to, SessionPhase::Completed);
         assert_eq!(engine.sessions_vec()[0].phase, SessionPhase::Completed);
+    }
+
+    #[test]
+    fn claude_engine_handles_task_notification_without_false_completing_parent_turn() {
+        let dir = TempClaudeDir::new("task-notification");
+        let now = Utc::now().timestamp();
+        let ts_iso = Utc::now().to_rfc3339();
+        let main_file = dir.session_file("sess-claude-bg.jsonl");
+
+        std::fs::write(
+            &main_file,
+            format!(
+                "{{\"type\":\"user\",\"isSidechain\":false,\"sessionId\":\"sess-claude-bg\",\"cwd\":\"D:/work/pawkit\",\"timestamp\":\"{ts_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"执行全量回归测试\"}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let mut engine = ClaudeCodeSessionEngine::new();
+        let _ = engine.scan_projects_dir(&dir.0, now, true);
+        assert_eq!(engine.sessions_vec()[0].phase, SessionPhase::Running);
+        assert_eq!(engine.sessions_vec()[0].title, "执行全量回归测试");
+
+        // 后台子代理回调 <task-notification>（即便伴随 end_turn 样式标签）也不得提前完成父轮或篡改标题
+        {
+            let mut f = OpenOptions::new().append(true).open(&main_file).unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"user\",\"isSidechain\":false,\"sessionId\":\"sess-claude-bg\",\"cwd\":\"D:/work/pawkit\",\"timestamp\":\"{ts_iso}\",\"message\":{{\"role\":\"user\",\"content\":\"<task-notification><task-id>sub-9</task-id><status>completed</status></task-notification>\"}}}}"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"assistant\",\"isSidechain\":false,\"sessionId\":\"sess-claude-bg\",\"cwd\":\"D:/work/pawkit\",\"timestamp\":\"{ts_iso}\",\"message\":{{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"<task-notification>bg done</task-notification>\"}}]}}}}"
+            )
+            .unwrap();
+        }
+        let mid = engine.scan_projects_dir(&dir.0, now + 4, false);
+        assert!(mid.transitions.is_empty());
+        assert_eq!(engine.sessions_vec()[0].phase, SessionPhase::Running);
+        assert_eq!(engine.sessions_vec()[0].title, "执行全量回归测试");
     }
 }

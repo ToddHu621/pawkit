@@ -46,6 +46,8 @@ python tooling/art/export_petpack.py --assets "./staging/milo-assets" --out "./s
 
 该导出器会清空目标的 `keys/` 并重复制，因此使用新输出目录。旧版生成顶层 `frames`，脸和眼带半径，当前 Rust 加载器读取上面的 `clips` 二元坐标，两者不能直接互换。以按剪辑标定的文件替换生成的关键点，核对导出器填入的档案占位值，再补复制 `water_bowl.png` 和需要的 `actions/`。保留源稿，检查结果干净后再制作分发压缩包。
 
+发布的角色关键帧可以是 WebP。下面的整包预检按 PNG 制作源检查。窗沿的 PNG/WebP 和同目录脸部标注用[窗沿与百宝袋互动](window-and-bag.md)中的专用预检，角色在程序里的实际显示仍需按场景验收。
+
 用本技能的 [check_petpack.py](../scripts/check_petpack.py) 做只读检查，需要 Python 3.9 或更新版和 Pillow。填入实际包路径和角色确认过的步态帧数。交付独立探头图时加 `--edge`，需要眨眼时再加 `--edge-blink`，要求两张探头图各自带有效标注。
 
 ```powershell
@@ -64,5 +66,5 @@ python "<技能目录>/scripts/check_petpack.py" --edge-dir resources/keys --edg
 
 - 只需要素材时把输出留在独立目录。接入时，从设置里的「打开角色目录」进入用户角色包目录，也可放到程序旁的 `petpacks`。然后点「重新扫描」，在「当前角色」里选中新包。需要隔离试装时，按 `crates/pawkit-core/src/fs_util.rs` 中 `config_dir()` 当前读取的环境变量指定独立数据目录，保护已有档案和记录。
 - 对 Pawkit 统一使用项目发布脚本。在 Pawkit 仓库根目录运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\tooling\build\package.ps1`。启动当次生成的 `dist/releases/v<版本>-<提交号>[-dirty]/Pawkit-v<版本>-windows-x64/pawkit.exe`，核对进程路径和本次编译产物与便携版的 SHA-256。交付安装包时核对同目录的 `SHA256SUMS.txt`。需覆盖运行中的发行目录时，先让对应实例从托盘正常退出。若打包报文件占用，确认该进程和文件锁已释放，再用同一入口重试。单独交付角色包时可使用用户已有的兼容 Release。
-- 确认程序实际用了目标包及专属素材。按任务跑[日常动作](motion-validation.md)、[办公模式](office-mode.md)和[贴边模式](edge-mode.md)相应链路，确认暂时找不到资源时回退可用。交付 ZIP 时从新目录解压复测。切回原角色，复核档案、位置和其他角色的素材。
+- 确认程序实际用了目标包及专属素材。按任务跑[日常动作](motion-validation.md)、[窗沿与追拍](window-and-bag.md)、[办公模式](office-mode.md)和[贴边模式](edge-mode.md)相应链路，确认暂时找不到资源时回退可用。交付 ZIP 时从新目录解压复测。切回原角色，复核档案、位置和其他角色的素材。
 - 可参考 `installed_petpacks_refresh_and_only_the_latest_load_can_switch_the_cat`、`mid_walk_braking_arrival_and_observing_interrupts_are_seamless` 等测试。当前动作预览工具在 `tooling/art/export_action_videos.rs`，复用其采样时明确目标包及输出目录。标明静态检查、合成样片、运行时自动测试、实际发布程序操作各自通过哪些项目。

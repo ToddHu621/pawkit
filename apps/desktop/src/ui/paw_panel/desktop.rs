@@ -886,6 +886,8 @@ impl PawPanelState {
                     !reminders_page && !plugin_page && measured_tab == PawTab::Clipboard;
                 let stock_page =
                     !reminders_page && !plugin_page && measured_tab == PawTab::Stock;
+                let toolbox_page =
+                    !reminders_page && !plugin_page && measured_tab == PawTab::Toolbox;
                 let fixed_height = ui.cursor().top() - top_before_hdr
                     + frame_margin.top
                     + frame_margin.bottom;
@@ -919,7 +921,7 @@ impl PawPanelState {
                 );
                 body_ui.spacing_mut().item_spacing = Vec2::new(4.5 * d_s, 3.0 * d_s);
                 body_ui.spacing_mut().button_padding = Vec2::new(7.0 * d_s, 3.0 * d_s);
-                if clipboard_page || plugin_page || stock_page {
+                if clipboard_page || plugin_page || stock_page || toolbox_page {
                     body_ui.spacing_mut().scroll.bar_width = 3.0 * d_s;
                 }
 
@@ -970,8 +972,8 @@ impl PawPanelState {
                         AiSubTab::Sessions => self.acknowledge_completed_ai_sessions(),
                     }
                 }
-                let natural_body_h = if plugin_page || stock_page {
-                    if stock_page {
+                let natural_body_h = if plugin_page || stock_page || toolbox_page {
+                    if stock_page || toolbox_page {
                         body_ui.set_clip_rect(
                             body_ui
                                 .clip_rect()
@@ -989,7 +991,8 @@ impl PawPanelState {
                         body_w,
                         d_s,
                     );
-                    stock_page.then(|| (body_ui.min_rect().height() - offset).max(0.0))
+                    (stock_page || toolbox_page)
+                        .then(|| (body_ui.min_rect().height() - offset).max(0.0))
                 } else {
                     let scroll_out = egui::ScrollArea::vertical()
                         .id_salt((
@@ -1079,7 +1082,7 @@ impl PawPanelState {
             });
             let panel_rect = inner.response.rect;
 
-            let active_ai_provider = if body.settings.ai_quota.enabled {
+            let active_ai_provider = if super::ai_quota_is_active(body.settings) {
                 let enabled_accs = body.settings.ai_quota.enabled_accounts();
                 enabled_accs
                     .iter()
@@ -1564,6 +1567,7 @@ impl PawPanelState {
                 PawTab::Care => self.render_tab_care(ui, body, out),
                 PawTab::Wireless => self.render_tab_wireless(ui, body, out),
                 PawTab::Stock => out.editing_text |= self.render_tab_stock(ui, body, out),
+                PawTab::Toolbox => out.editing_text |= self.render_tab_toolbox(ui, body, out),
             },
         )
     }

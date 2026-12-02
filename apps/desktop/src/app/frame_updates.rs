@@ -70,7 +70,7 @@ impl CompanionApp {
         if !incoming_files.is_empty() {
             let added = self.store_shelf_files(incoming_files);
             if added > 0 {
-                if self.settings.edge_dock.is_none()
+                if self.daily_pet_actions()
                     && !self.renderer.paw_panel.open
                     && !over_paw_ui_for_drop
                 {
@@ -160,6 +160,7 @@ impl CompanionApp {
                 self.reviewed_reminder = None;
             }
         }
+        let prev_projected_key = self.projected_queue_key.clone();
         let (pet, bag) = self.reminder_surfaces(locked);
         let settings = &self.settings;
         self.notify_queue.tick_visible_at(dt, Instant::now(), |category| {
@@ -168,6 +169,15 @@ impl CompanionApp {
                 pet_target || bag_target
             })
         });
+        if let Some(prev_key) = prev_projected_key.as_deref() {
+            let still_active = self
+                .notify_queue
+                .active()
+                .is_some_and(|active| active.item.dedup_key == prev_key);
+            if !still_active {
+                let _ = revert_presented_to_pending(&mut self.daily, prev_key);
+            }
+        }
         if self.projected_queue_key.is_some() || self.bubble.is_none() {
             self.sync_bubble_from_queue();
         } else if let Some(b) = &mut self.bubble {
@@ -192,35 +202,86 @@ impl CompanionApp {
             self.handle_companion_trigger(now, trig);
         }
 
-        // 3b. 稍后提醒唤醒 + 日程会议前提醒轮询（普通专注不吞掉日程提醒；锁屏时暂停，恢复后按真实阶段标注）
-        let quiet_health = self.health.pomo.focus_session_active();
-        let due_snoozed = poll_due_snoozed_reminders_when(&mut self.daily, now.timestamp(), |kind| {
-            !quiet_health || !matches!(kind, PersistedReminderKind::Water | PersistedReminderKind::Sedentary)
-        });
-        for rem in due_snoozed {
-            match rem.kind {
-                PersistedReminderKind::Water => {
-                    self.handle_companion_trigger(now, CompanionTrigger::WaterDue);
-                }
-                PersistedReminderKind::Sedentary => {
-                    self.handle_companion_trigger(
-                        now,
-                        CompanionTrigger::SedentaryDue {
-                            minutes: self.settings.sedentary_mins,
-                        },
-                    );
-                }
-                PersistedReminderKind::Care => {
-                    self.handle_companion_trigger(
-                        now,
-                        CompanionTrigger::CareDueSummary {
-                            text: rem.summary,
-                            task_id: rem.care_task_id,
-                        },
-                    );
+        // 3b. 稍后提醒唤醒 + 日程会议前提醒轮询（普通专注不吞掉日程提醒；锁屏时暂停，午休时待办稍后提醒顺延）
+        if !locked {
+            let quiet_health = self.health.pomo.focus_session_active();
+            let in_lunch = self.settings.in_quiet_lunch(now.hour(), now.minute());
+            let due_snoozed =
+                poll_due_snoozed_reminders_when(&mut self.daily, now.timestamp(), |kind| match kind
+                {
+                    PersistedReminderKind::Water | PersistedReminderKind::Sedentary => {
+                        !quiet_health
+                    }
+                    PersistedReminderKind::Todo => !in_lunch,
+                    PersistedReminderKind::Care => true,
+                });
+            for rem in due_snoozed {
+                match rem.kind {
+                    PersistedReminderKind::Water => {
+                        self.handle_companion_trigger(now, CompanionTrigger::WaterDue);
+                    }
+                    PersistedReminderKind::Sedentary => {
+                        self.handle_companion_trigger(
+                            now,
+                            CompanionTrigger::SedentaryDue {
+                                minutes: self.settings.sedentary_mins,
+                            },
+                        );
+                    }
+                    PersistedReminderKind::Care => {
+                        self.handle_companion_trigger(
+                            now,
+                            CompanionTrigger::CareDueSummary {
+                                text: rem.summary,
+                                task_id: rem.care_task_id,
+                            },
+                        );
+                    }
+                    PersistedReminderKind::Todo => {
+                        let todo_id = rem
+                            .todo_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                rem.id
+                                    .strip_prefix("todo-due-")
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            });
+                        let today_str = now.format("%Y-%m-%d").to_string();
+                        let today_date = now.date_naive();
+                        let matched = todo_id.and_then(|tid| {
+                            self.daily.todos.iter().find(|t| {
+                                t.id == tid && t.scheduled_on(today_date) && !t.is_done(&today_str)
+                            })
+                        });
+                        if let Some(todo) = matched {
+                            let remind_time = todo
+                                .normalized_remind_time()
+                                .unwrap_or_else(|| now.format("%H:%M").to_string());
+                            let tid = todo.id.clone();
+                            let title = todo.text.clone();
+                            let nag = todo.nag_until_done;
+                            self.health.note_todo_nudged(&tid, now.timestamp());
+                            self.handle_companion_trigger(
+                                now,
+                                CompanionTrigger::TodoDue {
+                                    todo_id: tid,
+                                    title,
+                                    remind_time,
+                                    nag_until_done: nag,
+                                    is_renudge: true,
+                                },
+                            );
+                        } else {
+                            let _ = acknowledge_reminder_id(&mut self.daily, &rem.id);
+                        }
+                    }
                 }
             }
         }
+        self.prune_completed_todo_notifications(now);
 
         if self.settings.calendar_enabled
             && !locked
@@ -392,8 +453,9 @@ impl CompanionApp {
         self.stage.behavior.personality = self.settings.profile.personality;
         // 展开百宝袋面板不暂停、不打断进宝自主活动（尤其顶部固定模式与桌面猫咪完全独立）
         self.stage.behavior.automatic =
-            self.settings.auto_schedule && !self.settings.office_mode && self.active_drawer.is_none();
-        if self.settings.office_mode && self.active_drawer.is_none() && !locked
+            self.settings.auto_schedule && self.daily_pet_actions() && self.active_drawer.is_none()
+                && self.stage.window_perch.is_none() && !self.preparing_window_perch() && !self.bag_play.busy();
+        if self.settings.pet_display_mode() == crate::config::PetDisplayMode::Office && self.active_drawer.is_none() && !locked
             && !self.user_hidden && !self.main_fullscreen_hidden && !currently_dragging
             && self.stage.behavior.ready_to_resume_office()
         {
@@ -649,8 +711,8 @@ impl CompanionApp {
         }
         if !currently_dragging && (!self.managed_by_shell || self.renderer.viewport.is_none()) {
             if self.settings.edge_dock.is_some() {
-                self.renderer.viewport = Some(StageViewport::for_peek(
-                    self.peek_drawer_expanded(),
+                self.renderer.viewport = Some(StageViewport::for_peek_at_scale(
+                    self.peek_drawer_expanded(), self.settings.stage_scale,
                 ));
             } else if let Some(wa) = self.last_work_area_px {
                 let saved = if self.settings.compact_mode {
@@ -659,15 +721,16 @@ impl CompanionApp {
                     self.settings.full_pos
                 };
                 let extra = self.desktop_paw_extra_bounds(media_playing, ppp);
+                let span = self.pet_excursion_screen_span();
                 let (_, vp, _) = resolve_desktop_placement_with_extra(
-                    saved,
+                    span.map(|(origin, _)| origin).or(saved),
                     self.stage.behavior.x as f32,
                     self.settings.compact_mode,
                     self.settings.stage_scale,
                     self.viewport_expanded,
                     extra,
                     ppp,
-                    wa,
+                    span.map_or(wa, |(_, area)| area),
                 );
                 self.renderer.viewport = Some(vp);
             }
@@ -717,7 +780,7 @@ impl CompanionApp {
             self.queue_settings_save();
         }
 
-        if sync_flags.schedule_changed && self.settings.auto_schedule {
+        if sync_flags.schedule_changed && self.settings.auto_schedule && self.daily_pet_actions() {
             self.stage.behavior.resume_auto();
         }
         if sync_flags.weather_changed {
@@ -741,13 +804,18 @@ impl CompanionApp {
             plugins::sync_builtin_disabled_entry(&mut self.settings, "clipboard", on);
             self.clip_svc.set_enabled(self.settings.safe_clipboard_enabled);
         }
-        if sync_flags.ai_quota_changed {
-            let on = self.settings.ai_quota.enabled;
-            plugins::sync_builtin_disabled_entry(&mut self.settings, "ai-quota", on);
-            self.ai_quota_svc.sync_config(self.settings.ai_quota.clone());
+        if sync_flags.ai_quota_changed || sync_flags.plugins_changed {
+            let mut ai_q_cfg = self.settings.ai_quota.clone();
+            if !plugins::plugin_enabled_in_settings(&self.settings, "ai-quota") {
+                ai_q_cfg.enabled = false;
+            }
+            if sync_flags.ai_quota_changed {
+                plugins::sync_builtin_disabled_entry(&mut self.settings, "ai-quota", ai_q_cfg.enabled);
+            }
+            self.ai_quota_svc.sync_config(ai_q_cfg);
         }
         if sync_flags.ai_sessions_changed {
-            let on = self.settings.ai_sessions.enabled;
+            let on = plugins::plugin_enabled_in_settings(&self.settings, "ai-sessions");
             plugins::sync_builtin_disabled_entry(&mut self.settings, "ai-sessions", on);
         }
         if sync_flags.ai_sessions_changed || sync_flags.plugins_changed {
@@ -832,7 +900,22 @@ impl CompanionApp {
         for cmd in cmds {
             self.execute_command(now, cmd);
         }
+        self.prune_completed_todo_notifications(now);
         self.sync_stock_watch_visibility(now);
+        let vol_installed = crate::assist::toolbox_data::ToolboxTool::Volume
+            .is_installed(&self.settings.disabled_plugins);
+        let audio_mixer_visible = vol_installed
+            && self.renderer.paw_panel.open
+            && self.renderer.paw_panel.active_plugin_id.is_none()
+            && !self.renderer.paw_panel.reminders_page_open
+            && self.renderer.paw_panel.active_tab == crate::config::PawTab::Toolbox
+            && self.renderer.paw_panel.toolbox_state.active_tool()
+                == Some(crate::assist::toolbox_data::ToolboxTool::Volume);
+        self.audio_mixer_svc.set_ui_visible(audio_mixer_visible);
+        self.renderer
+            .paw_panel
+            .toolbox_state
+            .flush_if_dirty(!self.renderer.paw_panel.open || sync_flags.window_closed);
         if self.daily.sync_health_timers(
             self.health.sedentary_secs,
             self.health.water_elapsed_secs,
@@ -855,6 +938,56 @@ impl CompanionApp {
             );
         }
         set_drawer_open_watch(self.active_drawer.is_some() || self.renderer.paw_panel.open);
+    }
+
+    pub(super) fn prune_completed_todo_notifications(&mut self, now: DateTime<Local>) {
+        let today_str = now.format("%Y-%m-%d").to_string();
+        let today_date = now.date_naive();
+        let todos = &self.daily.todos;
+        let is_todo_still_due = |tid: &str| {
+            todos.iter().any(|t| {
+                t.id == tid
+                    && t.scheduled_on(today_date)
+                    && !t.is_done(&today_str)
+                    && t.normalized_remind_time().is_some()
+            })
+        };
+
+        let mut pruned_keys: Vec<String> = Vec::new();
+        let removed = self
+            .notify_queue
+            .retain_category(NotifyCategory::Todo, |dedup_key| {
+                let keep = dedup_key
+                    .strip_prefix("todo-due-")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(&is_todo_still_due);
+                if !keep {
+                    pruned_keys.push(dedup_key.to_string());
+                }
+                keep
+            });
+
+        let reviewed_stale = self.reviewed_reminder.as_ref().and_then(|(rk, _)| {
+            let tid = rk.strip_prefix("todo-due-")?;
+            (!is_todo_still_due(tid)).then(|| rk.clone())
+        });
+        if let Some(rk) = reviewed_stale {
+            self.reviewed_reminder = None;
+            if !pruned_keys.contains(&rk) {
+                pruned_keys.push(rk);
+            }
+        }
+
+        for key in pruned_keys {
+            self.renderer.paw_panel.forget_retained_notice(&key);
+            self.reviewed_reminder.take_if(|(rk, _)| rk == &key);
+            let _ = acknowledge_reminder_id(&mut self.daily, &key);
+        }
+
+        if removed {
+            self.sync_bubble_from_queue();
+        }
     }
 
     pub(super) fn sync_stock_watch_visibility(&mut self, now: DateTime<Local>) {
@@ -909,14 +1042,27 @@ impl CompanionApp {
         self.renderer
             .paw_panel
             .set_ai_sessions_snapshot(Some(std::sync::Arc::clone(&snap)));
-        self.settings_ui.ai_sessions_snap = snap;
+        self.settings_ui.ai_sessions_snap = std::sync::Arc::clone(&snap);
 
         let transitions = self.ai_sessions_svc.drain_transitions();
         if !transitions.is_empty() {
             for tr in &transitions {
+                let session_cwd = snap
+                    .sessions
+                    .iter()
+                    .find(|s| s.key == tr.key)
+                    .and_then(|s| s.cwd.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let project_opt = {
+                    let p = tr.project_name.trim();
+                    (!p.is_empty()).then_some(p)
+                };
                 let provider_in_foreground = if effective_cfg.suppress_when_foreground {
-                    crate::shell::ai_session_jump::is_ai_provider_foreground(
+                    crate::shell::ai_session_jump::is_ai_session_foreground(
                         tr.key.provider.id_str(),
+                        project_opt,
+                        session_cwd,
                     )
                 } else {
                     false
@@ -924,6 +1070,28 @@ impl CompanionApp {
                 if let Some(item) =
                     build_ai_session_notify_item(tr, &effective_cfg, provider_in_foreground)
                 {
+                    let meta_key = (
+                        tr.key.provider.id_str().to_string(),
+                        tr.key.thread_id.clone(),
+                    );
+                    let cached_cwd = session_cwd
+                        .map(str::to_string)
+                        .or_else(|| project_opt.map(str::to_string));
+                    let cached_title = {
+                        let t = tr.title.trim();
+                        (!t.is_empty()).then(|| t.to_string())
+                    };
+                    if self.ai_session_transition_meta.len() >= 64
+                        && !self.ai_session_transition_meta.contains_key(&meta_key)
+                    {
+                        if let Some(evict_key) =
+                            self.ai_session_transition_meta.keys().next().cloned()
+                        {
+                            self.ai_session_transition_meta.remove(&evict_key);
+                        }
+                    }
+                    self.ai_session_transition_meta
+                        .insert(meta_key, (cached_cwd, cached_title));
                     self.push_notify_item(item);
                 }
             }
@@ -953,8 +1121,10 @@ pub(crate) fn build_ai_session_notify_item(
     let title_part = tr.title.trim();
     let project_part = tr.project_name.trim();
     let can_deep_link = build_deep_link_uri(&tr.key).is_some();
+    let can_focus_window = tr.key.provider.supports_window_focus()
+        && crate::shell::ai_session_jump::validate_session_thread_id(thread_id);
 
-    let (action_label, action) = if can_deep_link {
+    let (action_label, action) = if can_deep_link || can_focus_window {
         (
             Some("回到会话".into()),
             NotifyAction::OpenAiSession {
@@ -1081,7 +1251,7 @@ mod ai_session_notify_tests {
         assert_eq!(blocked.duration_secs, 14.0);
         assert_eq!(blocked.cooldown_secs, 3.0);
 
-        // 2b. Claude Code without deep link uses "查看会话" -> OpenAiQuota
+        // 2b. Window-focus capable providers (Claude Code, Antigravity, WorkBuddy, etc.) emit "回到会话" -> OpenAiSession
         let claude_tr = SessionTransition {
             key: SessionKey::new(AgentProvider::ClaudeCode, "sess-claude-99"),
             title: "实现自定义透明度".into(),
@@ -1094,8 +1264,30 @@ mod ai_session_notify_tests {
         let claude_done = build_ai_session_notify_item(&claude_tr, &cfg, false)
             .expect("claude completion should notify");
         assert_eq!(claude_done.title, "Claude Code 任务已完成");
-        assert_eq!(claude_done.action_label.as_deref(), Some("查看会话"));
-        assert_eq!(claude_done.action, NotifyAction::OpenAiQuota);
+        assert_eq!(claude_done.action_label.as_deref(), Some("回到会话"));
+        assert_eq!(
+            claude_done.action,
+            NotifyAction::OpenAiSession {
+                provider: "claude_code".into(),
+                thread_id: "sess-claude-99".into(),
+            }
+        );
+
+        // 2c. Providers without deep link or window focus (e.g. Custom / GeminiCli) fall back to "查看会话" -> OpenAiQuota
+        let custom_tr = SessionTransition {
+            key: SessionKey::new(AgentProvider::GeminiCli, "sess-gemini-1"),
+            title: "代码审查".into(),
+            project_name: "pawkit".into(),
+            from: SessionPhase::Running,
+            to: SessionPhase::Completed,
+            reason: None,
+            timestamp_ts: 1_700_000_025,
+        };
+        let custom_done = build_ai_session_notify_item(&custom_tr, &cfg, false)
+            .expect("gemini cli completion should notify");
+        assert_eq!(custom_done.title, "Gemini CLI 任务已完成");
+        assert_eq!(custom_done.action_label.as_deref(), Some("查看会话"));
+        assert_eq!(custom_done.action, NotifyAction::OpenAiQuota);
 
         // 3. suppress_when_foreground = true + codex_in_foreground = true -> suppressed
         assert!(build_ai_session_notify_item(&done_tr, &cfg, true).is_none());

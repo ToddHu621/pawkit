@@ -55,8 +55,10 @@ impl PawPanelState {
                     | (u8::from(!settings.mail_otp.email.trim().is_empty()) << 1)
             }
             PawTab::AiQuota => {
-                u8::from(settings.ai_quota.enabled)
+                u8::from(super::ai_quota_is_active(settings))
                     | (u8::from(!settings.ai_quota.enabled_accounts().is_empty()) << 1)
+                    | (u8::from(super::ai_sessions_is_active(settings)) << 2)
+                    | ((self.effective_ai_subtab(settings) as u8) << 3)
             }
             PawTab::Wireless => u8::from(self.wireless_focus_id.is_some()),
             PawTab::Stock => {
@@ -67,6 +69,7 @@ impl PawPanelState {
                 };
                 u8::from(settings.stock_watch.enabled) | (sub << 1)
             }
+            PawTab::Toolbox => self.toolbox_state.size_substate_low_byte(),
             _ => 0,
         };
         u16::from(low) | ((item_count_bucket.min(15) as u16) << 8)
@@ -127,7 +130,8 @@ impl PawPanelState {
             | PawTab::Mail
             | PawTab::AiQuota
             | PawTab::Care
-            | PawTab::Wireless => STANDARD_PANEL_HEIGHT * d_s,
+            | PawTab::Wireless
+            | PawTab::Toolbox => STANDARD_PANEL_HEIGHT * d_s,
             PawTab::Water => {
                 if self.water_beads_view {
                     230.0 * d_s
@@ -349,6 +353,7 @@ impl PawPanelState {
                     246.0
                 }
             }
+            PawTab::Toolbox => STANDARD_PANEL_HEIGHT,
         };
 
         let target_h = target_h + dock_extra;

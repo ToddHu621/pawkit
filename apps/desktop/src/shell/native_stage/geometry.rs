@@ -10,6 +10,9 @@ pub const FULL_STAGE_H: f32 = 470.0;
 /// 工位精简栖息模式与贴边探头模式逻辑宽高（单猫轻巧陪伴，保留充足内侧透明区容纳气泡与弹出抽屉）。
 pub const COMPACT_STAGE_W: f32 = 360.0;
 pub const COMPACT_STAGE_H: f32 = 470.0;
+/// Windows display points, independent of the size of the pet sprite.
+pub const INTERACTION_PANEL_SIZE: Vec2 = Vec2::new(226.0, 180.0);
+const PANEL_GUTTER: f32 = 4.0;
 /// 原始 `900x330` 场景向下平移至 `y = 140..470`，上方 `0..140` 完全鼠标穿透供气泡与抽屉展开。
 pub const STAGE_Y_OFFSET: f32 = 140.0;
 /// 精简模式下将进宝从 `x = 140` 平移 `+40` 到 `x = 180`（正好位于 `360pt` 画布正中央）。
@@ -28,7 +31,7 @@ pub fn desktop_stroll_limits(
     ppp: f32,
     work_area: (i32, i32, i32, i32),
 ) -> (f64, f64) {
-    let ppp = ppp.clamp(0.5, 4.0);
+    let ppp = ppp.clamp(0.25, 4.0);
     let left = work_area.0 as f32;
     let right = work_area.2 as f32;
     let margin = (DESKTOP_WALK_HALF_SPAN * ppp).min((right - left).max(0.0) * 0.5);
@@ -95,12 +98,9 @@ impl StageViewport {
         let base_ox = if compact { COMPACT_X_OFFSET } else { 0.0 };
         let world_cat_x = cat_stage_x + base_ox;
         if has_drawer {
-            Self {
-                cam_x: world_cat_x - COMPACT_STAGE_W * 0.5,
-                cam_y: 0.0,
-                width: COMPACT_STAGE_W,
-                height: COMPACT_STAGE_H,
-            }
+            let mut viewport = Self::for_peek_at_scale(true, stage_scale);
+            viewport.cam_x = world_cat_x - viewport.width * 0.5;
+            viewport
         } else {
             let ui_s = crate::ui::theme::stage_ui_scale(stage_scale);
             let bottom_pad = 14.0;
@@ -117,12 +117,18 @@ impl StageViewport {
     }
 
     pub fn for_peek(has_drawer: bool) -> Self {
+        Self::for_peek_at_scale(has_drawer, 1.0)
+    }
+
+    pub fn for_peek_at_scale(has_drawer: bool, pet_scale: f32) -> Self {
+        let zoom = if cfg!(windows) { pet_scale.clamp(0.4, 1.25) } else { 1.0 };
+        let needed = (INTERACTION_PANEL_SIZE + Vec2::splat(2.0 * PANEL_GUTTER)) / zoom;
         if has_drawer {
             Self {
                 cam_x: 0.0,
                 cam_y: 0.0,
-                width: COMPACT_STAGE_W,
-                height: COMPACT_STAGE_H,
+                width: COMPACT_STAGE_W.max(needed.x.ceil()),
+                height: COMPACT_STAGE_H.max(needed.y.ceil()),
             }
         } else {
             Self {
@@ -198,7 +204,7 @@ pub fn resolve_desktop_placement_with_extra(
     ppp: f32,
     work_area: (i32, i32, i32, i32),
 ) -> ([f32; 2], StageViewport, (i32, i32, i32, i32)) {
-    let ppp = ppp.clamp(0.5, 4.0);
+    let ppp = ppp.clamp(0.25, 4.0);
     let (wa_left, wa_top, wa_right, wa_bottom) = work_area;
     let mut vp = StageViewport::for_desktop_with_extra(
         cat_stage_x,
@@ -269,7 +275,7 @@ pub fn reanchor_after_desktop_drag(
     ppp: f32,
     work_area: (i32, i32, i32, i32),
 ) -> ([f32; 2], Option<f64>) {
-    let ppp = ppp.clamp(0.5, 4.0);
+    let ppp = ppp.clamp(0.25, 4.0);
     let (wa_left, wa_top, wa_right, wa_bottom) = work_area;
     let base_ox = if compact { COMPACT_X_OFFSET } else { 0.0 };
     let world_cat_x = cat_stage_x + base_ox;
@@ -370,7 +376,7 @@ pub fn classify_drag_edge_preview(
     current_dock: Option<EdgeDock>,
     auto_dock: bool,
 ) -> Option<DragEdgePreview> {
-    let ppp = ppp.clamp(0.5, 4.0);
+    let ppp = ppp.clamp(0.25, 4.0);
     let (wa_left, _wa_top, wa_right, wa_bottom) = work_area;
     let side_snap = (7.0 * ppp).round().clamp(5.0, 9.0) as i32;
     let bottom_snap = (6.0 * ppp).round().clamp(4.0, 8.0) as i32;
@@ -420,7 +426,7 @@ pub fn classify_drag_edge_preview(
 }
 
 /// 按当前显示器工作区与缩放倍率（`stage_scale × OS DPI`）安全钳制舞台窗口左上角物理像素坐标，
-/// 允许透明留白边缘适度贴边，但保证进宝可见躯干在任意多屏幕（含负坐标副屏）与 `65%..125%` 缩放下绝不跑出工作区。
+/// 允许透明留白边缘适度贴边，但保证进宝可见躯干在任意多屏幕（含负坐标副屏）与 `40%..125%` 缩放下绝不跑出工作区。
 #[allow(clippy::too_many_arguments)]
 pub fn clamp_stage_rect_to_work_area(
     x: i32,
@@ -434,7 +440,7 @@ pub fn clamp_stage_rect_to_work_area(
     wa_right: i32,
     wa_bottom: i32,
 ) -> (i32, i32) {
-    let ppp = ppp.clamp(0.5, 4.0);
+    let ppp = ppp.clamp(0.25, 4.0);
     let wa_w = (wa_right - wa_left).max(1);
     let (mut keep_l, mut keep_r) = if compact {
         ((90.0 * ppp).round() as i32, (270.0 * ppp).round() as i32)

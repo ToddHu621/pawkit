@@ -385,6 +385,26 @@ pub(crate) fn paint_tab_vector_icon(
                 }
             }
         }
+        PawTab::Toolbox => {
+            // 2×2 百宝袋四宫格小工具图标（三枚圆角格 + 右上角点亮工具格，清爽直观且与其余 14 枚风格统一）
+            let box_st = Stroke::new((sw * 0.98).max(1.05), color);
+            let rad = (size * 0.10).max(1.2);
+            let cells = [
+                (-0.38_f32, -0.38_f32, -0.05_f32, -0.05_f32, false),
+                (0.05_f32, -0.38_f32, 0.38_f32, -0.05_f32, true),
+                (-0.38_f32, 0.05_f32, -0.05_f32, 0.38_f32, false),
+                (0.05_f32, 0.05_f32, 0.38_f32, 0.38_f32, false),
+            ];
+            for (x0, y0, x1, y1, filled) in cells {
+                let rect = Rect::from_min_max(at(x0, y0), at(x1, y1));
+                if filled {
+                    painter.rect_filled(rect, rad, color);
+                } else {
+                    painter.rect_filled(rect, rad, wash);
+                    painter.rect_stroke(rect, rad, box_st, StrokeKind::Inside);
+                }
+            }
+        }
     }
 }
 

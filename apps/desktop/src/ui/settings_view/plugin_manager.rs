@@ -24,6 +24,8 @@ impl SettingsBookUi {
             card_divider(ui, pal);
             self.render_theme_packs_section(ui, pal, settings, flags);
             card_divider(ui, pal);
+            self.render_toolbox_plugins_section(ui, pal, settings, flags);
+            card_divider(ui, pal);
             self.render_builtin_plugins_section(ui, pal, settings, flags);
         });
     }
@@ -43,6 +45,97 @@ impl SettingsBookUi {
         self.card_builtin_plugins(ui, pal, settings, flags);
     }
 
+    fn render_toolbox_plugins_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        use crate::assist::toolbox_data::ToolboxTool;
+        let total = ToolboxTool::ALL.len();
+        let installed_cnt = ToolboxTool::installed_tools(&settings.disabled_plugins).len();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("百宝袋小工具插件")
+                        .font(sfont_w(TypeRole::Headline, Weight::Bold))
+                        .color(pal.text),
+                )
+                .truncate(),
+            );
+            status_pill(
+                ui,
+                &format!("{installed_cnt}/{total} 已安装"),
+                if installed_cnt > 0 { pal.sage } else { pal.muted },
+                if installed_cnt > 0 { pal.sage_soft } else { pal.control_bg },
+            );
+        });
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "每款小工具均为独立插件，可按需安装或移除；已安装的小工具会以 App 图标形式展示在顶部胶囊「小工具」分页中。",
+                )
+                .font(sfont(TypeRole::Footnote))
+                .color(pal.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(2.0);
+        for (idx, tool) in ToolboxTool::ALL.into_iter().enumerate() {
+            if idx > 0 {
+                card_divider(ui, pal);
+            }
+            let pid = tool.plugin_id();
+            let mut installed = tool.is_installed(&settings.disabled_plugins);
+            let row_w = ui.available_width();
+            let left_w = (row_w - 64.0).max(100.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    ui.set_max_width(left_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(tool.full_name())
+                                    .font(sfont(TypeRole::Headline))
+                                    .color(pal.text),
+                            )
+                            .truncate(),
+                        );
+                        let (st_lbl, st_fg, st_bg) = if installed {
+                            ("已安装", pal.sage, pal.sage_soft)
+                        } else {
+                            ("未安装", pal.muted, pal.control_bg)
+                        };
+                        status_pill(ui, st_lbl, st_fg, st_bg);
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(tool.description())
+                                .font(sfont(TypeRole::Footnote))
+                                .color(pal.muted),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if animated_switch(
+                        ui,
+                        ("plugin_toolbox_sw", pid),
+                        &mut installed,
+                        pal.sage,
+                        pal,
+                    ) {
+                        apply_plugin_toggle(settings, flags, pid, installed);
+                    }
+                });
+            });
+        }
+    }
+
     fn render_builtin_plugins_section(
         &mut self,
         ui: &mut egui::Ui,
@@ -50,7 +143,11 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
-        let builtins = self.resolved_builtin_plugins(settings);
+        let builtins: Vec<PluginInfoSnapshot> = self
+            .resolved_builtin_plugins(settings)
+            .into_iter()
+            .filter(|p| !crate::assist::toolbox_data::ToolboxTool::is_toolbox_plugin_id(&p.meta.id))
+            .collect();
         let total = builtins.len();
         let enabled_cnt = builtins
             .iter()
@@ -1044,7 +1141,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.disabled_plugins.insert("weather".into());
         let list = fallback_builtin_plugins(&settings);
-        assert_eq!(list.len(), 17);
+        assert_eq!(list.len(), 23);
         let weather = list.iter().find(|p| p.meta.id == "weather").unwrap();
         assert!(!weather.enabled);
         assert_eq!(weather.state, PluginRunState::Disabled);

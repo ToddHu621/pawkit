@@ -11,6 +11,7 @@ pub enum PawBagAction {
     CopyOtp(String),
     OpenLocalPath(String),
     MarkCareDone(String),
+    CompleteTodo(String),
     PluginAction {
         plugin_id: String,
         action_id: String,
@@ -45,6 +46,10 @@ pub struct PawBagSummary {
 
 pub(super) fn is_quick_health_notice(item: &PawBagPendingItem) -> bool {
     matches!(item.action, PawBagAction::DrinkWater | PawBagAction::DoStretch)
+}
+
+pub(super) fn bag_item_matches_key(item: &PawBagPendingItem, key: &str) -> bool {
+    item.key == key || item.reminder_id.as_deref() == Some(key)
 }
 
 impl PawBagSummary {
@@ -86,7 +91,9 @@ impl PawBagPendingItem {
         }
         match self.icon {
             PawBagIcon::Water | PawBagIcon::Sedentary => ReminderGroup::Health,
-            PawBagIcon::Calendar | PawBagIcon::TencentMeeting => ReminderGroup::Calendar,
+            PawBagIcon::Calendar | PawBagIcon::TencentMeeting | PawBagIcon::Todo => {
+                ReminderGroup::Calendar
+            }
             _ => ReminderGroup::Other,
         }
     }
@@ -622,6 +629,52 @@ pub(crate) fn resolve_pending_reminder_summary(
         .iter()
         .find(|r| r.kind == PersistedReminderKind::Care);
 
+    for tr in active_persisted
+        .iter()
+        .filter(|r| r.kind == PersistedReminderKind::Todo)
+    {
+        let Some(todo_id) = tr
+            .todo_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                tr.id
+                    .strip_prefix("todo-due-")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        else {
+            continue;
+        };
+        let raw = tr.summary.trim();
+        let (title, summary) = if let Some((t, rt)) = raw.rsplit_once(" · ") {
+            let t = t.trim();
+            let rt = rt.trim();
+            if !t.is_empty() && !rt.is_empty() {
+                (t.to_string(), format!("定时 {rt} · 未完成"))
+            } else if !raw.is_empty() {
+                (raw.to_string(), "待办到期提醒".to_string())
+            } else {
+                ("待办提醒".to_string(), "待办到期提醒".to_string())
+            }
+        } else if !raw.is_empty() {
+            (raw.to_string(), "待办到期提醒".to_string())
+        } else {
+            ("待办提醒".to_string(), "待办到期提醒".to_string())
+        };
+        items.push(PawBagPendingItem {
+            key: format!("rem-{}", tr.id),
+            icon: PawBagIcon::Todo,
+            title,
+            summary,
+            action_label: "已完成".into(),
+            action: PawBagAction::CompleteTodo(todo_id.to_string()),
+            reminder_id: Some(tr.id.clone()),
+            can_snooze_bubble: false,
+        });
+    }
+
     let health_start = items.len();
     if let Some(w) = persisted_water {
         items.push(PawBagPendingItem {
@@ -799,6 +852,7 @@ impl PawPanelState {
             Some(NotifyCategory::Focus) => Some(BubbleKind::Focus),
             Some(NotifyCategory::Weather) => Some(BubbleKind::Weather),
             Some(NotifyCategory::OffWork) => Some(BubbleKind::OffWork),
+            Some(NotifyCategory::Todo) => Some(BubbleKind::Todo),
             Some(NotifyCategory::AiSession) => Some(BubbleKind::AiSession),
             _ => b.pending_kind(),
         };
@@ -821,6 +875,7 @@ impl PawPanelState {
                 Some(BubbleAction::OpenCalendar(provider)) => provider.into(),
                 _ => PawBagIcon::Calendar,
             },
+            BubbleKind::Todo => PawBagIcon::Todo,
             BubbleKind::Care => PawBagIcon::Care,
             BubbleKind::Battery => PawBagIcon::Battery,
             BubbleKind::Bluetooth => PawBagIcon::Bluetooth,
@@ -849,6 +904,10 @@ impl PawPanelState {
             (Some(lbl), Some(BubbleAction::MarkCareTask(id))) => {
                 (lbl.clone(), PawBagAction::MarkCareDone(id.clone()))
             }
+            (lbl, Some(BubbleAction::CompleteTodo(id))) => (
+                lbl.clone().unwrap_or_else(|| "已完成".to_string()),
+                PawBagAction::CompleteTodo(id.clone()),
+            ),
             (Some(lbl), Some(BubbleAction::OpenMessenger(u))) => {
                 (lbl.clone(), PawBagAction::OpenMessenger(*u))
             }
@@ -940,10 +999,16 @@ impl PawPanelState {
         if let (Some(notice), Some(stamp)) = (notice, stamp) {
             if self.routed_popover_stamp != Some(stamp) {
                 self.routed_popover_stamp = Some(stamp);
-                self.seen_notice_keys.retain(|key| key != &notice.key);
+                let canonical_key = notice
+                    .reminder_id
+                    .as_deref()
+                    .map(|id| format!("rem-{id}"))
+                    .unwrap_or_else(|| notice.key.clone());
+                self.seen_notice_keys
+                    .retain(|key| key != &notice.key && key != &canonical_key);
                 if beside_or_floating && !self.open && !self.notice_popover_open && !self.show_context_menu {
                     self.notice_popover_open = true;
-                    self.notice_popover_item = Some(notice.key.clone());
+                    self.notice_popover_item = Some(canonical_key);
                     self.routed_popover_open = true;
                 }
             }
@@ -1028,16 +1093,34 @@ impl PawPanelState {
                 && (notice.system_status_duration().is_none() || !self.reminders_managed || self.bag_is_presenting)
         }) {
             if let Some(existing) = bag.items.iter_mut().find(|item| {
-                item.key == notice.key
-                    || item.reminder_id.as_deref() == Some(notice.key.as_str())
+                bag_item_matches_key(item, &notice.key)
                     || (item.is_messenger() && notice.is_messenger() && item.icon == notice.icon)
                     || (item.action == notice.action
                         && ((!self.reminders_managed && item.icon == notice.icon)
                             || matches!(item.action, PawBagAction::CopyOtp(_))))
             }) {
                 existing.can_snooze_bubble = notice.can_snooze_bubble;
+                if self
+                    .notice_popover_item
+                    .as_deref()
+                    .is_some_and(|key| key == notice.key || bag_item_matches_key(existing, key))
+                {
+                    self.notice_popover_item = Some(existing.key.clone());
+                }
             } else {
                 bag.items.push(notice.clone());
+            }
+        }
+
+        if let Some(current_key) = self.notice_popover_item.as_deref() {
+            if let Some(matched) = bag
+                .items
+                .iter()
+                .find(|item| bag_item_matches_key(item, current_key))
+            {
+                if matched.key != current_key {
+                    self.notice_popover_item = Some(matched.key.clone());
+                }
             }
         }
 
@@ -1050,7 +1133,16 @@ impl PawPanelState {
 
     pub(super) fn toggle_notice_popover(&mut self, item: Option<&str>) {
         self.show_context_menu = false;
-        let open = !self.notice_popover_open || self.notice_popover_item.as_deref() != item;
+        let same_item = match (self.notice_popover_item.as_deref(), item) {
+            (Some(cur), Some(req)) => {
+                cur == req
+                    || cur.strip_prefix("rem-") == Some(req)
+                    || req.strip_prefix("rem-") == Some(cur)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        let open = !self.notice_popover_open || !same_item;
         self.notice_popover_open = open;
         self.notice_popover_item = if open { item.map(str::to_owned) } else { None };
     }
@@ -1278,6 +1370,9 @@ impl PawPanelState {
             PawBagAction::MarkCareDone(id) => {
                 out.commands.push(StageCommand::MarkCareDone(id));
             }
+            PawBagAction::CompleteTodo(id) => {
+                out.commands.push(StageCommand::CompleteTodo(id));
+            }
             PawBagAction::OpenTab(tab) => {
                 if self.open {
                     self.set_reminders_page(false);
@@ -1357,7 +1452,7 @@ impl PawPanelState {
         let selected = self
             .notice_popover_item
             .as_deref()
-            .and_then(|key| bag.items.iter().find(|item| item.key == key));
+            .and_then(|key| bag.items.iter().find(|item| bag_item_matches_key(item, key)));
         if selected.is_none() {
             // 多条「待处理提醒」下拉清单已移除，收起态浮卡仅承载指定单条提醒。
             self.notice_popover_open = false;
@@ -1428,5 +1523,246 @@ impl PawPanelState {
         set_active_drawer_scale(ctx, 1.0);
         let r = area_resp.response.rect.intersect(stage_bounds);
         r.is_positive().then_some(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::care::notify_queue::NotifyCategory;
+    use crate::config::{PersistedReminder, PersistedReminderState, ReminderGroup};
+
+    #[test]
+    fn persisted_todo_reminders_resolve_all_active_items_and_route_actions() {
+        let now = Local::now();
+        let now_unix = now.timestamp();
+        let settings = Settings::default();
+        let reminders = vec![
+            PersistedReminder {
+                id: "todo-due-t1".into(),
+                kind: PersistedReminderKind::Todo,
+                state: PersistedReminderState::Pending,
+                summary: "上班打卡 · 09:00".into(),
+                created_unix: now_unix - 60,
+                expires_unix: now_unix + 3600,
+                snooze_until_unix: None,
+                care_task_id: None,
+                todo_id: Some("t1".into()),
+            },
+            PersistedReminder {
+                id: "todo-due-t2".into(),
+                kind: PersistedReminderKind::Todo,
+                state: PersistedReminderState::Presented,
+                summary: "周五交周报 · 16:30".into(),
+                created_unix: now_unix - 30,
+                expires_unix: now_unix + 3600,
+                snooze_until_unix: None,
+                care_task_id: None,
+                todo_id: None,
+            },
+            PersistedReminder {
+                id: "todo-due-t3".into(),
+                kind: PersistedReminderKind::Todo,
+                state: PersistedReminderState::Dismissed,
+                summary: "已忽略 · 10:00".into(),
+                created_unix: now_unix - 30,
+                expires_unix: now_unix + 3600,
+                snooze_until_unix: None,
+                care_task_id: None,
+                todo_id: Some("t3".into()),
+            },
+        ];
+
+        let summary = resolve_pending_reminder_summary(
+            &settings,
+            &reminders,
+            now,
+            0.0,
+            &[],
+            None,
+            &[],
+            None,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(summary.icon, PawBagIcon::Todo);
+        assert!(summary.has_more_dot);
+        assert_eq!(summary.items.len(), 2);
+
+        assert_eq!(summary.items[0].key, "rem-todo-due-t1");
+        assert_eq!(summary.items[0].title, "上班打卡");
+        assert_eq!(summary.items[0].summary, "定时 09:00 · 未完成");
+        assert_eq!(summary.items[0].action_label, "已完成");
+        assert_eq!(summary.items[0].action, PawBagAction::CompleteTodo("t1".into()));
+        assert_eq!(summary.items[0].reminder_id.as_deref(), Some("todo-due-t1"));
+        assert!(!summary.items[0].can_snooze_bubble);
+        assert_eq!(summary.items[0].reminder_group(), ReminderGroup::Calendar);
+
+        assert_eq!(summary.items[1].key, "rem-todo-due-t2");
+        assert_eq!(summary.items[1].title, "周五交周报");
+        assert_eq!(summary.items[1].action, PawBagAction::CompleteTodo("t2".into()));
+
+        // sync_active_bubble + execute_bag_action
+        let mut panel = PawPanelState::default();
+        let bubble = SpeechBubble {
+            title: "上班打卡".into(),
+            body: "定时 09:00 · 未完成".into(),
+            action_label: Some("已完成".into()),
+            action: Some(BubbleAction::CompleteTodo("t1".into())),
+            remaining_secs: 20.0,
+            is_messenger_alert: false,
+        };
+        panel.sync_active_bubble(Some(&bubble), true, Some(NotifyCategory::Todo));
+        let synced = panel.synced_bubble_notice.as_ref().expect("synced todo notice");
+        assert_eq!(synced.icon, PawBagIcon::Todo);
+        assert_eq!(synced.action, PawBagAction::CompleteTodo("t1".into()));
+
+        let mut out = PawFrameOutput::default();
+        let mut close_now = false;
+        panel.execute_bag_action(
+            PawBagAction::CompleteTodo("t1".into()),
+            PawTab::Todo,
+            false,
+            &mut close_now,
+            &mut out,
+        );
+        assert!(matches!(
+            out.commands.as_slice(),
+            [StageCommand::CompleteTodo(id)] if id == "t1"
+        ));
+    }
+
+    #[test]
+    fn todo_popover_key_matching_inline_title_and_dismiss_contract() {
+        let now = Local::now();
+        let now_unix = now.timestamp();
+        let settings = Settings::default();
+        let reminders = vec![PersistedReminder {
+            id: "todo-due-t1".into(),
+            kind: PersistedReminderKind::Todo,
+            state: PersistedReminderState::Presented,
+            summary: "上班打卡 · 09:00".into(),
+            created_unix: now_unix - 10,
+            expires_unix: now_unix + 3600,
+            snooze_until_unix: None,
+            care_task_id: None,
+            todo_id: Some("t1".into()),
+        }];
+        let mut summary = resolve_pending_reminder_summary(
+            &settings,
+            &reminders,
+            now,
+            0.0,
+            &[],
+            None,
+            &[],
+            None,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(summary.items.len(), 1);
+        assert!(bag_item_matches_key(&summary.items[0], "rem-todo-due-t1"));
+        assert!(bag_item_matches_key(&summary.items[0], "todo-due-t1"));
+        assert!(!bag_item_matches_key(&summary.items[0], "todo-due-other"));
+
+        // inline_quick_notice 同时支持未带前缀的 "todo-due-t1" 并拼接时刻 "上班打卡 · 09:00"
+        let selected = super::notices::select_inline_quick_notice(&summary, Some("todo-due-t1"))
+            .expect("select inline quick notice by reminder_id");
+        assert_eq!(
+            super::notices::inline_notice_title(selected).as_ref(),
+            "上班打卡 · 09:00"
+        );
+        let mut already_with_time = selected.clone();
+        already_with_time.title = "09:00 晨会".into();
+        assert_eq!(
+            super::notices::inline_notice_title(&already_with_time).as_ref(),
+            "09:00 晨会"
+        );
+
+        // BesideCat / FreeStay 模式：routed popover 设置 "todo-due-t1" 后渲染不掉帧关闭
+        let mut panel = PawPanelState::default();
+        panel.reminders_managed = true;
+        panel.bag_is_presenting = true;
+        panel.reminder_dispatch_key = Some("todo-due-t1".into());
+        let bubble = SpeechBubble {
+            title: "到点待办 · 09:00".into(),
+            body: "上班打卡".into(),
+            action_label: Some("已完成".into()),
+            action: Some(BubbleAction::CompleteTodo("t1".into())),
+            remaining_secs: 20.0,
+            is_messenger_alert: false,
+        };
+        panel.sync_active_bubble(Some(&bubble), true, Some(NotifyCategory::Todo));
+        panel.update_routed_popover(true, Some(Instant::now()));
+        assert!(panel.notice_popover_open);
+        assert_eq!(panel.notice_popover_item.as_deref(), Some("todo-due-t1"));
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts_and_theme(&ctx);
+        let stage_bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 260.0));
+        let paw_rect = Rect::from_center_size(Pos2::new(210.0, 40.0), Vec2::splat(36.0));
+        let mut popover_rect = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(stage_bounds),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut close_now = false;
+                let mut out = PawFrameOutput::default();
+                popover_rect = panel.render_collapsed_notice_popover(
+                    ctx,
+                    stage_bounds,
+                    paw_rect,
+                    &summary,
+                    PawTab::Todo,
+                    1.0,
+                    &mut close_now,
+                    &mut out,
+                );
+            },
+        );
+        assert!(popover_rect.is_some());
+        assert!(panel.notice_popover_open, "routed todo popover must stay open");
+
+        // add_pending_notices 亦会将 notice_popover_item 归一化为容器内规范 key
+        panel.add_pending_notices(&mut summary, &settings, now_unix);
+        assert_eq!(
+            panel.notice_popover_item.as_deref(),
+            Some("rem-todo-due-t1")
+        );
+
+        // execute_notice_dismiss 契约验证（持久化提醒 + 通讯未读）
+        let mut dismiss_out = PawFrameOutput::default();
+        panel.execute_notice_dismiss(&summary.items[0], &mut dismiss_out);
+        assert!(matches!(
+            dismiss_out.commands.as_slice(),
+            [StageCommand::DismissReminder { id }] if id == "todo-due-t1"
+        ));
+
+        let mut standalone = PawPanelState::default();
+        let unread = UnreadItem {
+            client: MessengerClient::WeChat,
+            pid: 4242,
+            window: 1001,
+        };
+        let im_item = PawBagPendingItem {
+            key: "im-WeChat-4242-1001".into(),
+            icon: PawBagIcon::WeChat,
+            title: "微信新消息".into(),
+            summary: "微信新消息".into(),
+            action_label: "查看".into(),
+            action: PawBagAction::OpenMessenger(Some(unread)),
+            reminder_id: None,
+            can_snooze_bubble: false,
+        };
+        let mut im_out = PawFrameOutput::default();
+        standalone.execute_notice_dismiss(&im_item, &mut im_out);
+        assert!(matches!(
+            im_out.commands.as_slice(),
+            [StageCommand::IgnoreMessenger(Some(u))] if *u == unread
+        ));
     }
 }

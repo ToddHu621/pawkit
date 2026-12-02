@@ -865,35 +865,25 @@ fn paint_water_toggle_switch(
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), enabled, "定时提醒")
     });
-
-    let anim_secs = if reduce_motion { 0.0 } else { 0.16 };
-    let on_t = ui.ctx().animate_bool_with_time(id.with("on"), enabled, anim_secs);
-    let hover_t = ui
-        .ctx()
-        .animate_bool_with_time(id.with("hv"), response.hovered(), if reduce_motion { 0.0 } else { 0.10 });
-    if (on_t - f32::from(u8::from(enabled))).abs() > 0.005 {
-        out.animating = true;
-    }
-
-    let base_track = mix_rgb(theme.switch_off, theme.switch_on, on_t);
-    let track_fill = mix_rgb(base_track, Color32::WHITE, hover_t * 0.08);
-    let painter = ui.painter();
-    painter.rect_filled(rect, rect.height() * 0.5, track_fill);
-
-    let thumb_r = if response.is_pointer_button_down_on() {
-        8.0 * s
-    } else {
-        7.6 * s
-    };
-    let margin = rect.height() * 0.5;
-    let kx = egui::lerp((rect.left() + margin)..=(rect.right() - margin), on_t);
-    let ky = rect.center().y;
-    painter.circle_filled(
-        Pos2::new(kx, ky + 0.6 * s),
-        thumb_r + 0.3 * s,
-        Color32::from_black_alpha(30),
+    out.animating |= crate::ui::theme::controls::paint_toggle_switch(
+        ui,
+        rect,
+        &response,
+        id.with("on"),
+        enabled,
+        reduce_motion,
+        crate::ui::theme::controls::ToggleSwitchStyle {
+            track_off: theme.switch_off,
+            track_on: theme.switch_on,
+            knob_off: Color32::WHITE,
+            knob_on: Color32::WHITE,
+            knob_radius: 7.6 * s,
+            pressed_knob_radius: 8.0 * s,
+            knob_shadow_alpha: 30,
+            hover_lighten: 0.08,
+            focus_ring_color: None,
+        },
     );
-    painter.circle_filled(Pos2::new(kx, ky), thumb_r, Color32::WHITE);
     response
 }
 

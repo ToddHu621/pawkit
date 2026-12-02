@@ -442,7 +442,7 @@ impl AimOverlayStage {
         topmost: bool,
     ) {
         let wa = snap.monitor.work_area;
-        let ppp = snap.ppp.clamp(0.5, 4.0);
+        let ppp = snap.ppp.clamp(0.25, 4.0);
         let to_screen_px = |p: eframe::egui::Pos2| -> (f32, f32) {
             (wa.0 as f32 + p.x * ppp, wa.1 as f32 + p.y * ppp)
         };

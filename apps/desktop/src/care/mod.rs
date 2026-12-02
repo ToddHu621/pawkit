@@ -17,7 +17,10 @@ use crate::config::{
     DailyState, PersistedReminder, PersistedReminderKind, PersistedReminderState, Settings,
 };
 use chrono::{DateTime, Local, Timelike};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+pub const TODO_RENUDGE_INTERVAL_SECS: i64 = 15 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pomodoro {
@@ -71,6 +74,13 @@ pub enum CompanionTrigger {
     ScreenUnlockedGreeting,
     CareDueSummary { text: String, task_id: Option<String> },
     HomeWeatherAlert { text: String },
+    TodoDue {
+        todo_id: String,
+        title: String,
+        remind_time: String,
+        nag_until_done: bool,
+        is_renudge: bool,
+    },
 }
 
 const STAND_UNDO_WINDOW: Duration = Duration::from_secs(6);
@@ -91,6 +101,9 @@ pub struct HealthAndCareRuntime {
     offwork_soon_fired_day: String,
     offwork_now_fired_day: String,
     care_notified_day: String,
+    todo_fired_day: String,
+    todo_last_nudged_unix: HashMap<String, i64>,
+    todo_last_remind_time: HashMap<String, String>,
     was_locked: bool,
     last_weather_alert_key: String,
 }
@@ -105,6 +118,9 @@ impl Default for HealthAndCareRuntime {
             offwork_soon_fired_day: String::new(),
             offwork_now_fired_day: String::new(),
             care_notified_day: String::new(),
+            todo_fired_day: String::new(),
+            todo_last_nudged_unix: HashMap::new(),
+            todo_last_remind_time: HashMap::new(),
             was_locked: false,
             last_weather_alert_key: String::new(),
         }
@@ -252,6 +268,23 @@ impl HealthAndCareRuntime {
             true,
         );
         daily.save();
+    }
+
+    pub fn note_todo_nudged(&mut self, todo_id: &str, now_unix: i64) {
+        let todo_id = todo_id.trim();
+        if todo_id.is_empty() {
+            return;
+        }
+        if self.todo_fired_day.is_empty() {
+            use chrono::TimeZone;
+            let day_dt = Local
+                .timestamp_opt(now_unix, 0)
+                .single()
+                .unwrap_or_else(crate::shell::system_clock::local_now);
+            self.todo_fired_day = day_dt.format("%Y-%m-%d").to_string();
+        }
+        self.todo_last_nudged_unix
+            .insert(todo_id.to_string(), now_unix);
     }
 
     pub(crate) fn reset_sedentary_timer(&mut self) {
@@ -534,6 +567,135 @@ impl HealthAndCareRuntime {
             }
         }
 
+        // 8. 定时待办到点触发与未完成周期温和催办（nag_until_done）
+        if self.todo_fired_day != today_str {
+            self.todo_fired_day = today_str.clone();
+            self.todo_last_nudged_unix.clear();
+            self.todo_last_remind_time.clear();
+        }
+        let today_date = now.date_naive();
+        let cur_min = (now.hour() * 60 + now.minute()) as u16;
+        let now_unix = now.timestamp();
+
+        for todo_id in self.todo_last_nudged_unix.keys() {
+            if !self.todo_last_remind_time.contains_key(todo_id) {
+                if let Some(rt) = daily
+                    .todos
+                    .iter()
+                    .find(|t| &t.id == todo_id)
+                    .and_then(|t| t.normalized_remind_time())
+                {
+                    self.todo_last_remind_time.insert(todo_id.clone(), rt);
+                }
+            }
+        }
+        self.todo_last_nudged_unix.retain(|todo_id, _| {
+            daily.todos.iter().any(|t| {
+                t.id == *todo_id
+                    && t.scheduled_on(today_date)
+                    && !t.is_done(&today_str)
+                    && t.normalized_remind_time().is_some_and(|rt| {
+                        self.todo_last_remind_time
+                            .get(todo_id)
+                            .is_some_and(|prev| prev == &rt)
+                    })
+            })
+        });
+        self.todo_last_remind_time
+            .retain(|todo_id, _| self.todo_last_nudged_unix.contains_key(todo_id));
+
+        for todo in &daily.todos {
+            if todo.id.trim().is_empty()
+                || !todo.scheduled_on(today_date)
+                || todo.is_done(&today_str)
+            {
+                continue;
+            }
+            let Some(rt) = todo.normalized_remind_time() else {
+                continue;
+            };
+            let Some(target_min) = Settings::parse_hhmm(&rt) else {
+                continue;
+            };
+            if cur_min < target_min {
+                continue;
+            }
+            let rem_id = reminders::todo_reminder_id(&todo.id);
+            let suppressed = daily.reminders.iter().any(|r| {
+                r.id == rem_id
+                    && match r.state {
+                        PersistedReminderState::Snoozed => {
+                            r.snooze_until_unix.is_none_or(|u| u > now_unix)
+                        }
+                        PersistedReminderState::Dismissed
+                        | PersistedReminderState::Acknowledged => true,
+                        _ => false,
+                    }
+            });
+            if suppressed {
+                continue;
+            }
+
+            let existing_active = daily.reminders.iter().find(|r| {
+                r.id == rem_id
+                    && r.kind == PersistedReminderKind::Todo
+                    && (r.expires_unix == 0 || r.expires_unix > now_unix)
+                    && matches!(
+                        r.state,
+                        PersistedReminderState::Pending | PersistedReminderState::Presented
+                    )
+            });
+            let existing_active_reminder_present = existing_active.is_some();
+            if !self.todo_last_nudged_unix.contains_key(&todo.id) {
+                if let Some(existing) = existing_active {
+                    let seeded_ts = existing.created_unix.min(now_unix);
+                    if !todo.nag_until_done
+                        || now_unix.saturating_sub(seeded_ts) < TODO_RENUDGE_INTERVAL_SECS
+                    {
+                        self.todo_last_nudged_unix
+                            .insert(todo.id.clone(), seeded_ts);
+                        self.todo_last_remind_time
+                            .insert(todo.id.clone(), rt.clone());
+                        continue;
+                    }
+                    self.todo_last_nudged_unix
+                        .insert(todo.id.clone(), seeded_ts);
+                    self.todo_last_remind_time
+                        .insert(todo.id.clone(), rt.clone());
+                }
+            }
+
+            if let Some(&last_ts) = self.todo_last_nudged_unix.get(&todo.id) {
+                if todo.nag_until_done
+                    && !focusing
+                    && !in_lunch
+                    && now_unix.saturating_sub(last_ts) >= TODO_RENUDGE_INTERVAL_SECS
+                {
+                    self.todo_last_nudged_unix.insert(todo.id.clone(), now_unix);
+                    out.push(CompanionTrigger::TodoDue {
+                        todo_id: todo.id.clone(),
+                        title: todo.text.clone(),
+                        remind_time: rt,
+                        nag_until_done: true,
+                        is_renudge: true,
+                    });
+                }
+            } else if todo.nag_until_done || cur_min.saturating_sub(target_min) <= 15 {
+                let is_renudge =
+                    cur_min.saturating_sub(target_min) > 15 || existing_active_reminder_present;
+                self.todo_last_nudged_unix.insert(todo.id.clone(), now_unix);
+                self.todo_last_remind_time
+                    .insert(todo.id.clone(), rt.clone());
+                out.push(CompanionTrigger::TodoDue {
+                    todo_id: todo.id.clone(),
+                    title: todo.text.clone(),
+                    remind_time: rt,
+                    nag_until_done: todo.nag_until_done,
+                    is_renudge,
+                });
+            }
+        }
+
         out
     }
 }
@@ -701,5 +863,253 @@ mod tests {
         rt_away.restore_from_daily(&daily, &settings, 1_700_001_800);
         assert_eq!(rt_away.sedentary_secs, 0.0);
         assert!(rt_away.water_elapsed_secs >= 1800.0);
+    }
+
+    #[test]
+    fn scheduled_todo_initial_trigger_catchup_window_and_renudge() {
+        use crate::config::TodoItem;
+        let weather = WeatherPairSnapshot::default();
+        let settings = Settings {
+            water_enabled: false,
+            sedentary_enabled: false,
+            offwork_remind_enabled: false,
+            weather_alerts_enabled: false,
+            quiet_lunch_enabled: true,
+            quiet_lunch_start: "12:00".into(),
+            quiet_lunch_end: "13:30".into(),
+            ..Default::default()
+        };
+
+        // 2026-11-27 is Friday
+        let t_before = Local.with_ymd_and_hms(2026, 11, 27, 8, 59, 0).unwrap();
+        let t_due = Local.with_ymd_and_hms(2026, 11, 27, 9, 0, 0).unwrap();
+        let t_mid = Local.with_ymd_and_hms(2026, 11, 27, 9, 10, 0).unwrap();
+        let t_renudge = Local.with_ymd_and_hms(2026, 11, 27, 9, 15, 0).unwrap();
+
+        let clock_in = TodoItem::new_scheduled("上班打卡".into(), 0b0001_1111, Some("09:00".into()), true);
+        let clock_id = clock_in.id.clone();
+        let mut daily = DailyState {
+            today: "2026-11-27".into(),
+            todos: vec![clock_in],
+            ..Default::default()
+        };
+        let mut rt = HealthAndCareRuntime::default();
+
+        // 08:59 -> 未到点
+        assert!(rt.tick(1.0, t_before, false, &settings, &mut daily, &weather).is_empty());
+
+        // 09:00 -> 首次触发 is_renudge = false
+        let trigs = rt.tick(1.0, t_due, false, &settings, &mut daily, &weather);
+        assert_eq!(trigs.len(), 1);
+        assert!(matches!(
+            &trigs[0],
+            CompanionTrigger::TodoDue {
+                todo_id,
+                title,
+                remind_time,
+                nag_until_done: true,
+                is_renudge: false,
+            } if todo_id == &clock_id && title == "上班打卡" && remind_time == "09:00"
+        ));
+
+        // 09:10 -> 不足 15 分钟不重复催办
+        assert!(rt.tick(1.0, t_mid, false, &settings, &mut daily, &weather).is_empty());
+
+        // 09:15 -> 满 15 分钟触发温和再提醒 is_renudge = true
+        let trigs = rt.tick(1.0, t_renudge, false, &settings, &mut daily, &weather);
+        assert_eq!(trigs.len(), 1);
+        assert!(matches!(
+            &trigs[0],
+            CompanionTrigger::TodoDue {
+                todo_id,
+                is_renudge: true,
+                ..
+            } if todo_id == &clock_id
+        ));
+
+        // 迟到启动补触发：nag_until_done = true 超过 15 分钟仍补触发；nag_until_done = false 超过 15 分钟跳过、15 分钟内触发一次
+        let mut late_rt = HealthAndCareRuntime::default();
+        let nag_item = TodoItem::new_scheduled("迟到补发".into(), 0, Some("09:00".into()), true);
+        let nag_id = nag_item.id.clone();
+        let non_nag_late = TodoItem::new_scheduled("已过期单次".into(), 0, Some("09:00".into()), false);
+        let non_nag_in_window = TodoItem::new_scheduled("窗口内单次".into(), 0, Some("10:20".into()), false);
+        let win_id = non_nag_in_window.id.clone();
+        let mut late_daily = DailyState {
+            today: "2026-11-27".into(),
+            todos: vec![nag_item, non_nag_late, non_nag_in_window],
+            ..Default::default()
+        };
+        let t_late = Local.with_ymd_and_hms(2026, 11, 27, 10, 35, 0).unwrap();
+        let late_trigs = late_rt.tick(1.0, t_late, false, &settings, &mut late_daily, &weather);
+        let fired: Vec<(&str, bool)> = late_trigs
+            .iter()
+            .filter_map(|t| match t {
+                CompanionTrigger::TodoDue {
+                    todo_id,
+                    is_renudge,
+                    ..
+                } => Some((todo_id.as_str(), *is_renudge)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fired, vec![(nag_id.as_str(), true), (win_id.as_str(), false)]);
+
+        // 15 分钟后仅 nag_until_done 会再提醒，非 nag 项不重复催办
+        let t_late_plus = Local.with_ymd_and_hms(2026, 11, 27, 10, 50, 0).unwrap();
+        let renudge_trigs = late_rt.tick(1.0, t_late_plus, false, &settings, &mut late_daily, &weather);
+        assert_eq!(renudge_trigs.len(), 1);
+        assert!(matches!(
+            &renudge_trigs[0],
+            CompanionTrigger::TodoDue { todo_id, is_renudge: true, .. } if todo_id == &nag_id
+        ));
+    }
+
+    #[test]
+    fn scheduled_todo_respects_focus_lunch_completion_and_dismiss() {
+        use crate::config::TodoItem;
+        let weather = WeatherPairSnapshot::default();
+        let settings = Settings {
+            water_enabled: false,
+            sedentary_enabled: false,
+            offwork_remind_enabled: false,
+            weather_alerts_enabled: false,
+            quiet_lunch_enabled: true,
+            quiet_lunch_start: "12:00".into(),
+            quiet_lunch_end: "13:30".into(),
+            ..Default::default()
+        };
+        let item = TodoItem::new_scheduled("交材料".into(), 0b0001_1111, Some("11:50".into()), true);
+        let tid = item.id.clone();
+        let mut daily = DailyState {
+            today: "2026-11-27".into(),
+            todos: vec![item],
+            ..Default::default()
+        };
+        let mut rt = HealthAndCareRuntime::default();
+
+        // 11:50 首次触发并写入持久化提醒
+        let t0 = Local.with_ymd_and_hms(2026, 11, 27, 11, 50, 0).unwrap();
+        assert_eq!(rt.tick(1.0, t0, false, &settings, &mut daily, &weather).len(), 1);
+        assert!(reminders::upsert_todo_reminder(
+            &mut daily,
+            &tid,
+            "交材料",
+            "11:50",
+            t0.timestamp(),
+            3600 * 6
+        ));
+
+        // 12:10 午休免打扰 -> 不催办
+        let t_lunch = Local.with_ymd_and_hms(2026, 11, 27, 12, 10, 0).unwrap();
+        assert!(rt.tick(1.0, t_lunch, false, &settings, &mut daily, &weather).is_empty());
+
+        // 13:35 专注中 -> 不催办
+        rt.start_focus(25);
+        let t_focus = Local.with_ymd_and_hms(2026, 11, 27, 13, 35, 0).unwrap();
+        assert!(rt.tick(1.0, t_focus, false, &settings, &mut daily, &weather).is_empty());
+        rt.stop_focus();
+
+        // 13:36 专注结束 -> 恢复催办
+        let t_after = Local.with_ymd_and_hms(2026, 11, 27, 13, 36, 0).unwrap();
+        let trigs = rt.tick(1.0, t_after, false, &settings, &mut daily, &weather);
+        assert_eq!(trigs.len(), 1);
+        assert!(matches!(&trigs[0], CompanionTrigger::TodoDue { is_renudge: true, .. }));
+
+        // 点击忽略后今日彻底停止催办
+        let rem_id = reminders::todo_reminder_id(&tid);
+        assert!(reminders::dismiss_reminder_id(&mut daily, &rem_id));
+        let t_later = Local.with_ymd_and_hms(2026, 11, 27, 14, 0, 0).unwrap();
+        assert!(rt.tick(1.0, t_later, false, &settings, &mut daily, &weather).is_empty());
+
+        // 勾选完成后同样彻底停止
+        let item2 = TodoItem::new_scheduled("发周报".into(), 0b0001_0000, Some("16:30".into()), true);
+        let tid2 = item2.id.clone();
+        daily.todos.push(item2);
+        let t_fri = Local.with_ymd_and_hms(2026, 11, 27, 16, 30, 0).unwrap();
+        assert_eq!(rt.tick(1.0, t_fri, false, &settings, &mut daily, &weather).len(), 1);
+        assert_eq!(daily.complete_todo_by_id(&tid2, "2026-11-27").as_deref(), Some("发周报"));
+        let t_fri_later = Local.with_ymd_and_hms(2026, 11, 27, 16, 50, 0).unwrap();
+        assert!(rt.tick(1.0, t_fri_later, false, &settings, &mut daily, &weather).is_empty());
+    }
+
+    #[test]
+    fn late_launch_marks_renudge_and_restart_throttles_active_todo_reminders() {
+        use crate::config::TodoItem;
+        let weather = WeatherPairSnapshot::default();
+        let settings = Settings {
+            water_enabled: false,
+            sedentary_enabled: false,
+            offwork_remind_enabled: false,
+            weather_alerts_enabled: false,
+            quiet_lunch_enabled: false,
+            ..Default::default()
+        };
+
+        // 1. 14:30 首次启动且 09:00 nag 任务未完成 -> 标记 is_renudge = true（诚实提示“待办还在等你”）
+        let clock_in = TodoItem::new_scheduled("上班打卡".into(), 0b0001_1111, Some("09:00".into()), true);
+        let clock_id = clock_in.id.clone();
+        let mut daily = DailyState {
+            today: "2026-11-27".into(),
+            todos: vec![clock_in],
+            ..Default::default()
+        };
+        let mut rt_late = HealthAndCareRuntime::default();
+        let t_1430 = Local.with_ymd_and_hms(2026, 11, 27, 14, 30, 0).unwrap();
+        let trigs = rt_late.tick(1.0, t_1430, false, &settings, &mut daily, &weather);
+        assert_eq!(trigs.len(), 1);
+        assert!(matches!(
+            &trigs[0],
+            CompanionTrigger::TodoDue {
+                todo_id,
+                is_renudge: true,
+                ..
+            } if todo_id == &clock_id
+        ));
+
+        // 写入持久化 Pending 提醒（模拟 14:30 已弹出过提醒）
+        assert!(reminders::upsert_todo_reminder(
+            &mut daily,
+            &clock_id,
+            "上班打卡",
+            "09:00",
+            t_1430.timestamp(),
+            3600 * 6,
+        ));
+
+        // 2. 14:35 重启应用（距 14:30 不足 15 分钟）-> 续接冷却，不重复弹气泡
+        let mut rt_restarted = HealthAndCareRuntime::default();
+        let t_1435 = Local.with_ymd_and_hms(2026, 11, 27, 14, 35, 0).unwrap();
+        assert!(rt_restarted
+            .tick(1.0, t_1435, false, &settings, &mut daily, &weather)
+            .is_empty());
+
+        // 3. 14:45（距上次 14:30 满 15 分钟）-> 正常触发下一次温和催办
+        let t_1445 = Local.with_ymd_and_hms(2026, 11, 27, 14, 45, 0).unwrap();
+        let renudge = rt_restarted.tick(1.0, t_1445, false, &settings, &mut daily, &weather);
+        assert_eq!(renudge.len(), 1);
+        assert!(matches!(
+            &renudge[0],
+            CompanionTrigger::TodoDue {
+                todo_id,
+                is_renudge: true,
+                ..
+            } if todo_id == &clock_id
+        ));
+
+        // 4. note_todo_nudged 显式记录后，15 分钟内不重复催办
+        let mut rt_noted = HealthAndCareRuntime::default();
+        let t_1500 = Local.with_ymd_and_hms(2026, 11, 27, 15, 0, 0).unwrap();
+        rt_noted.note_todo_nudged(&clock_id, t_1500.timestamp());
+        let t_1505 = Local.with_ymd_and_hms(2026, 11, 27, 15, 5, 0).unwrap();
+        assert!(rt_noted
+            .tick(1.0, t_1505, false, &settings, &mut daily, &weather)
+            .is_empty());
+        let t_1515 = Local.with_ymd_and_hms(2026, 11, 27, 15, 15, 0).unwrap();
+        assert_eq!(
+            rt_noted
+                .tick(1.0, t_1515, false, &settings, &mut daily, &weather)
+                .len(),
+            1
+        );
     }
 }

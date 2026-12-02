@@ -2,7 +2,7 @@ use super::icons::{
     paint_bed_front_rim_mesh, paint_ceramic_mug, paint_muzzle_in_opening, paint_rotated_quad,
     paint_subpixel_quad, paint_subpixel_quad_alpha, scale_color_alpha, step_prop_alpha,
 };
-use super::{stationary_prop_rects, ActiveDrawer, StageRenderer};
+use super::{safe_clamp_f32, stationary_prop_rects, ActiveDrawer, StageRenderer};
 use crate::care::Pomodoro;
 use crate::config::{Activity, DailyState, EdgeDock, Settings};
 use crate::pet::behavior::{Phase, StageEvaluator, EAT_STATION_X, WATER_STATION_X};
@@ -19,17 +19,6 @@ use crate::ui::theme::{
 };
 use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use std::sync::Arc;
-
-#[inline]
-fn safe_clamp_f32(val: f32, lo: f32, hi: f32) -> f32 {
-    let lo = if lo.is_finite() { lo } else { 0.0 };
-    let hi = if hi.is_finite() { hi.max(lo) } else { lo };
-    if val.is_finite() {
-        val.clamp(lo, hi)
-    } else {
-        lo
-    }
-}
 
 pub(super) struct EdgePeekSurface {
     pub(super) dock: EdgeDock,
@@ -652,10 +641,10 @@ impl StageRenderer {
                 } else {
                     // ---------- 纯净桌面陪伴：默认仅展示进宝与柔和接地投影；窝/饭碗/水杯/毛线球按需柔和淡入 ----------
                     let cat_shadow_alpha = (1.0 - self.bed_alpha).clamp(0.0, 1.0);
-                    if cat_shadow_alpha > 0.02 && office_head.is_none() {
+                    if cat_shadow_alpha > 0.02 && office_head.is_none() && stage.window_perch.is_none() {
                         painter.rect_filled(
                             Rect::from_center_size(
-                                Pos2::new(cat_win_x, stage.behavior.y as f32 + oy - 2.0),
+                                Pos2::new(cat_win_x, stage.display_position()[1] as f32 + oy - 2.0),
                                 Vec2::new(124.0, 14.0),
                             ),
                             7.0,
@@ -854,7 +843,7 @@ impl StageRenderer {
                     // ---------- 进宝本体 320×320 预乘纹理（支持时间敏感事件脚底锚定轻强调缩放，绝不修改保存坐标或命中掩码） ----------
                     let mut painted_cat_rect = cat_rect;
                     if let Some(tex) = &self.cat_tex {
-                        let can_emphasize = office_head.is_none()
+                        let can_emphasize = office_head.is_none() && stage.window_perch.is_none() && stage.bag_chase.is_none()
                             && settings.paw_emphasis_enabled
                             && !settings.paw_reduce_motion
                             && !self.dragging_window

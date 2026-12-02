@@ -178,11 +178,11 @@ fn paw_cushion_tail_clearance_11_tabs_and_song_id_lyrics() {
     std::fs::create_dir_all(&temp_dir).unwrap();
     std::env::set_var("PEEKO_DATA_DIR", &temp_dir);
 
-    // 1. 验证 14 页签拆分（含无线外设页与自选行情页）、循环 prev/next、以及旧配置 Today/Health/More 向后兼容别名
-    assert_eq!(PawTab::ALL.len(), 14);
-    assert_eq!(PawTab::CORE_PRESET.len(), 9);
-    assert_eq!(PawTab::Music.prev(), PawTab::Stock);
-    assert_eq!(PawTab::Stock.next(), PawTab::Music);
+    // 1. 验证 15 页签拆分（含无线外设页、自选行情页与百宝袋小工具箱页）、循环 prev/next、以及旧配置向后兼容别名
+    assert_eq!(PawTab::ALL.len(), 15);
+    assert_eq!(PawTab::CORE_PRESET.len(), 10);
+    assert_eq!(PawTab::Music.prev(), PawTab::Toolbox);
+    assert_eq!(PawTab::Toolbox.next(), PawTab::Music);
     assert_eq!(
         serde_json::from_str::<PawTab>(r#""Today""#).unwrap(),
         PawTab::Music
@@ -432,6 +432,7 @@ fn paw_cushion_tail_clearance_11_tabs_and_song_id_lyrics() {
             PawTab::Care => "养护",
             PawTab::Wireless => "无线",
             PawTab::Stock => "行情",
+            PawTab::Toolbox => "小工具",
         };
         assert!(
             texts.iter().any(|(t, _)| t.contains(expected_hdr)),

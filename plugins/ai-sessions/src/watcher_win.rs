@@ -39,6 +39,9 @@ mod imp {
 
     const NOTIFY_BUF_BYTES: usize = 64 * 1024;
     const MISSING_DIR_RETRY: Duration = Duration::from_secs(2);
+    const PARTIAL_MISSING_DIR_RETRY: Duration = Duration::from_secs(15);
+    /// Win32 `MAXIMUM_WAIT_OBJECTS = 64`；扣除 `stop_event` 与 `wake_event` 后保留余量，硬上限 60 个目录。
+    pub(crate) const MAX_WATCH_DIRS: usize = 60;
 
     struct OwnedHandle(HANDLE);
 
@@ -234,8 +237,9 @@ mod imp {
         watch_dirs: Vec<PathBuf>,
     ) -> Option<(WatcherControl, DirWatcher)> {
         let events = Arc::new(WinSignalEvents::new()?);
-        let mut slots = Vec::with_capacity(watch_dirs.len());
-        for dir in watch_dirs {
+        let deduped = dedup_and_cap_watch_dirs(watch_dirs, MAX_WATCH_DIRS);
+        let mut slots = Vec::with_capacity(deduped.len());
+        for dir in deduped {
             slots.push(WatchSlot::new(dir)?);
         }
         let control = WatcherControl {
@@ -243,6 +247,24 @@ mod imp {
         };
         let watcher = DirWatcher { events, slots };
         Some((control, watcher))
+    }
+
+    fn dedup_and_cap_watch_dirs(watch_dirs: Vec<PathBuf>, cap: usize) -> Vec<PathBuf> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(watch_dirs.len().min(cap));
+        for dir in watch_dirs {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let key = dir.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(dir);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     fn open_watch_dir(dir: &Path) -> Option<OwnedHandle> {
@@ -313,6 +335,9 @@ mod imp {
             handles.push(self.events.stop_event);
             handles.push(self.events.wake_event);
             for (idx, slot) in self.slots.iter().enumerate() {
+                if handles.len() >= 64 {
+                    break;
+                }
                 if slot.io_pending {
                     handles.push(slot.io_event.raw());
                     slot_indices.push(idx);
@@ -328,7 +353,7 @@ mod imp {
             }
 
             let effective_timeout = if any_missing {
-                timeout.min(MISSING_DIR_RETRY)
+                timeout.min(PARTIAL_MISSING_DIR_RETRY)
             } else {
                 timeout
             };
@@ -357,11 +382,7 @@ mod imp {
                 }
                 WatchEvent::FsChanged
             } else if wait_res == WAIT_TIMEOUT {
-                if any_missing {
-                    WatchEvent::DirectoryRetry
-                } else {
-                    WatchEvent::Timeout
-                }
+                WatchEvent::Timeout
             } else {
                 // 异常返回时重置目录监控句柄并回退
                 self.cancel_and_drain();
@@ -577,6 +598,31 @@ mod tests {
         writer.join().unwrap();
         assert_eq!(ev2, WatchEvent::FsChanged);
 
+        ctrl.stop();
+        drop(watcher);
+    }
+
+    #[test]
+    fn multi_watcher_caps_above_win32_wait_limit_cleanly() {
+        let base = TempWatchDir::new("cap64");
+        let mut dirs = Vec::new();
+        for i in 0..75 {
+            let p = base.0.join(format!("d{i}"));
+            if i < 5 {
+                std::fs::create_dir_all(&p).unwrap();
+            }
+            dirs.push(p);
+        }
+        let (ctrl, mut watcher) = create_multi_watcher_pair(dirs).unwrap();
+        assert_eq!(
+            watcher.wait(Duration::from_millis(50), true),
+            WatchEvent::FsChanged
+        );
+        // 有部分目录存在、部分目录缺失时，等待超时返回 Timeout 而不触发错误或死循环
+        assert_eq!(
+            watcher.wait(Duration::from_millis(60), true),
+            WatchEvent::Timeout
+        );
         ctrl.stop();
         drop(watcher);
     }

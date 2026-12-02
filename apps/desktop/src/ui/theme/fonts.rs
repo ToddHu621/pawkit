@@ -49,9 +49,9 @@ pub fn font(size: f32, w: Weight) -> FontId {
 /// 让猫咪小巧不占地的同时，状态条、底部胶囊栏、气泡和抽屉始终保持 100% 清晰原生字号。
 #[inline]
 pub fn stage_ui_scale(stage_scale: f32) -> f32 {
-    let s = stage_scale.clamp(0.65, 1.25);
+    let s = stage_scale.clamp(0.4, 1.25);
     if s < 1.0 {
-        (1.0 / s).clamp(1.0, 1.54)
+        1.0 / s
     } else {
         1.0
     }

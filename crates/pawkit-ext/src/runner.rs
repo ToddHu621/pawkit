@@ -236,6 +236,7 @@ fn apply_sandboxed_env(
                 cmd.env("ComSpec", val);
             }
         }
+        cmd.env("__COMPAT_LAYER", "RunAsInvoker");
     }
 
     #[cfg(not(windows))]
@@ -1750,6 +1751,26 @@ mod tests {
         assert_eq!(resp.status_text.as_deref(), Some("id=env_probe|up=|gh="));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sandboxed_env_sets_run_as_invoker_on_windows() {
+        let manifest: ExternalPluginManifest = serde_json::from_value(serde_json::json!({
+            "id": "compat_probe",
+            "name": "提权隔离探针",
+            "entry": "probe.cmd"
+        }))
+        .unwrap();
+        let mut cmd = Command::new("probe.cmd");
+        apply_sandboxed_env(&mut cmd, Path::new("probe.cmd"), Path::new("."), &manifest);
+        let compat = cmd.get_envs().find_map(|(k, v)| {
+            k.to_str()
+                .filter(|name| name.eq_ignore_ascii_case("__COMPAT_LAYER"))
+                .and_then(|_| v.and_then(|val| val.to_str()))
+                .map(str::to_string)
+        });
+        assert_eq!(compat.as_deref(), Some("RunAsInvoker"));
     }
 
     #[test]

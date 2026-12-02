@@ -3,6 +3,7 @@
 
 use super::clipboard_tab::clipboard_page_theme;
 use super::shelf_tab::shelf_page_theme;
+use super::tab_helpers::galley_baseline_y;
 use super::*;
 use crate::ui::island_paint::paint_chevron_btn;
 use crate::ui::settings_view::SettingsSection;
@@ -171,6 +172,168 @@ pub(super) fn header_gear_circle_btn(ui: &mut egui::Ui, s: f32) -> egui::Respons
     header_gear_at(ui, rect, s, &active_desktop_skin(ui.ctx()))
 }
 
+const TOOLBOX_HEADER_BLUE: Color32 = Color32::from_rgb(0x00, 0x7A, 0xFF);
+
+/// 绘制迷你矢量拼图块图标（顶凸圆榫 + 右凸圆榫 + 左内凹卯口，光学居中 `[-0.415, +0.415] * size`）。
+fn paint_header_puzzle_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+) {
+    let sw = (size * 0.105).clamp(1.0, 1.35);
+    let at = |x: f32, y: f32| center + Vec2::new(x - 0.025, y + 0.025) * size;
+    let push_arc = |pts: &mut Vec<Pos2>, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, steps: usize| {
+        for i in 0..=steps {
+            let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+            pts.push(at(cx + r * a.cos(), cy + r * a.sin()));
+        }
+    };
+
+    let bx0 = -0.39_f32;
+    let bx1 = 0.19_f32;
+    let by0 = -0.19_f32;
+    let by1 = 0.39_f32;
+    let mx = (bx0 + bx1) * 0.5;
+    let my = (by0 + by1) * 0.5;
+    let cr = 0.08_f32;
+
+    let tab_off = 0.115_f32;
+    let tab_r = 0.135_f32;
+    let tab_dx = (tab_r * tab_r - tab_off * tab_off).sqrt();
+
+    let sock_off = 0.06_f32;
+    let sock_r = 0.115_f32;
+    let sock_dy = (sock_r * sock_r - sock_off * sock_off).sqrt();
+
+    let mut pts = Vec::with_capacity(64);
+    // 1. 顶边左段 -> 顶凸圆榫（顺时针过正上方）
+    let top_a0 = tab_off.atan2(-tab_dx);
+    let top_a1 = tab_off.atan2(tab_dx) + TAU;
+    push_arc(&mut pts, mx, by0 - tab_off, tab_r, top_a0, top_a1, 12);
+    // 2. 右上圆角
+    push_arc(
+        &mut pts,
+        bx1 - cr,
+        by0 + cr,
+        cr,
+        -std::f32::consts::FRAC_PI_2,
+        0.0,
+        4,
+    );
+    // 3. 右凸圆榫（顺时针过正右方）
+    let right_a0 = (-tab_dx).atan2(-tab_off);
+    let right_a1 = tab_dx.atan2(-tab_off);
+    push_arc(&mut pts, bx1 + tab_off, my, tab_r, right_a0, right_a1, 12);
+    // 4. 右下圆角
+    push_arc(
+        &mut pts,
+        bx1 - cr,
+        by1 - cr,
+        cr,
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+        4,
+    );
+    // 5. 左下圆角
+    push_arc(
+        &mut pts,
+        bx0 + cr,
+        by1 - cr,
+        cr,
+        std::f32::consts::FRAC_PI_2,
+        std::f32::consts::PI,
+        4,
+    );
+    // 6. 左内凹卯口（逆时针向内弧入）
+    let sock_a0 = sock_dy.atan2(-sock_off);
+    let sock_a1 = (-sock_dy).atan2(-sock_off);
+    push_arc(&mut pts, bx0 + sock_off, my, sock_r, sock_a0, sock_a1, 10);
+    // 7. 左上圆角
+    push_arc(
+        &mut pts,
+        bx0 + cr,
+        by0 + cr,
+        cr,
+        std::f32::consts::PI,
+        1.5 * std::f32::consts::PI,
+        4,
+    );
+
+    painter.add(egui::Shape::closed_line(pts, Stroke::new(sw, color)));
+}
+
+fn toolbox_plugin_manager_button(
+    ui: &mut egui::Ui,
+    right_x: &mut f32,
+    center_y: f32,
+    scale: f32,
+    skin: &DesktopSkinPalette,
+) -> egui::Response {
+    let label = "插件管理";
+    let base_ink = skin.workbench_accent(TOOLBOX_HEADER_BLUE);
+    let text = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        tfont(Surface::Panel, TypeRole::Caption, scale),
+        base_ink,
+    );
+    let icon_sz = 12.0 * scale;
+    let pad_l = 4.0 * scale;
+    let icon_gap = 3.0 * scale;
+    let pad_r = 4.5 * scale;
+    let size = Vec2::new(
+        pad_l + icon_sz + icon_gap + text.size().x + pad_r,
+        19.5 * scale,
+    );
+    let rect = Rect::from_min_size(
+        Pos2::new(*right_x - size.x, center_y - size.y * 0.5),
+        size,
+    );
+    *right_x = rect.left() - 3.5 * scale;
+
+    let response = ui
+        .interact(rect, ui.id().with("hdr_tb_plugin_manager"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    if ui.is_rect_visible(rect) {
+        let highlighted = response.hovered() || response.has_focus();
+        let pressed = response.is_pointer_button_down_on();
+        let draw_r = if pressed { rect.shrink(0.35 * scale) } else { rect };
+        let r = draw_r.height() * 0.5;
+        if highlighted || pressed {
+            if skin.is_liquid_glass {
+                crate::ui::theme::paint_ios26_glass_droplet(
+                    ui.painter(),
+                    draw_r,
+                    r,
+                    if highlighted { 1.0 } else { 0.0 },
+                    if pressed { 1.0 } else { 0.0 },
+                    false,
+                    1.0,
+                    scale,
+                );
+            } else if highlighted {
+                ui.painter().rect_filled(draw_r, r, skin.hover_fill);
+            }
+        }
+        let ink = if highlighted && !skin.is_liquid_glass {
+            ensure_contrast_over(base_ink, skin.hover_fill, 4.5)
+        } else {
+            base_ink
+        };
+        let icon_center = Pos2::new(draw_r.left() + pad_l + icon_sz * 0.5, center_y);
+        paint_header_puzzle_icon(ui.painter(), icon_center, icon_sz, ink);
+        let text_left = Pos2::new(
+            draw_r.left() + pad_l + icon_sz + icon_gap - text.mesh_bounds.left(),
+            center_y - text.mesh_bounds.center().y,
+        );
+        paint_crisp_galley(ui.painter(), text_left, text, ink);
+    }
+    response
+}
+
 #[allow(clippy::too_many_arguments)]
 fn header_action_pill_right(
     ui: &mut egui::Ui,
@@ -179,6 +342,33 @@ fn header_action_pill_right(
     cy: f32,
     label: &str,
     min_label_for_width: Option<&str>,
+    confirm_danger: bool,
+    s: f32,
+) -> egui::Response {
+    header_action_pill_right_inner(
+        ui,
+        id_salt,
+        right_x,
+        cy,
+        label,
+        min_label_for_width,
+        false,
+        None,
+        confirm_danger,
+        s,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn header_action_pill_right_inner(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    right_x: &mut f32,
+    cy: f32,
+    label: &str,
+    min_label_for_width: Option<&str>,
+    selected: bool,
+    selected_accent: Option<Color32>,
     confirm_danger: bool,
     s: f32,
 ) -> egui::Response {
@@ -227,8 +417,37 @@ fn header_action_pill_right(
             } else {
                 skin.workbench_accent(skin.coral)
             }
+        } else if let Some(raw_accent) = selected.then_some(selected_accent).flatten() {
+            let accent = skin.workbench_accent(raw_accent);
+            if skin.is_liquid_glass {
+                crate::ui::theme::paint_ios26_glass_droplet(
+                    ui.painter(),
+                    draw_r,
+                    r,
+                    if resp.hovered() { 1.0 } else { 0.0 },
+                    if pressed { 1.0 } else { 0.0 },
+                    true,
+                    1.0,
+                    s,
+                );
+                accent
+            } else {
+                let bg = mix_rgb(
+                    skin.surface,
+                    accent,
+                    if skin.is_dark {
+                        if resp.hovered() { 0.30 } else { 0.22 }
+                    } else if resp.hovered() {
+                        0.22
+                    } else {
+                        0.14
+                    },
+                );
+                ui.painter().rect_filled(draw_r, r, bg);
+                ensure_contrast_over(accent, bg, 4.5)
+            }
         } else {
-            if resp.hovered() || pressed {
+            if selected || resp.hovered() || pressed {
                 if skin.is_liquid_glass {
                     crate::ui::theme::paint_ios26_glass_droplet(
                         ui.painter(),
@@ -236,15 +455,17 @@ fn header_action_pill_right(
                         r,
                         if resp.hovered() { 1.0 } else { 0.0 },
                         if pressed { 1.0 } else { 0.0 },
-                        false,
+                        selected,
                         1.0,
                         s,
                     );
+                } else if selected {
+                    ui.painter().rect_filled(draw_r, r, skin.selected_pill);
                 } else if resp.hovered() {
                     ui.painter().rect_filled(draw_r, r, skin.hover_fill);
                 }
             }
-            if resp.hovered() {
+            if selected || resp.hovered() {
                 skin.text_primary
             } else {
                 skin.text_secondary
@@ -371,6 +592,7 @@ fn workbench_settings_command(tab: PawTab, plugin_id: Option<&str>, inbox: bool)
         PawTab::Care => SettingsSection::PetCare,
         PawTab::Wireless => SettingsSection::Wireless,
         PawTab::Stock => SettingsSection::StockWatch,
+        PawTab::Toolbox => SettingsSection::Plugins,
     })
 }
 
@@ -411,19 +633,11 @@ fn stock_header_status_badge(
     }
 }
 
-fn galley_baseline(galley: &egui::Galley) -> f32 {
-    galley
-        .rows
-        .first()
-        .and_then(|row| row.glyphs.first())
-        .map_or(0.0, |glyph| glyph.pos.y)
-}
-
 fn header_stamp_baseline(center_y: f32, date: Option<&egui::Galley>, time: &egui::Galley) -> f32 {
-    let mut top = time.mesh_bounds.min.y - galley_baseline(time);
-    let mut bottom = time.mesh_bounds.max.y - galley_baseline(time);
+    let mut top = time.mesh_bounds.min.y - galley_baseline_y(time);
+    let mut bottom = time.mesh_bounds.max.y - galley_baseline_y(time);
     if let Some(date) = date {
-        let baseline = galley_baseline(date);
+        let baseline = galley_baseline_y(date);
         top = top.min(date.mesh_bounds.min.y - baseline);
         bottom = bottom.max(date.mesh_bounds.max.y - baseline);
     }
@@ -438,7 +652,7 @@ fn paint_header_stamp(
     ink: Color32,
 ) {
     let ppp = painter.ctx().pixels_per_point().max(0.5);
-    let origin = Pos2::new((x * ppp).round() / ppp, baseline - galley_baseline(&galley));
+    let origin = Pos2::new((x * ppp).round() / ppp, baseline - galley_baseline_y(&galley));
     painter.galley(origin, galley, ink);
 }
 
@@ -447,7 +661,9 @@ impl PawPanelState {
         if !super::ai_sessions_is_active(settings) {
             return AiSubTab::Quota;
         }
-        if !super::ai_quota_is_active(settings) && !self.ai_subtab_user_chosen {
+        if !self.ai_subtab_user_chosen
+            && (!super::ai_quota_is_active(settings) || settings.ai_quota.accounts.is_empty())
+        {
             return AiSubTab::Sessions;
         }
         self.ai_subtab
@@ -490,9 +706,23 @@ impl PawPanelState {
             self.active_plugin_id = Some(plugin_id);
             self.clipboard_tab.reset_interaction();
             self.shelf_tab.close_menu();
+            self.todo_time_open = false;
+            self.todo_templates_open = false;
             self.measured_tab_panel_h = None;
             self.refresh_panel_size_hint_for_active_page();
             out.animating = true;
+        }
+    }
+
+    pub(super) fn switch_tab(
+        &mut self,
+        tab: PawTab,
+        enabled_tabs: &[PawTab],
+        out: &mut PawFrameOutput,
+    ) {
+        self.select_workbench_tab(tab, out);
+        if !enabled_tabs.contains(&tab) {
+            self.temp_unlisted_tab = Some(tab);
         }
     }
 
@@ -539,6 +769,8 @@ impl PawPanelState {
             self.temp_unlisted_tab = None;
             self.clipboard_tab.reset_interaction();
             self.shelf_tab.close_menu();
+            self.todo_time_open = false;
+            self.todo_templates_open = false;
             self.measured_tab_panel_h = None;
             self.refresh_panel_size_hint_for_active_page();
             out.commands.push(StageCommand::SetPawTab(tab));
@@ -701,6 +933,30 @@ impl PawPanelState {
             // 1c. 当前分页专属轻量动作链接（仅内置分页渲染，插件页保持纯净顶栏）
             if self.active_plugin_id.is_none() {
                 match tab {
+                    PawTab::Todo => {
+                        let t_resp = header_action_pill_right_inner(
+                            ui,
+                            "hdr_todo_templates",
+                            &mut right_cursor,
+                            cy,
+                            "模板",
+                            None,
+                            self.todo_templates_open,
+                            None,
+                            false,
+                            s,
+                        );
+                        controls.push(t_resp.rect.expand(1.5 * s));
+                        if t_resp.clicked() && !gesture_owns_click {
+                            let next = !self.todo_templates_open;
+                            self.todo_templates_open = next;
+                            if next {
+                                self.todo_composer = TodoComposer::Closed;
+                                self.todo_time_open = false;
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                    }
                     PawTab::Weather => {
                         if body.settings.weather_enabled {
                             if self.weather_solar_open {
@@ -769,6 +1025,60 @@ impl PawPanelState {
                             }
                         }
                     }
+                    PawTab::Toolbox => match self.toolbox_state.header_right_action() {
+                        toolbox_tab::HeaderRightAction::None => {}
+                        toolbox_tab::HeaderRightAction::PluginManager => {
+                            let ppp = ui.ctx().pixels_per_point().max(0.5);
+                            let sep_x = ((right_cursor - 0.5 * s) * ppp).round() / ppp;
+                            let sep_half_h = 5.5 * s;
+                            let sep_col = mix_rgb(skin.surface, skin.text_muted, 0.34);
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(sep_x, cy - sep_half_h),
+                                    Pos2::new(sep_x, cy + sep_half_h),
+                                ],
+                                Stroke::new(1.0_f32, sep_col),
+                            );
+                            right_cursor -= 4.0 * s;
+
+                            let pm_resp = toolbox_plugin_manager_button(
+                                ui,
+                                &mut right_cursor,
+                                cy,
+                                s,
+                                &skin,
+                            );
+                            controls.push(pm_resp.rect.expand(1.5 * s));
+                            if pm_resp.clicked() && !gesture_owns_click {
+                                self.toolbox_state.on_header_right_click();
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        toolbox_tab::HeaderRightAction::Pill {
+                            id,
+                            label,
+                            min_label,
+                            selected,
+                        } => {
+                            let resp = header_action_pill_right_inner(
+                                ui,
+                                ("hdr_tb_action", id),
+                                &mut right_cursor,
+                                cy,
+                                label,
+                                min_label,
+                                selected,
+                                Some(TOOLBOX_HEADER_BLUE),
+                                false,
+                                s,
+                            );
+                            controls.push(resp.rect.expand(1.5 * s));
+                            if resp.clicked() && !gesture_owns_click {
+                                self.toolbox_state.on_header_right_click();
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    },
                     _ => {}
                 }
             }
@@ -778,7 +1088,7 @@ impl PawPanelState {
                 let mut clicked_notice: Option<PawBagPendingItem> = None;
                 let max_icons = body.bag.items.len().min(4);
                 let icon_sz = 20.0 * s;
-                let min_x_guard = hdr_rect.left() + 148.0 * s;
+                let min_x_guard = (hdr_rect.left() + 148.0 * s).max(stamp_right + 8.5 * s);
                 for idx in (0..max_icons).rev() {
                     if right_cursor - icon_sz < min_x_guard {
                         break;
@@ -831,7 +1141,9 @@ impl PawPanelState {
                     right_cursor = btn_rect.left() - 2.5 * s;
                 }
                 if let Some(item) = clicked_notice {
-                    if matches!(item.action, PawBagAction::OpenMessenger(_)) {
+                    if item.icon == PawBagIcon::Todo {
+                        self.switch_tab(PawTab::Todo, enabled_tabs, out);
+                    } else if matches!(item.action, PawBagAction::OpenMessenger(_)) {
                         self.execute_bag_action(
                             item.action,
                             body.settings.paw_default_tab,
@@ -941,6 +1253,27 @@ impl PawPanelState {
                 plugin.plugin_id.clone()
             }
         } else {
+            // 小工具二级页面在顶栏左侧渲染与通知收件箱一致的原生圆形「←」返回按钮，释放完整正文区空间
+            if tab == PawTab::Toolbox
+                && self.toolbox_state.subview != toolbox_tab::ToolboxSubview::Launcher
+            {
+                let back_sz = 20.0 * s;
+                let back_rect = Rect::from_min_size(
+                    Pos2::new(content_left_x, cy - back_sz * 0.5),
+                    Vec2::splat(back_sz),
+                );
+                let mut sub = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(back_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                let btn = small_circle_btn(&mut sub, "←", s, "返回");
+                controls.push(back_rect.expand(2.0 * s));
+                if btn.clicked() {
+                    self.toolbox_state.step_back();
+                }
+                title_x = back_rect.right() + 5.0 * s;
+            }
             let title = match tab {
                 PawTab::Music => "音乐",
                 PawTab::Todo => "待办清单",
@@ -987,6 +1320,7 @@ impl PawPanelState {
                     stock_tab::StockSubview::Add => "添加自选",
                     stock_tab::StockSubview::Detail(_) => "个股详情",
                 },
+                PawTab::Toolbox => self.toolbox_state.header_title(),
             };
             title.to_owned()
         };
@@ -1208,7 +1542,7 @@ impl PawPanelState {
         let title = ui.painter().layout_job(title_job);
         let title_rendered_w = title.size().x;
         let title_h = title.size().y;
-        let title_baseline = galley_baseline(&title);
+        let title_baseline = galley_baseline_y(&title);
         paint_crisp_galley(
             ui.painter(),
             Pos2::new(title_x, cy - title_h * 0.5),
@@ -1411,7 +1745,7 @@ impl PawPanelState {
             };
             if progress_x + progress_w <= max_progress_right {
                 let progress_y =
-                    (cy - title_h * 0.5) + title_baseline - galley_baseline(&progress_galley);
+                    (cy - title_h * 0.5) + title_baseline - galley_baseline_y(&progress_galley);
                 paint_crisp_galley(
                     ui.painter(),
                     Pos2::new(progress_x, progress_y),
@@ -1550,10 +1884,7 @@ impl PawPanelState {
             out.animating = true;
         }
         if let Some(target) = selected_tab {
-            self.select_workbench_tab(target, out);
-            if !enabled_tabs.contains(&target) {
-                self.temp_unlisted_tab = Some(target);
-            }
+            self.switch_tab(target, enabled_tabs, out);
         }
 
         WorkbenchHeaderZones {
@@ -2115,6 +2446,56 @@ pub(super) fn workbench_number(
     }
 }
 
+/// 计算底部 Dock 当前选中项的雾蓝高亮框底色、不透明内描边与高对比度图标前景色。
+/// 底色与描边均经 `mix_rgb` 预混合保持 100% 不透明，杜绝深色/磨砂主题过曝发白与圆角白点伪影。
+pub(crate) fn dock_active_pill_style(
+    skin: &crate::ui::theme::DesktopSkinPalette,
+) -> (Color32, Color32, Color32) {
+    if skin.is_liquid_glass {
+        let ink = ensure_contrast_over(Color32::from_rgb(38, 86, 128), Color32::WHITE, 4.6);
+        (Color32::TRANSPARENT, Color32::TRANSPARENT, ink)
+    } else if skin.is_dark {
+        let bg = mix_rgb(skin.surface, Color32::from_rgb(82, 138, 184), 0.28);
+        let border = mix_rgb(bg, Color32::from_rgb(138, 190, 236), 0.42);
+        let ink = ensure_contrast_over(Color32::from_rgb(176, 218, 252), bg, 4.6);
+        (bg, border, ink)
+    } else {
+        let bg = Color32::from_rgb(228, 240, 250);
+        let border = mix_rgb(bg, Color32::from_rgb(150, 190, 224), 145.0 / 255.0);
+        let ink = ensure_contrast_over(Color32::from_rgb(38, 86, 128), bg, 4.6);
+        (bg, border, ink)
+    }
+}
+
+/// 计算底部 Dock 未选中图标前景色：
+/// - 杜绝将 `text_muted` 向 `surface` 压暗/冲淡导致磨砂透底在纯白或纯黑壁纸下对比度坍塌；
+/// - 深色实时毛玻璃主题（流光幻彩 / 深空磨砂等）按叠在纯白窗口上的最差合成底色做对比度保底；
+/// - 浅色实时毛玻璃主题（液态玻璃 / 晴雪磨砂等）按叠在纯黑壁纸上的最差合成底色做对比度保底。
+pub(crate) fn dock_idle_icon_ink(skin: &crate::ui::theme::DesktopSkinPalette) -> Color32 {
+    let translucent = skin.uses_backdrop_blur || skin.surface_glass.a() < 245;
+    if skin.is_dark {
+        if translucent {
+            let alpha = (f32::from(skin.surface_glass.a()) / 255.0).clamp(0.68, 0.90);
+            let worst_bright_backdrop =
+                mix_rgb(Color32::WHITE, skin.surface, (alpha * 0.90).clamp(0.66, 0.76));
+            let lifted = mix_rgb(skin.text_secondary, skin.text_primary, 0.52);
+            ensure_contrast_over(lifted, worst_bright_backdrop, 3.8)
+        } else {
+            ensure_contrast_over(skin.text_secondary, skin.surface, 5.5)
+        }
+    } else if translucent {
+        let alpha = (f32::from(skin.surface_glass.a()) / 255.0).clamp(0.62, 0.92);
+        let worst_dark_backdrop = mix_rgb(Color32::BLACK, skin.surface, alpha);
+        ensure_contrast_over(skin.text_secondary, worst_dark_backdrop, 4.5)
+    } else {
+        ensure_contrast_over(
+            mix_rgb(skin.text_muted, skin.text_secondary, 0.55),
+            skin.surface,
+            4.8,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2124,7 +2505,7 @@ mod tests {
         use SettingsSection::*;
         let destinations = [
             Lyrics, Todos, Hydration, FocusTimer, Sedentary, Weather,
-            Calendar, Shelf, Clipboard, Mail, AiQuota, PetCare, Wireless, StockWatch,
+            Calendar, Shelf, Clipboard, Mail, AiQuota, PetCare, Wireless, StockWatch, Plugins,
         ];
         for (tab, destination) in PawTab::ALL.into_iter().zip(destinations) {
             assert!(matches!(
@@ -2203,7 +2584,7 @@ mod tests {
             let date = text("11月25日 周三");
             let time = text("22:03");
             let baseline_y = |text: &egui::epaint::TextShape|
-                text.pos.y + galley_baseline(&text.galley);
+                text.pos.y + galley_baseline_y(&text.galley);
             assert!((baseline_y(date) - baseline_y(time)).abs() < 0.01, "{tab:?}");
             let positions = (date.pos, time.pos);
             assert_eq!(*reference.get_or_insert(positions), positions, "{tab:?}");
@@ -3016,7 +3397,7 @@ mod tests {
             }
         }
 
-        assert_eq!(PawTab::ALL.len(), 14, "不得新增独立 Dock 标签页，必须维持 14 项");
+        assert_eq!(PawTab::ALL.len(), 15, "AI 会话合并入 AI 页签，加上百宝袋小工具箱共维持 15 项");
 
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts_and_theme(&ctx);
@@ -3135,54 +3516,343 @@ mod tests {
         assert_eq!(panel.ai_subtab, AiSubTab::Quota);
         assert_eq!(panel.effective_ai_subtab(&settings), AiSubTab::Quota);
     }
-}
 
-/// 计算底部 Dock 当前选中项的雾蓝高亮框底色、不透明内描边与高对比度图标前景色。
-/// 底色与描边均经 `mix_rgb` 预混合保持 100% 不透明，杜绝深色/磨砂主题过曝发白与圆角白点伪影。
-pub(crate) fn dock_active_pill_style(
-    skin: &crate::ui::theme::DesktopSkinPalette,
-) -> (Color32, Color32, Color32) {
-    if skin.is_liquid_glass {
-        let ink = ensure_contrast_over(Color32::from_rgb(38, 86, 128), Color32::WHITE, 4.6);
-        (Color32::TRANSPARENT, Color32::TRANSPARENT, ink)
-    } else if skin.is_dark {
-        let bg = mix_rgb(skin.surface, Color32::from_rgb(82, 138, 184), 0.28);
-        let border = mix_rgb(bg, Color32::from_rgb(138, 190, 236), 0.42);
-        let ink = ensure_contrast_over(Color32::from_rgb(176, 218, 252), bg, 4.6);
-        (bg, border, ink)
-    } else {
-        let bg = Color32::from_rgb(228, 240, 250);
-        let border = mix_rgb(bg, Color32::from_rgb(150, 190, 224), 145.0 / 255.0);
-        let ink = ensure_contrast_over(Color32::from_rgb(38, 86, 128), bg, 4.6);
-        (bg, border, ink)
+    #[test]
+    fn effective_ai_subtab_defaults_to_sessions_when_zero_quota_accounts_and_respects_manual_choice() {
+        let mut settings = Settings::default();
+        crate::app::plugins::set_plugin_enabled_in_settings(&mut settings, "ai-sessions", true);
+        crate::app::plugins::set_plugin_enabled_in_settings(&mut settings, "ai-quota", true);
+        assert!(settings.ai_quota.accounts.is_empty());
+
+        let mut panel = PawPanelState::default();
+        // Zero quota accounts + active AI Sessions -> defaults directly to Sessions
+        assert_eq!(panel.effective_ai_subtab(&settings), AiSubTab::Sessions);
+
+        // Once quota has at least one account and user hasn't chosen, respects panel.ai_subtab (default Quota)
+        settings
+            .ai_quota
+            .accounts
+            .push(crate::assist::ai_quota::AiAccount::default());
+        assert_eq!(panel.effective_ai_subtab(&settings), AiSubTab::Quota);
+
+        // If user explicitly chooses Quota even with 0 accounts, honor user choice
+        settings.ai_quota.accounts.clear();
+        panel.ai_subtab = AiSubTab::Quota;
+        panel.ai_subtab_user_chosen = true;
+        assert_eq!(panel.effective_ai_subtab(&settings), AiSubTab::Quota);
     }
-}
 
-/// 计算底部 Dock 未选中图标前景色：
-/// - 杜绝将 `text_muted` 向 `surface` 压暗/冲淡导致磨砂透底在纯白或纯黑壁纸下对比度坍塌；
-/// - 深色实时毛玻璃主题（流光幻彩 / 深空磨砂等）按叠在纯白窗口上的最差合成底色做对比度保底；
-/// - 浅色实时毛玻璃主题（液态玻璃 / 晴雪磨砂等）按叠在纯黑壁纸上的最差合成底色做对比度保底。
-pub(crate) fn dock_idle_icon_ink(skin: &crate::ui::theme::DesktopSkinPalette) -> Color32 {
-    let translucent = skin.uses_backdrop_blur || skin.surface_glass.a() < 245;
-    if skin.is_dark {
-        if translucent {
-            let alpha = (f32::from(skin.surface_glass.a()) / 255.0).clamp(0.68, 0.90);
-            let worst_bright_backdrop =
-                mix_rgb(Color32::WHITE, skin.surface, (alpha * 0.90).clamp(0.66, 0.76));
-            let lifted = mix_rgb(skin.text_secondary, skin.text_primary, 0.52);
-            ensure_contrast_over(lifted, worst_bright_backdrop, 3.8)
-        } else {
-            ensure_contrast_over(skin.text_secondary, skin.surface, 5.5)
+    #[test]
+    fn toolbox_headers_render_single_contextual_action_and_keep_clock_centered() {
+        use crate::assist::toolbox_data::{AnniversaryKind, ToolboxTool};
+        use chrono::TimeZone;
+
+        fn flatten<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(v) => {
+                    for item in v {
+                        flatten(item, out);
+                    }
+                }
+                other => out.push(other),
+            }
         }
-    } else if translucent {
-        let alpha = (f32::from(skin.surface_glass.a()) / 255.0).clamp(0.62, 0.92);
-        let worst_dark_backdrop = mix_rgb(Color32::BLACK, skin.surface, alpha);
-        ensure_contrast_over(skin.text_secondary, worst_dark_backdrop, 4.5)
-    } else {
-        ensure_contrast_over(
-            mix_rgb(skin.text_muted, skin.text_secondary, 0.55),
-            skin.surface,
-            4.8,
-        )
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts_and_theme(&ctx);
+        let settings = Settings {
+            paw_reduce_motion: true,
+            paw_treasure_bag_events: true,
+            ..Default::default()
+        };
+        let bag = PawBagSummary {
+            icon: PawBagIcon::Water,
+            has_more_dot: false,
+            hover_tooltip: String::new(),
+            items: vec![PawBagPendingItem {
+                key: "water".into(),
+                icon: PawBagIcon::Water,
+                title: "饮水提醒".into(),
+                summary: String::new(),
+                action_label: "喝一杯".into(),
+                action: PawBagAction::DrinkWater,
+                reminder_id: Some("water".into()),
+                can_snooze_bubble: false,
+            }],
+        };
+        let media = MediaSnapshot::default();
+        let service = SafeClipboardService::start(false, || {});
+        let weather = WeatherPairSnapshot::default();
+        let style = PawCushionStyle::from_paw_color(settings.effective_paw_color());
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 1, 14, 21, 0)
+            .single()
+            .unwrap();
+        let mut daily = DailyState::default();
+
+        let render_hdr = |panel: &mut PawPanelState,
+                          daily: &mut DailyState,
+                          events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(403.0, 80.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let mut body = PawPanelBodyData {
+                                now,
+                                settings: &settings,
+                                daily,
+                                pomo: Pomodoro::Idle,
+                                sedentary_secs: 0.0,
+                                weather: &weather,
+                                clip_svc: &service,
+                                recent_otps: &[],
+                                media: Some(&media),
+                                lyrics: None,
+                                calendar: None,
+                                bag: &bag,
+                                unreads_count: 0,
+                            };
+                            panel.render_workbench_header(
+                                ui,
+                                &PawTab::ALL,
+                                &mut body,
+                                &style,
+                                true,
+                                false,
+                                &mut false,
+                                &mut PawFrameOutput::default(),
+                            );
+                        });
+                },
+            )
+        };
+        let collect_texts = |out: &egui::FullOutput| -> Vec<(String, Rect, f32)> {
+            let mut flat = Vec::new();
+            for entry in &out.shapes {
+                flatten(&entry.shape, &mut flat);
+            }
+            flat.into_iter()
+                .filter_map(|s| match s {
+                    egui::Shape::Text(t) if t.fallback_color != Color32::TRANSPARENT => {
+                        let base_y = t.pos.y + galley_baseline_y(&t.galley);
+                        Some((
+                            t.galley.text().to_string(),
+                            t.visual_bounding_rect(),
+                            base_y,
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let mut ref_panel = PawPanelState::default();
+        ref_panel.active_tab = PawTab::Music;
+        let ref_texts = collect_texts(&render_hdr(&mut ref_panel, &mut daily, vec![]));
+        let (ref_date, ref_date_base) = ref_texts
+            .iter()
+            .find_map(|(t, r, b)| (t == "12月1日 周二").then_some((*r, *b)))
+            .expect("参考页应渲染日期");
+        let (ref_time, ref_time_base) = ref_texts
+            .iter()
+            .find_map(|(t, r, b)| (t == "14:21").then_some((*r, *b)))
+            .expect("参考页应渲染时间");
+
+        let mut panel = PawPanelState::default();
+        panel.active_tab = PawTab::Toolbox;
+        panel.toolbox_state.store_loaded = true;
+        panel.toolbox_state.stopwatch.start_or_pause();
+        panel.toolbox_state.stopwatch.record_lap();
+        panel
+            .toolbox_state
+            .set_pinned_in_capsule(ToolboxTool::Salary, true);
+
+        let subpage_cases: [(
+            &str,
+            bool,
+            Option<&str>,
+            fn(&mut toolbox_tab::ToolboxUiState),
+        ); 11] = [
+            ("小工具", false, Some("插件管理"), |tb| tb.return_launcher()),
+            ("插件管理", true, None, |tb| tb.open_plugin_manager()),
+            ("应用音量", true, Some("规则"), |tb| {
+                tb.open_tool(ToolboxTool::Volume)
+            }),
+            ("调音规则", true, Some("完成"), |tb| {
+                tb.open_tool(ToolboxTool::Volume);
+                tb.volume_settings_open = true;
+            }),
+            ("秒表", true, Some("百宝袋显示"), |tb| {
+                tb.open_tool(ToolboxTool::Stopwatch)
+            }),
+            ("便签", true, None, |tb| tb.open_tool(ToolboxTool::Notes)),
+            ("纪念日", true, Some("百宝袋显示"), |tb| {
+                tb.open_tool(ToolboxTool::Anniversary)
+            }),
+            ("新增纪念日", true, Some("百宝袋显示"), |tb| {
+                tb.open_tool(ToolboxTool::Anniversary);
+                tb.anniversary_composer = Some(toolbox_tab::AnniversaryDraft {
+                    editing_id: None,
+                    title: String::new(),
+                    date: "2026-12-01".into(),
+                    repeat_yearly: true,
+                    kind: AnniversaryKind::Love,
+                    error: None,
+                });
+            }),
+            ("每秒收入", true, Some("百宝袋显示"), |tb| {
+                tb.open_tool(ToolboxTool::Salary)
+            }),
+            ("薪资设置", true, Some("百宝袋显示"), |tb| {
+                tb.open_tool(ToolboxTool::Salary);
+                tb.salary_settings_open = true;
+            }),
+            ("敲木鱼", true, Some("百宝袋显示"), |tb| {
+                tb.open_tool(ToolboxTool::Muyu);
+                tb.muyu_auto_enabled = true;
+            }),
+        ];
+
+        let forbidden_hdr_pills = [
+            "挂胶囊",
+            "已挂胶囊",
+            "胶囊常驻",
+            "改薪",
+            "自动敲",
+            "停自动",
+            "复制",
+            "+ 新建",
+            "+ 添加",
+            "列表",
+            "扩展中心",
+        ];
+
+        for (expected_title, expect_back, expected_right_action, setup) in subpage_cases {
+            setup(&mut panel.toolbox_state);
+            let texts = collect_texts(&render_hdr(&mut panel, &mut daily, vec![]));
+            let (date_r, date_base) = texts
+                .iter()
+                .find_map(|(t, r, b)| (t == "12月1日 周二").then_some((*r, *b)))
+                .unwrap_or_else(|| panic!("「{expected_title}」顶栏日期不应被挤没: {texts:?}"));
+            let (time_r, time_base) = texts
+                .iter()
+                .find_map(|(t, r, b)| (t == "14:21").then_some((*r, *b)))
+                .unwrap_or_else(|| panic!("「{expected_title}」顶栏时钟不应被挤歪: {texts:?}"));
+
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, r, _)| t == expected_title && r.right() <= date_r.left()),
+                "Toolbox 顶栏左侧应渲染标题「{expected_title}」且不与日期重叠，实际 {texts:?}"
+            );
+            assert_eq!(
+                texts.iter().any(|(t, _, _)| t == "←"),
+                expect_back,
+                "Toolbox 子页「{expected_title}」左侧返回按钮状态不符"
+            );
+
+            let right_texts: Vec<&str> = texts
+                .iter()
+                .filter(|(_, r, _)| r.left() >= time_r.right())
+                .map(|(t, _, _)| t.as_str())
+                .collect();
+            match expected_right_action {
+                Some(action) => {
+                    assert_eq!(
+                        right_texts,
+                        vec![action],
+                        "Toolbox 子页「{expected_title}」顶栏右侧应仅展示单一动作「{action}」，实际 {right_texts:?}"
+                    );
+                }
+                None => {
+                    assert!(
+                        right_texts.is_empty(),
+                        "Toolbox 子页「{expected_title}」顶栏右侧不应渲染多余操作胶囊，实际 {right_texts:?}"
+                    );
+                }
+            }
+
+            for bad in forbidden_hdr_pills {
+                assert!(
+                    !texts.iter().any(|(t, _, _)| t == bad),
+                    "Toolbox 顶栏「{expected_title}」不得再挤占展示操作胶囊「{bad}」: {texts:?}"
+                );
+            }
+
+            assert!(
+                (date_r.left() - ref_date.left()).abs() < 0.5
+                    && (time_r.left() - ref_time.left()).abs() < 0.5
+                    && (date_base - ref_date_base).abs() < 0.05
+                    && (time_base - ref_time_base).abs() < 0.05,
+                "「{expected_title}」顶栏日期与时钟必须保持居中零偏移且基线一致: date={date_r:?}({date_base}) vs {ref_date:?}({ref_date_base}), time={time_r:?}({time_base}) vs {ref_time:?}({ref_time_base})"
+            );
+        }
+
+        // Verify clicking right-side contextual actions works end-to-end
+        let click_at = |panel: &mut PawPanelState, daily: &mut DailyState, pos: Pos2| {
+            for pressed in [true, false] {
+                let _ = render_hdr(
+                    panel,
+                    daily,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+
+        // 1. Launcher 「插件管理」 -> ManagePlugins
+        panel.toolbox_state.return_launcher();
+        let launcher_texts = collect_texts(&render_hdr(&mut panel, &mut daily, vec![]));
+        let pm_rect = launcher_texts
+            .iter()
+            .find(|(t, _, _)| t == "插件管理")
+            .expect("小工具首页应渲染「插件管理」")
+            .1;
+        click_at(&mut panel, &mut daily, pm_rect.center());
+        assert_eq!(
+            panel.toolbox_state.subview,
+            toolbox_tab::ToolboxSubview::ManagePlugins
+        );
+
+        // 2. Volume 「规则」 -> toggles volume_settings_open to true («完成»)
+        panel.toolbox_state.open_tool(ToolboxTool::Volume);
+        let vol_texts = collect_texts(&render_hdr(&mut panel, &mut daily, vec![]));
+        let rules_rect = vol_texts
+            .iter()
+            .find(|(t, _, _)| t == "规则")
+            .expect("应用音量页应渲染「规则」")
+            .1;
+        click_at(&mut panel, &mut daily, rules_rect.center());
+        assert!(panel.toolbox_state.volume_settings_open);
+
+        // 3. Salary 「百宝袋显示」 -> toggles is_pinned_in_capsule
+        panel.toolbox_state.open_tool(ToolboxTool::Salary);
+        assert!(panel
+            .toolbox_state
+            .is_pinned_in_capsule(ToolboxTool::Salary));
+        let sal_texts = collect_texts(&render_hdr(&mut panel, &mut daily, vec![]));
+        let pin_rect = sal_texts
+            .iter()
+            .find(|(t, _, _)| t == "百宝袋显示")
+            .expect("每秒收入页应渲染「百宝袋显示」")
+            .1;
+        click_at(&mut panel, &mut daily, pin_rect.center());
+        assert!(!panel
+            .toolbox_state
+            .is_pinned_in_capsule(ToolboxTool::Salary));
     }
 }

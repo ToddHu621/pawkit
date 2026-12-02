@@ -813,7 +813,7 @@ pub fn resolve_taskbar_docked_placement_in_band(
         .unwrap_or(mon.scale_factor_x100 as f32);
     let ppp = ppp_override
         .unwrap_or_else(|| (base_scale_x100 / 100.0).clamp(0.75, 4.0))
-        .clamp(0.5, 4.0);
+        .clamp(0.25, 4.0);
 
     let wa_w_pt = ((wa_right - wa_left).max(1) as f32) / ppp;
     let wa_h_pt = ((wa_bottom - wa_top).max(1) as f32) / ppp;

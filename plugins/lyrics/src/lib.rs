@@ -686,14 +686,14 @@ pub fn parse_lrc(raw: &str) -> LyricsDoc {
         });
     }
 
-    // 若存在正经演唱歌词行，剥离首尾的作词/作曲/编曲/制作人等演职员信息行，防止前奏显示「制作人：xxx」
+    // 若存在正经演唱歌词行，剥离首部空白占位与首尾演职员/乐队署名行，确保前奏期间干净显示「前奏」
     let has_real_sung = merged
         .iter()
         .any(|e| !e.line.text.trim().is_empty() && !is_credit(&e.line.text));
     if has_real_sung {
         while merged
             .first()
-            .is_some_and(|e| !e.line.text.trim().is_empty() && is_credit(&e.line.text))
+            .is_some_and(|e| e.line.text.trim().is_empty() || is_credit(&e.line.text))
         {
             merged.remove(0);
         }
@@ -827,8 +827,8 @@ fn is_credit(text: &str) -> bool {
     static CREDIT: OnceLock<Regex> = OnceLock::new();
     CREDIT
         .get_or_init(|| {
-            Regex::new(r"^\s*(?:作词|作曲|编曲|词|曲|演唱|原唱|制作人?|监制|统筹|企划|混音|母带|和声|吉他|贝斯|鼓|弦乐|录音|出品|发行|OP|SP|Lyrics?|Lyricist|Composer|Arranger|Producer)\s*[:：]")
-                .unwrap()
+            const ROLE: &str = r"(?:作词|作曲|词曲|编曲|改编编曲|原曲编曲|现场编曲|联合编曲|编曲设计|词曲改编|改编词|改编曲|中文词|译词|谱曲|词|曲|演唱(?:者)?|原唱(?:者)?|主唱|伴唱|配唱(?:制作人)?|和声(?:编写|设计)?|和音(?:编写|设计)?|合音|合唱(?:团)?|总?监制|执行监制|出品(?:人|方)?|发行(?:方|公司)?|(?:音乐|联合|人声|现场)?制作(?:人|总监|统筹)?|(?:音乐|音响|舞台|视觉|艺术|乐队)总监|(?:音乐|声音|音响|舞台|视觉|封面)设计|(?:音乐|乐队|制作|项目|宣传|舞台|艺人|企划)?统筹|企划|乐队(?:队长)?|现场乐队|键盘(?:\s*[1-9一二三])?|钢琴|合成器|(?:木|电|古典|主音|节奏)?吉他(?:\s*[1-9一二三])?|吉他编写|贝斯|低音提琴|架子鼓|鼓手?|打击乐|弦乐(?:编写|监制|团)?|(?:第一|第二)?小提琴|中提琴|大提琴|铜管|管乐|萨克斯|小号|长号|长笛|单簧管|双簧管|圆号|竖琴|口琴|手风琴|古筝|琵琶|二胡|竹?笛|笛子|箫|唢呐|电脑编程|编程|(?:现场|音乐|后期)?混音(?:师|工程师)?|母带(?:工程师|后期处理|后期|处理)?|(?:人声|音频)?编辑|录音(?:师|工程师|棚|室)?|(?:现场)?调音(?:师)?|音响工程(?:师)?|监听(?:调音)?(?:师)?|修音|版权(?:方|提供)?|(?:特别)?鸣谢|文案|推广|营销|(?i:OP|SP|PGM|Program(?:ming)?|A&R|FOH|Lyrics?|Lyricist|Composer|Arranger|Producer|Mix(?:ing)?(?:\s*Engineer)?|Master(?:ing)?(?:\s*Engineer)?|Record(?:ing)?(?:\s*Engineer)?|Music\s*Director))";
+            Regex::new(&format!(r"^\s*{ROLE}(?:\s*[/／&、]\s*{ROLE})*\s*[:：]")).unwrap()
         })
         .is_match(text)
 }
@@ -870,7 +870,7 @@ fn parse_ms_timed_lines(raw: &str) -> Option<LyricsDoc> {
     }
     while parsed
         .first()
-        .is_some_and(|(_, _, t, _)| !t.trim().is_empty() && is_credit(t))
+        .is_some_and(|(_, _, t, _)| t.trim().is_empty() || is_credit(t))
     {
         parsed.remove(0);
     }
@@ -4028,5 +4028,86 @@ mod tests {
         assert_eq!(read_text_bounded(&big, 256).map(|s| s.len()), Some(256));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_concert_band_credits_strip_cleanly_so_intro_precedes_first_vocal_line() {
+        let raw_lrc = concat!(
+            "[00:00.000] 作词 : 姚若龙\n",
+            "[00:01.000] 作曲 : 陈小霞\n",
+            "[00:02.000] 原唱 : 王艳薇\n",
+            "[00:03.000] 音乐总监 : 谷粟\n",
+            "[00:04.000] 音响总监 : 金少刚\n",
+            "[00:05.000] 舞台总监 : 某某\n",
+            "[00:06.000] 音乐设计 : 王凯\n",
+            "[00:07.000] 改编编曲 : 谷粟\n",
+            "[00:08.000] 音乐统筹 : 铭铭\n",
+            "[00:09.000] 乐队统筹 : 笑笑\n",
+            "[00:10.000] 键盘 : 达日丹\n",
+            "[00:11.000] 吉他 : 劳国贤\n",
+            "[00:12.000] 贝斯 : 韩阳\n",
+            "[00:13.000] 鼓 : 郝稷伦\n",
+            "[00:14.000] 打击乐 : 刘恒\n",
+            "[00:15.000] 和音 : 爱之音合音组\n",
+            "[00:16.000] 弦乐 : 国际首席爱乐乐团\n",
+            "[00:17.000] PGM : 杨阳\n",
+            "[00:18.000]\n",
+            "[00:24.800]说不出你哪里变了\n",
+            "[00:29.500]吉他轻轻弹着回忆\n",
+            "[00:34.200]鼓起勇气离开我的依赖\n",
+            "[00:38.600]男：再见旧时光\n",
+            "[04:45.000]现场混音/母带 : 林梦洋\n",
+        );
+        let doc = parse_lrc(raw_lrc);
+        assert!(doc.synced);
+        assert_eq!(doc.lines.len(), 4);
+        assert!((doc.lines[0].time_secs - 24.8).abs() < 0.01);
+        assert_eq!(doc.lines[0].text, "说不出你哪里变了");
+        assert_eq!(doc.lines[1].text, "吉他轻轻弹着回忆");
+        assert_eq!(doc.lines[2].text, "鼓起勇气离开我的依赖");
+        assert_eq!(doc.lines[3].text, "男：再见旧时光");
+
+        let intro_media = MediaSnapshot {
+            title: "离开我的依赖 (live)".into(),
+            artist: "王艳薇".into(),
+            source: "cloudmusic.exe".into(),
+            song_id: Some(3344662442),
+            playing: true,
+            playback_state: MediaPlaybackState::Playing,
+            position_secs: 12.0,
+            duration_secs: 293.813,
+            has_timeline: true,
+            ..Default::default()
+        };
+        let snap = LyricsSnapshot {
+            track_key: intro_media.track_key(),
+            title: intro_media.title.clone(),
+            artist: intro_media.artist.clone(),
+            sync_state: SyncState::Synced,
+            doc: Some(doc),
+            ..Default::default()
+        };
+        // 首句人声（24.8s）前 active_line_timing 为 None，上层音乐面板据此渲染「前奏」而非演职员或「间奏」
+        assert_eq!(snap.active_line_timing(&intro_media, None), None);
+        assert_eq!(snap.active_line_text(Some(&intro_media)), None);
+
+        let vocal_media = MediaSnapshot {
+            position_secs: 25.0,
+            ..intro_media
+        };
+        assert_eq!(
+            snap.active_line_text(Some(&vocal_media)),
+            Some("说不出你哪里变了")
+        );
+
+        let raw_yrc = concat!(
+            "[1000,1000](1000,600,0)音乐总监(1600,100,0) : (1700,300,0)谷粟\n",
+            "[2000,1000](2000,600,0)PGM(2600,100,0) : (2700,300,0)杨阳\n",
+            "[24800,3200](24800,800,0)说不出(25600,2400,0)你哪里变了\n",
+        );
+        let yrc_doc = parse_ms_timed_lines(raw_yrc).unwrap();
+        assert_eq!(yrc_doc.lines[0].text, "说不出你哪里变了");
+        assert!((yrc_doc.lines[0].time_secs - 24.8).abs() < 0.01);
+        assert_eq!(yrc_doc.index_at(12.0, 0), None);
     }
 }

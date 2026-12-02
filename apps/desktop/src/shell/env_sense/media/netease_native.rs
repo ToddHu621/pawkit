@@ -185,6 +185,7 @@ pub(super) struct Playback {
     at: u64,
     observed_at: u64,
     ready: bool,
+    anchored: bool,
 }
 
 impl Playback {
@@ -195,6 +196,27 @@ impl Playback {
             } else {
                 0.0
             };
+        if self.duration_secs > 0.0 {
+            p.min(self.duration_secs)
+        } else {
+            p
+        }
+    }
+
+    fn position_at_event(&self, at: u64, now: u64) -> f64 {
+        let elapsed_secs = if self.playing {
+            let wall_ms = now.saturating_sub(self.observed_at);
+            let delta_ms =
+                if self.at > 0 && at >= self.at && (at - self.at).abs_diff(wall_ms) <= 2_000 {
+                    at - self.at
+                } else {
+                    wall_ms
+                };
+            delta_ms as f64 / 1000.0
+        } else {
+            0.0
+        };
+        let p = self.position_secs + elapsed_secs;
         if self.duration_secs > 0.0 {
             p.min(self.duration_secs)
         } else {
@@ -233,13 +255,19 @@ impl Playback {
         else {
             return;
         };
-        if body.contains("\"exitApp\"") {
-            *self = Self::default();
-            return;
+        if let Some((_, app_body)) = body.split_once("【app】,") {
+            if app_body.contains("\"actionId\":\"exitApp\"") {
+                *self = Self::default();
+                return;
+            }
         }
         let Some((_, body)) = body.split_once("【playing】,") else {
             return;
         };
+        if body.trim_start().starts_with("\"exitApp\"") {
+            *self = Self::default();
+            return;
+        }
         let Some((event, args)) = body
             .trim()
             .strip_prefix('"')
@@ -277,6 +305,7 @@ impl Playback {
                     at,
                     observed_at: now,
                     ready: false,
+                    anchored: false,
                 };
             } else {
                 self.apply_meta(meta);
@@ -303,6 +332,7 @@ impl Playback {
             self.at = at;
             self.observed_at = now;
             self.ready = true;
+            self.anchored = true;
         } else if event.starts_with("native") && event.contains("load完成") {
             let Some(id) = serde_json::from_str::<serde_json::Value>(args)
                 .ok()
@@ -319,6 +349,7 @@ impl Playback {
             self.at = at;
             self.observed_at = now;
             self.ready = true;
+            self.anchored = true;
         } else if matches!(
             event,
             "setPlayingPosition" | "loadingSeek" | "native播放进度"
@@ -336,6 +367,7 @@ impl Playback {
             self.at = at;
             self.observed_at = now;
             self.ready = true;
+            self.anchored = true;
         } else if matches!(event, "resume" | "pause") {
             if let Some(sid) = args
                 .split(',')
@@ -355,7 +387,7 @@ impl Playback {
                 }
             }
             if self.song_id.is_some() {
-                self.position_secs = self.position(now);
+                self.position_secs = self.position_at_event(at, now);
                 self.playing = event == "resume";
                 self.at = at;
                 self.observed_at = now;
@@ -385,7 +417,7 @@ impl Playback {
                 }
             }
             if self.song_id.is_some() {
-                self.position_secs = self.position(now);
+                self.position_secs = self.position_at_event(at, now);
                 self.playing = status == 1;
                 self.at = at;
                 self.observed_at = now;
@@ -628,17 +660,31 @@ impl Reader {
             file.read_exact(&mut bytes).ok()?;
             self.offset = size;
             self.ingest(&bytes, now, initial_replay);
-            // 首次回放时若歌曲长时间暂停导致起播事件落在 4MB 之前，扩大至 16MB 补查一次
-            if initial_replay && self.playback.song_id.is_none() && start > 0 {
+            // 首次回放时若起播位置锚点或曲目元数据落在 4MB 之前（如长暂停后恢复播放），扩大至 16MB 补查一次
+            if initial_replay
+                && (!self.playback.anchored || self.playback.title.is_empty())
+                && start > 0
+            {
                 let wider_start = size.saturating_sub(MAX_REPLAY_READ);
                 if wider_start < start && file.seek(SeekFrom::Start(wider_start)).is_ok() {
                     let mut wide = vec![0; (size - wider_start) as usize];
                     if file.read_exact(&mut wide).is_ok() {
                         self.carry.clear();
                         self.skip_line = wider_start > 0;
+                        self.recent_tracks.clear();
                         self.playback = Playback::default();
                         self.ingest(&wide, now, true);
                     }
+                }
+            }
+            #[cfg(windows)]
+            if initial_replay && self.playback.ready && self.playback.at > 0 {
+                let cur_tick =
+                    unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+                let tick_age_ms = cur_tick.wrapping_sub(self.playback.at as u32) as u64;
+                let wall_age_ms = now.saturating_sub(self.playback.observed_at);
+                if tick_age_ms.abs_diff(wall_age_ms) <= 2_000 {
+                    self.playback.observed_at = now.saturating_sub(tick_age_ms);
                 }
             }
         }
@@ -893,9 +939,9 @@ mod tests {
         std::fs::write(queue_dir.join("playingList"), queue_json.to_string()).unwrap();
 
         let elog_path = root.join("cloudmusic.elog");
-        let raw = event_line(9, 1000, r#""native播放资源load完成",{"songId":"456"}"#)
-            + &event_line(9, 1100, r#""setPlayingPosition",42.5"#)
-            + &event_line(9, 1200, r#""native播放state",2"#);
+        let raw = event_line(9, 1, r#""native播放资源load完成",{"songId":"456"}"#)
+            + &event_line(9, 2, r#""setPlayingPosition",42.5"#)
+            + &event_line(9, 3, r#""native播放state",2"#);
         std::fs::write(&elog_path, encode(&raw)).unwrap();
 
         let mut reader = Reader::default();
@@ -914,6 +960,145 @@ mod tests {
             reader.playback.artwork_url,
             "https://p1.music.126.net/qingtian.jpg?param=128y128"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn popup_menu_exit_app_and_long_pause_replay_preserve_anchored_position_until_real_exit() {
+        use chrono::TimeZone;
+        use std::io::Write;
+
+        let root = std::env::temp_dir().join(format!(
+            "pawkit-netease-replay-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let elog_path = root.join("cloudmusic.elog");
+
+        let pid = 7788u32;
+        let t0_ms = chrono::Local
+            .with_ymd_and_hms(2026, 6, 15, 14, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        #[cfg(windows)]
+        let base_tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount() }
+            .wrapping_add(500_000_000) as u64;
+        #[cfg(not(windows))]
+        let base_tick = 1_000_000u64;
+
+        let track_json = serde_json::json!({
+            "track": {
+                "id": "3344662442",
+                "name": "离开我的依赖 (live)",
+                "artists": [{"name": "王艳薇"}],
+                "duration": 293813,
+                "album": {"name": "Live 现场", "picUrl": "https://p1.music.126.net/live.jpg"}
+            }
+        });
+        let head = format!(
+            "[{pid}:1:0615/140000:{t_meta}:INFO:app.cpp(1)] 【playing】,\"playOneTrackInPlayingList\",{track_json}\n\
+             [{pid}:1:0615/140000:{t_load}:INFO:app.cpp(1)] 【playing】,\"native播放资源load完成\",{{\"songId\":\"3344662442\"}}\n\
+             [{pid}:1:0615/140103:{t_menu1}:INFO:winhelper.cpp(249)] PopUpMenu:[{{\"text\":\"播放\",\"menu_id\":\"play\"}},{{\"text\":\"退出\",\"menu_id\":\"exitApp\"}}]\n\
+             [{pid}:1:0615/140104:{t_pause}:INFO:app.cpp(1)] 【playing】,\"pause\",\"3344662442_live\",\"3344662442\"\n",
+            t_meta = base_tick + 200,
+            t_load = base_tick + 250,
+            t_menu1 = base_tick + 63_500,
+            t_pause = base_tick + 64_500,
+        );
+
+        // 53 分钟暂停期间产生 >4MB 常规与托盘右键菜单日志，使起播锚点落在初始 4MB 窗口之外
+        let filler_line = encode(&format!(
+            "[{pid}:1:0615/143000:{t_fill}:INFO:winhelper.cpp(249)] PopUpMenu:[{{\"text\":\"打开主界面\",\"menu_id\":\"showMain\"}},{{\"text\":\"退出\",\"menu_id\":\"exitApp\"}}]\n",
+            t_fill = base_tick + 1_800_000,
+        ));
+        let filler_repeats = ((MAX_READ as usize) + 128 * 1024) / filler_line.len() + 1;
+
+        // 53 分钟后恢复播放 15.5s，并再次右键托盘触发 PopUpMenu exitApp
+        let resume_ms = t0_ms + (64 + 53 * 60) * 1000;
+        let tail = format!(
+            "[{pid}:1:0615/145404:{t_resume}:INFO:app.cpp(1)] 【playing】,\"resume\",\"3344662442_live\",\"3344662442\"\n\
+             [{pid}:1:0615/145412:{t_menu2}:INFO:winhelper.cpp(249)] PopUpMenu:[{{\"text\":\"退出\",\"menu_id\":\"exitApp\"}}]\n",
+            t_resume = base_tick + 3_244_500,
+            t_menu2 = base_tick + 3_252_500,
+        );
+
+        {
+            let mut f = std::fs::File::create(&elog_path).unwrap();
+            f.write_all(&encode(&head)).unwrap();
+            let block = filler_line.repeat(64);
+            for _ in 0..(filler_repeats / 64 + 1) {
+                f.write_all(&block).unwrap();
+            }
+            f.write_all(&encode(&tail)).unwrap();
+        }
+
+        let now = resume_ms + 15_500;
+        let mut reader = Reader::default();
+        let snap = reader
+            .read_path(&elog_path, Some(pid), now)
+            .expect("托盘右键菜单日志绝不应抹空回放状态");
+        assert_eq!(snap.song_id, Some(3344662442));
+        assert_eq!(snap.title, "离开我的依赖 (live)");
+        assert!((snap.duration_secs - 293.813).abs() < 0.001);
+        assert!(snap.playing);
+        assert!(
+            (79.5..=81.0).contains(&snap.position_secs),
+            "expected ~79.75s after 64.25s + 53m pause + 15.5s, got {}s",
+            snap.position_secs
+        );
+
+        // 增量回读期间再次右键托盘，播放进度依旧连续保持
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&elog_path)
+                .unwrap();
+            let live_menu = format!(
+                "[{pid}:1:0615/145420:{t_menu3}:INFO:winhelper.cpp(249)] PopUpMenu:[{{\"text\":\"退出\",\"menu_id\":\"exitApp\"}}]\n",
+                t_menu3 = base_tick + 3_260_500,
+            );
+            f.write_all(&encode(&live_menu)).unwrap();
+        }
+        let snap_after_menu = reader
+            .read_path(&elog_path, Some(pid), now + 500)
+            .expect("实时托盘右键菜单不应清空正在播放的歌曲");
+        assert_eq!(snap_after_menu.song_id, Some(3344662442));
+        assert!((80.0..=81.5).contains(&snap_after_menu.position_secs));
+
+        // 真正的客户端退出事件【app】,{"actionId":"exitApp"} 必须清空 Playback
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&elog_path)
+                .unwrap();
+            let real_exit = format!(
+                "[{pid}:1:0615/145421:{t_exit}:INFO:app.cpp(88)] 【app】,{{\"actionId\":\"exitApp\"}}\n",
+                t_exit = base_tick + 3_261_500,
+            );
+            f.write_all(&encode(&real_exit)).unwrap();
+        }
+        assert!(reader.read_path(&elog_path, Some(pid), now + 1_500).is_none());
+        assert!(reader.playback.song_id.is_none());
+
+        // 【playing】,"exitApp" 同样应清空 Playback
+        let mut pb = Playback::default();
+        pb.line(
+            &format!("[{pid}:1:0615/150000:100:INFO:app.cpp(1)] 【playing】,\"native播放资源load完成\",{{\"songId\":\"3344662442\"}}"),
+            pid,
+            1_000,
+        );
+        assert!(pb.snapshot(1_500).is_some());
+        pb.line(
+            &format!("[{pid}:1:0615/150001:200:INFO:app.cpp(1)] 【playing】,\"exitApp\""),
+            pid,
+            2_000,
+        );
+        assert!(pb.snapshot(2_000).is_none());
+        assert!(pb.song_id.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

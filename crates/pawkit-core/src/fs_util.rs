@@ -149,11 +149,21 @@ pub fn claude_projects_dir() -> Option<PathBuf> {
     resolve_claude_projects_dir_from(env_val.as_deref(), home_dir.as_deref())
 }
 
-/// 解析 `HH:MM` 格式为当天分钟偏移（`0..=1439`）。
+/// 解析 `HH:MM` 格式为当天分钟偏移（`0..=1439`），兼容全角冒号 `：` 并拒绝多余分段。
 pub fn parse_hhmm(s: &str) -> Option<u16> {
-    let mut parts = s.trim().split(':');
-    let h: u16 = parts.next()?.parse().ok()?;
-    let m: u16 = parts.next()?.parse().ok()?;
+    let mut parts = s.trim().split([':', '：']);
+    let h_raw = parts.next()?;
+    let m_raw = parts.next()?;
+    if parts.next().is_some()
+        || h_raw.is_empty()
+        || m_raw.is_empty()
+        || !h_raw.bytes().all(|b| b.is_ascii_digit())
+        || !m_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let h: u16 = h_raw.parse().ok()?;
+    let m: u16 = m_raw.parse().ok()?;
     if h < 24 && m < 60 {
         Some(h * 60 + m)
     } else {
@@ -168,10 +178,18 @@ mod tests {
     #[test]
     fn parse_hhmm_accepts_valid_and_rejects_out_of_range() {
         assert_eq!(parse_hhmm("00:00"), Some(0));
+        assert_eq!(parse_hhmm("9:00"), Some(540));
+        assert_eq!(parse_hhmm("9:5"), Some(545));
         assert_eq!(parse_hhmm("09:30"), Some(570));
+        assert_eq!(parse_hhmm("09：30"), Some(570));
         assert_eq!(parse_hhmm(" 23:59 "), Some(1439));
         assert_eq!(parse_hhmm("12:05"), Some(725));
 
+        assert_eq!(parse_hhmm("09:30:extra"), None);
+        assert_eq!(parse_hhmm("09:30:00"), None);
+        assert_eq!(parse_hhmm("09：30：00"), None);
+        assert_eq!(parse_hhmm("09:30:"), None);
+        assert_eq!(parse_hhmm("+09:30"), None);
         assert_eq!(parse_hhmm("24:00"), None);
         assert_eq!(parse_hhmm("12:60"), None);
         assert_eq!(parse_hhmm("-1:10"), None);

@@ -54,6 +54,17 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
+#[inline]
+pub(super) fn safe_clamp_f32(val: f32, lo: f32, hi: f32) -> f32 {
+    let lo = if lo.is_finite() { lo } else { 0.0 };
+    let hi = if hi.is_finite() { hi.max(lo) } else { lo };
+    if val.is_finite() {
+        val.clamp(lo, hi)
+    } else {
+        lo
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveDrawer {
     Bed,
@@ -66,6 +77,7 @@ pub enum BubbleAction {
     DrinkWater,
     DoStretch,
     MarkCareTask(String),
+    CompleteTodo(String),
     OpenDrawer(ActiveDrawer),
     OpenMessenger(Option<UnreadItem>),
     OpenCalendar(crate::assist::calendar::MeetingProvider),
@@ -107,6 +119,7 @@ pub enum BubbleKind {
     Care,
     Weather,
     Calendar,
+    Todo,
     OffWork,
     AiSession,
     Companion,
@@ -136,6 +149,7 @@ impl BubbleKind {
             Self::Care => (CORAL_WARN, CORAL_LIGHT, "养宠管家"),
             Self::Weather => (SAPPHIRE, SAPPHIRE_LIGHT, "天气关怀"),
             Self::Calendar => (SAPPHIRE, SAPPHIRE_LIGHT, "日程提醒"),
+            Self::Todo => (SAGE, SAGE_LIGHT, "待办提醒"),
             Self::OffWork => (SAGE, SAGE_LIGHT, "下班守护"),
             Self::AiSession => (SAGE, SAGE_LIGHT, "AI 会话"),
             Self::Companion => (CARAMEL, CARAMEL_LIGHT, "进宝陪伴"),
@@ -157,7 +171,7 @@ impl SpeechBubble {
     pub fn pending_kind(&self) -> Option<BubbleKind> {
         let kind = self.visual_kind();
         match kind {
-            BubbleKind::Hydration | BubbleKind::Sedentary | BubbleKind::Care
+            BubbleKind::Hydration | BubbleKind::Sedentary | BubbleKind::Care | BubbleKind::Todo
                 if self.action.is_none() =>
             {
                 None
@@ -187,6 +201,9 @@ impl SpeechBubble {
         }
         if matches!(self.action, Some(BubbleAction::OpenCalendar(_))) {
             return BubbleKind::Calendar;
+        }
+        if matches!(self.action, Some(BubbleAction::CompleteTodo(_))) {
+            return BubbleKind::Todo;
         }
         if matches!(
             self.action,
@@ -292,6 +309,7 @@ pub enum StageCommand {
     StopFocus,
     DrinkWater,
     MarkCareDone(String),
+    CompleteTodo(String),
     ResetFoodBag,
     ToggleCompactMode,
     SetPetDisplayMode(PetDisplayMode),
@@ -442,6 +460,8 @@ pub enum StageCommand {
     RefreshAiSessions,
     CopyAiSessionId(String),
     SendTestAiReminder,
+    UpdateToolboxConfig(Box<crate::config::ToolboxConfig>),
+    AudioMixer(crate::assist::audio_mixer::AudioMixerCommand),
 }
 
 pub struct StageRenderer {
@@ -769,8 +789,9 @@ impl StageRenderer {
         let Some((left, top, right, bottom)) = stage.current_mask.opaque_bounds_uv() else {
             return Some(viewport);
         };
-        let x = stage.behavior.x as f32 - 160.0 + if compact { COMPACT_X_OFFSET } else { 0.0 };
-        let y = stage.behavior.y as f32 - 300.0 + STAGE_Y_OFFSET;
+        let [display_x, display_y] = stage.display_position();
+        let x = display_x as f32 - 160.0 + if compact { COMPACT_X_OFFSET } else { 0.0 };
+        let y = display_y as f32 - 300.0 + STAGE_Y_OFFSET;
         let bounds = Rect::from_min_max(
             Pos2::new(x + left * 320.0, y + top * 320.0),
             Pos2::new(x + right * 320.0, y + bottom * 320.0),
@@ -982,14 +1003,15 @@ impl StageRenderer {
             None
         };
 
+        let [display_x, display_y] = stage.display_position();
         let cat_rect = Rect::from_min_size(
             Pos2::new(
-                stage.behavior.x as f32 - 160.0 + ox,
-                stage.behavior.y as f32 - 300.0 + oy,
+                display_x as f32 - 160.0 + ox,
+                display_y as f32 - 300.0 + oy,
             ),
             Vec2::new(320.0, 320.0),
         );
-        let cat_win_x = stage.behavior.x as f32 + ox;
+        let cat_win_x = display_x as f32 + ox;
         let is_water_bubble = bubble
             .as_ref()
             .is_some_and(|b| matches!(b.action, Some(BubbleAction::DrinkWater)));
@@ -1384,6 +1406,7 @@ impl StageRenderer {
             visual_extra_rects_px: Vec::new(),
             cat_rect_px: rect_to_px(hit_cat_rect, ppp),
             cat_mask: hit_cat_mask,
+            caption_buttons_px: None,
             props: prop_hits,
             glass_blur_pieces: take_glass_blur_pieces(ctx),
             morphing: false,

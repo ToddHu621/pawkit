@@ -167,8 +167,8 @@ fn ai_sessions_v2_ui_independent_mode_14_tabs_178pt_height_and_jump_routing() {
     use pawkit::ui::theme::install_fonts_and_theme;
     use std::sync::Arc;
 
-    // 1. 架构零膨胀硬不变量
-    assert_eq!(PawTab::ALL.len(), 14, "AI 会话合并入 AI 页签，严禁膨胀 Dock 数量");
+    // 1. 架构零膨胀硬不变量（AI 会话并入 AI 页签；百宝袋小工具箱收纳 4 款轻工具，共 15 项）
+    assert_eq!(PawTab::ALL.len(), 15, "AI 会话合并入 AI 页签，不得额外膨胀 Dock 数量");
 
     let now = chrono::Local
         .with_ymd_and_hms(2026, 11, 29, 10, 15, 0)
@@ -221,6 +221,8 @@ fn ai_sessions_v2_ui_independent_mode_14_tabs_178pt_height_and_jump_routing() {
         unknown_origin_count: 0,
         codex_root_present: true,
         claude_root_present: false,
+        any_root_present: true,
+        detected_providers: vec![AgentProvider::Codex],
         last_scan_ts: Some(now.timestamp()),
         last_error: None,
         generation: 1,
@@ -444,4 +446,649 @@ fn ai_sessions_v2_security_allowlist_and_msix_foreground_suppression() {
     assert!(is_codex_desktop_process_path(r"C:\Users\dev\Codex.exe"));
     assert!(!is_codex_desktop_process_path(r"C:\Program Files\Google\Chrome\chrome.exe"));
     assert!(!is_codex_desktop_process_path(r"C:\Program Files\Pawkit\pawkit.exe"));
+}
+
+#[test]
+fn ai_sessions_v2_multi_platform_render_smart_merge_and_capsule_cap() {
+    use chrono::TimeZone;
+    use pawkit::assist::ai_quota::{AiAccount, AiProvider};
+    use pawkit::assist::ai_sessions::{
+        AgentProvider, AgentSession, AgentSessionSnapshot, PhaseSource, SessionKey, SessionOrigin,
+        SessionPhase,
+    };
+    use pawkit::assist::safe_clipboard::SafeClipboardService;
+    use pawkit::care::{Pomodoro, WeatherPairSnapshot};
+    use pawkit::config::{DailyState, DesktopSkinPreset, PawAnchorMode, PawTab, Settings};
+    use pawkit::shell::ai_session_jump::{build_allowed_session_uri, is_provider_process_path};
+    use pawkit::shell::native_stage::{resolve_top_paw_canvas, MonitorWorkArea};
+    use pawkit::ui::paw_panel::{PawPanelState, TopFixedPawInput};
+    use pawkit::ui::stage_view::StageCommand;
+    use pawkit::ui::theme::install_fonts_and_theme;
+    use std::sync::Arc;
+
+    // 1. 严格守住 URI 白名单仅限 Codex，同时多平台前台进程识别覆盖主流客户端
+    assert!(build_allowed_session_uri("antigravity", "agy-1").is_none());
+    assert!(build_allowed_session_uri("work_buddy", "wb-1").is_none());
+    assert!(build_allowed_session_uri("kiro", "kiro-1").is_none());
+    assert!(build_allowed_session_uri("trae", "trae-1").is_none());
+    assert!(is_provider_process_path("antigravity", r"C:\Apps\Antigravity.exe"));
+    assert!(is_provider_process_path("work_buddy", r"C:\Apps\WorkBuddy.exe"));
+    assert!(is_provider_process_path("kiro", r"C:\Apps\Kiro.exe"));
+    assert!(is_provider_process_path("trae", r"C:\Apps\Trae.exe"));
+
+    let now = chrono::Local
+        .with_ymd_and_hms(2026, 11, 29, 14, 30, 0)
+        .single()
+        .unwrap();
+    let ts = now.timestamp();
+    let weather = WeatherPairSnapshot::default();
+    let clip_svc = SafeClipboardService::start(false, || {});
+    let mut daily = DailyState::default();
+
+    let mk = |provider: AgentProvider, id: &str, title: &str, phase: SessionPhase| AgentSession {
+        key: SessionKey::new(provider, id),
+        origin: SessionOrigin::Desktop,
+        title: title.to_owned(),
+        cwd: Some(r"D:\work\pawkit".into()),
+        project_name: "pawkit".into(),
+        phase,
+        phase_source: PhaseSource::Rollout,
+        blocked_reason: (phase == SessionPhase::Blocked).then(|| "等待命令审批".into()),
+        active_turn_id: None,
+        started_at_ts: ts - 120,
+        updated_at_ts: ts - 5,
+        can_jump: false,
+        is_stale_running: false,
+    };
+
+    // 仅非 Codex/Claude 四大主流平台在线，codex_root_present & claude_root_present 均为 false
+    let multi_snap = Arc::new(AgentSessionSnapshot {
+        enabled: true,
+        sessions: vec![
+            mk(AgentProvider::WorkBuddy, "wb-sess-1", "WorkBuddy 审批任务", SessionPhase::Blocked),
+            mk(AgentProvider::Antigravity, "agy-sess-1", "Antigravity 多代理编排", SessionPhase::Running),
+            mk(AgentProvider::Trae, "trae-sess-1", "Trae 前端重构", SessionPhase::Running),
+            mk(AgentProvider::Kiro, "kiro-sess-1", "Kiro 规范校验完成", SessionPhase::Completed),
+        ],
+        active_count: 2,
+        blocked_count: 1,
+        completed_recent_count: 1,
+        filtered_subagent_count: 0,
+        unknown_origin_count: 0,
+        codex_root_present: false,
+        claude_root_present: false,
+        any_root_present: true,
+        detected_providers: vec![
+            AgentProvider::Antigravity,
+            AgentProvider::WorkBuddy,
+            AgentProvider::Kiro,
+            AgentProvider::Trae,
+        ],
+        last_scan_ts: Some(ts),
+        last_error: None,
+        generation: 1,
+    });
+
+    let placement = resolve_top_paw_canvas(
+        0.5,
+        None,
+        &[MonitorWorkArea {
+            index: 0,
+            work_area: (0, 0, 1920, 1040),
+            scale_factor_x100: 100,
+            primary: true,
+        }],
+    );
+    let bounds = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(placement.win_w_pt, placement.win_h_pt),
+    );
+
+    // 2. 展开态 AI 会话页：四平台会话均正常渲染、支持点击聚焦回跳且严格守住 178pt 高度
+    let ctx = egui::Context::default();
+    install_fonts_and_theme(&ctx);
+    let mut settings = Settings::default();
+    settings.stage_scale = 1.0;
+    settings.desktop_skin = DesktopSkinPreset::WarmPorcelain;
+    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
+    settings.paw_enabled_tabs = PawTab::ALL.to_vec();
+    settings.paw_reduce_motion = true;
+    settings.ai_quota.enabled = false;
+    settings.ai_sessions.enabled = true;
+    settings.ai_sessions.show_capsule_indicator = true;
+
+    let mut panel = PawPanelState::default();
+    panel.top_capsule_morph_t = Some(1.0);
+    panel.set_ai_sessions_snapshot(Some(Arc::clone(&multi_snap)));
+    panel.open_with_tab(Some(PawTab::AiQuota), PawTab::AiQuota);
+
+    let mut panel_rect = egui::Rect::NOTHING;
+    let mut last_out = None;
+    for _ in 0..4 {
+        last_out = Some(ctx.run(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                ..Default::default()
+            },
+            |ctx| {
+                let out = panel.render_top_fixed(
+                    ctx,
+                    TopFixedPawInput {
+                        now,
+                        settings: &settings,
+                        daily: &mut daily,
+                        pomo: Pomodoro::Idle,
+                        sedentary_secs: 0.0,
+                        weather: &weather,
+                        clip_svc: &clip_svc,
+                        recent_otps: &[],
+                        media: None,
+                        lyrics: None,
+                        calendar: None,
+                        unreads: &[],
+                        active_bubble_kind: None,
+                        gesture_owns_click: false,
+                        is_top_fixed_mode: true,
+                        top_presents: false,
+                        placement,
+                        cursor_in_window: None,
+                        pointer_pressed: false,
+                        pointer_down: false,
+                        dt_anim: 0.016,
+                        life_time: 1.0,
+                    },
+                );
+                panel_rect = out.interactive_rects[0];
+            },
+        ));
+    }
+    assert!(
+        (panel_rect.height() - 182.0).abs() <= 0.6,
+        "多平台 AI 会话展开态必须严守 178pt 统一高度（含 ±2pt 命中区 = 182pt），实测 {:.2}pt",
+        panel_rect.height()
+    );
+    let expanded_full = last_out.unwrap();
+    let mut flat = Vec::new();
+    for cs in &expanded_full.shapes {
+        flatten_shapes(&cs.shape, &mut flat);
+    }
+    let texts: Vec<String> = flat
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !texts.iter().any(|t| t.contains("未检测到本机 AI 会话目录")),
+        "仅 Antigravity/WorkBuddy/Kiro/Trae 在线时不得误报未检测到目录: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("WorkBuddy"))
+            && texts.iter().any(|t| t.contains("Antigravity")),
+        "应渲染多平台会话标题: {texts:?}"
+    );
+
+    // 验证点击第一行 WorkBuddy 的「回到会话」发出对应 OpenAiSession 指令
+    let jump_pt = flat
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == "回到会话" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .expect("支持窗口聚焦的平台应渲染「回到会话」按钮");
+    let mut emitted = Vec::new();
+    for pressed in [true, false] {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                events: vec![
+                    egui::Event::PointerMoved(jump_pt),
+                    egui::Event::PointerButton {
+                        pos: jump_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let out = panel.render_top_fixed(
+                    ctx,
+                    TopFixedPawInput {
+                        now,
+                        settings: &settings,
+                        daily: &mut daily,
+                        pomo: Pomodoro::Idle,
+                        sedentary_secs: 0.0,
+                        weather: &weather,
+                        clip_svc: &clip_svc,
+                        recent_otps: &[],
+                        media: None,
+                        lyrics: None,
+                        calendar: None,
+                        unreads: &[],
+                        active_bubble_kind: None,
+                        gesture_owns_click: false,
+                        is_top_fixed_mode: true,
+                        top_presents: false,
+                        placement,
+                        cursor_in_window: Some(jump_pt),
+                        pointer_pressed: pressed,
+                        pointer_down: pressed,
+                        dt_anim: 0.016,
+                        life_time: 1.0,
+                    },
+                );
+                emitted.extend(out.commands);
+            },
+        );
+    }
+    assert!(
+        emitted.iter().any(|c| matches!(
+            c,
+            StageCommand::OpenAiSession { provider, thread_id }
+                if provider == "work_buddy" && thread_id == "wb-sess-1"
+        )),
+        "点击 WorkBuddy 会话「回到会话」应发出 OpenAiSession: {emitted:?}"
+    );
+
+    // 3. 收起态顶部胶囊：无额度环时 4 平台严守 2 枚可见微标上限并显示 "+2" 溢出标
+    let mut cap_panel = PawPanelState::default();
+    cap_panel.top_capsule_morph_t = Some(1.0);
+    cap_panel.set_ai_sessions_snapshot(Some(Arc::clone(&multi_snap)));
+    let mut cap_out = None;
+    for _ in 0..4 {
+        cap_out = Some(ctx.run(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = cap_panel.render_top_fixed(
+                    ctx,
+                    TopFixedPawInput {
+                        now,
+                        settings: &settings,
+                        daily: &mut daily,
+                        pomo: Pomodoro::Idle,
+                        sedentary_secs: 0.0,
+                        weather: &weather,
+                        clip_svc: &clip_svc,
+                        recent_otps: &[],
+                        media: None,
+                        lyrics: None,
+                        calendar: None,
+                        unreads: &[],
+                        active_bubble_kind: None,
+                        gesture_owns_click: false,
+                        is_top_fixed_mode: true,
+                        top_presents: false,
+                        placement,
+                        cursor_in_window: None,
+                        pointer_pressed: false,
+                        pointer_down: false,
+                        dt_anim: 0.016,
+                        life_time: 1.0,
+                    },
+                );
+            },
+        ));
+    }
+    let cap_full = cap_out.unwrap();
+    let mut cap_flat = Vec::new();
+    for cs in &cap_full.shapes {
+        flatten_shapes(&cs.shape, &mut cap_flat);
+    }
+    let cap_texts: Vec<String> = cap_flat
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        cap_texts.iter().any(|t| t == "+2"),
+        "4 个独立平台并发时顶部胶囊应严守 2 枚可见微标并展示 +2 溢出角标，实际: {cap_texts:?}"
+    );
+
+    // 3b. 点击 "+2" 溢出角标：打开 AI 会话页并重置为「全部」（ai_session_provider_filter == None）
+    let plus2_pt = cap_flat
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == "+2" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("+2 overflow badge rect");
+    cap_panel.ai_session_provider_filter = Some(AgentProvider::Codex);
+    for pressed in [true, false] {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                events: vec![
+                    egui::Event::PointerMoved(plus2_pt),
+                    egui::Event::PointerButton {
+                        pos: plus2_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = cap_panel.render_top_fixed(
+                    ctx,
+                    TopFixedPawInput {
+                        now,
+                        settings: &settings,
+                        daily: &mut daily,
+                        pomo: Pomodoro::Idle,
+                        sedentary_secs: 0.0,
+                        weather: &weather,
+                        clip_svc: &clip_svc,
+                        recent_otps: &[],
+                        media: None,
+                        lyrics: None,
+                        calendar: None,
+                        unreads: &[],
+                        active_bubble_kind: None,
+                        gesture_owns_click: false,
+                        is_top_fixed_mode: true,
+                        top_presents: false,
+                        placement,
+                        cursor_in_window: Some(plus2_pt),
+                        pointer_pressed: pressed,
+                        pointer_down: pressed,
+                        dt_anim: 0.016,
+                        life_time: 1.0,
+                    },
+                );
+            },
+        );
+    }
+    assert!(cap_panel.open);
+    assert_eq!(cap_panel.active_tab, PawTab::AiQuota);
+    assert_eq!(cap_panel.ai_subtab, pawkit::ui::paw_panel::AiSubTab::Sessions);
+    assert_eq!(
+        cap_panel.ai_session_provider_filter,
+        None,
+        "点击 +2 溢出角标应进入「全部」会话视图"
+    );
+    cap_panel.close();
+
+    // 4. 同品牌智能合一：开启 Antigravity + WorkBuddy + Kiro 额度环后，3 品牌全部合一到额度环，右侧仅余 Trae ("T")，无 "+2"
+    settings.ai_quota.enabled = true;
+    settings.capsule_show_ai_quota = true;
+    settings.ai_quota.accounts = vec![
+        AiAccount {
+            id: "acc-agy".into(),
+            provider: AiProvider::Antigravity,
+            alias: "Antigravity".into(),
+            ..AiAccount::default()
+        },
+        AiAccount {
+            id: "acc-wb".into(),
+            provider: AiProvider::WorkBuddy,
+            alias: "WorkBuddy".into(),
+            ..AiAccount::default()
+        },
+        AiAccount {
+            id: "acc-kiro".into(),
+            provider: AiProvider::Kiro,
+            alias: "Kiro".into(),
+            ..AiAccount::default()
+        },
+    ];
+    let mut merged_out = None;
+    for _ in 0..4 {
+        merged_out = Some(ctx.run(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = cap_panel.render_top_fixed(
+                    ctx,
+                    TopFixedPawInput {
+                        now,
+                        settings: &settings,
+                        daily: &mut daily,
+                        pomo: Pomodoro::Idle,
+                        sedentary_secs: 0.0,
+                        weather: &weather,
+                        clip_svc: &clip_svc,
+                        recent_otps: &[],
+                        media: None,
+                        lyrics: None,
+                        calendar: None,
+                        unreads: &[],
+                        active_bubble_kind: None,
+                        gesture_owns_click: false,
+                        is_top_fixed_mode: true,
+                        top_presents: false,
+                        placement,
+                        cursor_in_window: None,
+                        pointer_pressed: false,
+                        pointer_down: false,
+                        dt_anim: 0.016,
+                        life_time: 1.0,
+                    },
+                );
+            },
+        ));
+    }
+    let merged_full = merged_out.unwrap();
+    let mut merged_flat = Vec::new();
+    for cs in &merged_full.shapes {
+        flatten_shapes(&cs.shape, &mut merged_flat);
+    }
+    let merged_texts: Vec<String> = merged_flat
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !merged_texts.iter().any(|t| t == "+2" || t == "+1"),
+        "Antigravity/WorkBuddy/Kiro 合一到额度环后不应再出现溢出标: {merged_texts:?}"
+    );
+    assert!(
+        merged_texts.iter().any(|t| t == "T"),
+        "未配置额度环的 Trae 应以独立品牌字母微章 T 呈现: {merged_texts:?}"
+    );
+
+    // 5. 点击独立 Trae 品牌微章 -> 打开 AI 会话页并精准定位至 AgentProvider::Trae；
+    //    点击已合一的 Antigravity / WorkBuddy 额度圆环 -> 打开 AI 会话页并分别筛选对应品牌。
+    let trae_pt = merged_flat
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == "T" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("Trae T badge center");
+    let click_capsule_at = |cap_panel: &mut PawPanelState,
+                            daily: &mut DailyState,
+                            pt: egui::Pos2| {
+        cap_panel.close();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(bounds),
+                ..Default::default()
+            },
+            |ctx| {
+                let _ = cap_panel.render_top_fixed(
+                    ctx,
+                    TopFixedPawInput {
+                        now,
+                        settings: &settings,
+                        daily,
+                        pomo: Pomodoro::Idle,
+                        sedentary_secs: 0.0,
+                        weather: &weather,
+                        clip_svc: &clip_svc,
+                        recent_otps: &[],
+                        media: None,
+                        lyrics: None,
+                        calendar: None,
+                        unreads: &[],
+                        active_bubble_kind: None,
+                        gesture_owns_click: false,
+                        is_top_fixed_mode: true,
+                        top_presents: false,
+                        placement,
+                        cursor_in_window: None,
+                        pointer_pressed: false,
+                        pointer_down: false,
+                        dt_anim: 0.016,
+                        life_time: 1.0,
+                    },
+                );
+            },
+        );
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    events: vec![
+                        egui::Event::PointerMoved(pt),
+                        egui::Event::PointerButton {
+                            pos: pt,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = cap_panel.render_top_fixed(
+                        ctx,
+                        TopFixedPawInput {
+                            now,
+                            settings: &settings,
+                            daily,
+                            pomo: Pomodoro::Idle,
+                            sedentary_secs: 0.0,
+                            weather: &weather,
+                            clip_svc: &clip_svc,
+                            recent_otps: &[],
+                            media: None,
+                            lyrics: None,
+                            calendar: None,
+                            unreads: &[],
+                            active_bubble_kind: None,
+                            gesture_owns_click: false,
+                            is_top_fixed_mode: true,
+                            top_presents: false,
+                            placement,
+                            cursor_in_window: Some(pt),
+                            pointer_pressed: pressed,
+                            pointer_down: pressed,
+                            dt_anim: 0.016,
+                            life_time: 1.0,
+                        },
+                    );
+                },
+            );
+        }
+    };
+
+    click_capsule_at(&mut cap_panel, &mut daily, trae_pt);
+    assert!(cap_panel.open);
+    assert_eq!(cap_panel.active_tab, PawTab::AiQuota);
+    assert_eq!(cap_panel.ai_subtab, pawkit::ui::paw_panel::AiSubTab::Sessions);
+    assert_eq!(
+        cap_panel.ai_session_provider_filter,
+        Some(AgentProvider::Trae),
+        "点击独立 Trae 品牌药丸应将 AI 会话筛选锁定到 Trae"
+    );
+
+    // 采集折叠胶囊矩形以定位左侧已合一的 Antigravity / WorkBuddy 额度圆环（时钟默认在首槽，随后依次为 acc-agy、acc-wb）
+    cap_panel.close();
+    let mut cap_interactive = egui::Rect::NOTHING;
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(bounds),
+            ..Default::default()
+        },
+        |ctx| {
+            let out = cap_panel.render_top_fixed(
+                ctx,
+                TopFixedPawInput {
+                    now,
+                    settings: &settings,
+                    daily: &mut daily,
+                    pomo: Pomodoro::Idle,
+                    sedentary_secs: 0.0,
+                    weather: &weather,
+                    clip_svc: &clip_svc,
+                    recent_otps: &[],
+                    media: None,
+                    lyrics: None,
+                    calendar: None,
+                    unreads: &[],
+                    active_bubble_kind: None,
+                    gesture_owns_click: false,
+                    is_top_fixed_mode: true,
+                    top_presents: false,
+                    placement,
+                    cursor_in_window: None,
+                    pointer_pressed: false,
+                    pointer_down: false,
+                    dt_anim: 0.016,
+                    life_time: 1.0,
+                },
+            );
+            cap_interactive = out.interactive_rects[0];
+        },
+    );
+    // 收集胶囊内容区内（排除最左侧猫爪百宝袋球）半径约 10.6pt 的合一光环圆心（按 X 升序依次对应 Antigravity、WorkBuddy、Kiro）
+    let mut aura_centers: Vec<egui::Pos2> = merged_flat
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Circle(c)
+                if (c.radius - 10.6).abs() < 1.0
+                    && cap_interactive.contains(c.center)
+                    && c.center.x > cap_interactive.left() + 42.0 =>
+            {
+                Some(c.center)
+            }
+            _ => None,
+        })
+        .collect();
+    aura_centers.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+    aura_centers.dedup_by(|a, b| (*a - *b).length() < 4.0);
+    assert!(
+        aura_centers.len() >= 2,
+        "应检测到合一在额度环上的 Antigravity 与 WorkBuddy 环心，实测: {aura_centers:?}"
+    );
+
+    click_capsule_at(&mut cap_panel, &mut daily, aura_centers[0]);
+    assert!(cap_panel.open);
+    assert_eq!(cap_panel.active_tab, PawTab::AiQuota);
+    assert_eq!(cap_panel.ai_subtab, pawkit::ui::paw_panel::AiSubTab::Sessions);
+    assert_eq!(
+        cap_panel.ai_session_provider_filter,
+        Some(AgentProvider::Antigravity),
+        "点击合一的 Antigravity 额度环应直接筛选 Antigravity 会话"
+    );
+
+    click_capsule_at(&mut cap_panel, &mut daily, aura_centers[1]);
+    assert!(cap_panel.open);
+    assert_eq!(cap_panel.active_tab, PawTab::AiQuota);
+    assert_eq!(cap_panel.ai_subtab, pawkit::ui::paw_panel::AiSubTab::Sessions);
+    assert_eq!(
+        cap_panel.ai_session_provider_filter,
+        Some(AgentProvider::WorkBuddy),
+        "点击合一的 WorkBuddy 额度环应直接筛选 WorkBuddy 会话"
+    );
 }

@@ -96,7 +96,7 @@ impl DesktopPawLayout {
 }
 
 /// 按与 `resolve_desktop_placement_with_extra` 完全一致的夹紧规则计算进宝在当前工作区的屏幕物理坐标 `(cat_px_x, ground_px_y)`，
-/// 支持负坐标副屏及任意 `0.65..=1.25` 缩放倍率。
+/// 支持负坐标副屏及任意 `0.40..=1.25` 缩放倍率。
 pub fn resolved_cat_screen_anchor(
     saved_origin: Option<[f32; 2]>,
     world_cat_x: f32,
@@ -104,7 +104,7 @@ pub fn resolved_cat_screen_anchor(
     ppp: f32,
     work_area: (i32, i32, i32, i32),
 ) -> (i32, i32) {
-    let ppp = ppp.clamp(0.5, 4.0);
+    let ppp = ppp.clamp(0.25, 4.0);
     let (wa_left, wa_top, wa_right, wa_bottom) = work_area;
     let fur_half_w = (90.0 * ppp).round() as i32;
     let fur_top = (204.0 * ppp).round() as i32;
@@ -152,7 +152,7 @@ pub fn resolve_desktop_paw_layout(
     ppp: f32,
     work_area: (i32, i32, i32, i32),
 ) -> DesktopPawLayout {
-    let ppp = ppp.clamp(0.5, 4.0);
+    let ppp = ppp.clamp(0.25, 4.0);
     let _ = ui_scale;
     let (wa_left, wa_top, wa_right, wa_bottom) = work_area;
 
@@ -410,7 +410,7 @@ pub fn resolve_top_fixed_placement(
     let (wa_left, wa_top, wa_right, wa_bottom) = mon.work_area;
     let ppp = ppp_override
         .unwrap_or_else(|| (mon.scale_factor_x100 as f32 / 100.0).clamp(0.75, 4.0))
-        .clamp(0.5, 4.0);
+        .clamp(0.25, 4.0);
     let wa_w_pt = ((wa_right - wa_left).max(1) as f32) / ppp;
     let wa_h_pt = ((wa_bottom - wa_top).max(1) as f32) / ppp;
 
@@ -454,6 +454,14 @@ pub fn resolve_top_fixed_placement(
     }
 }
 
+/// The stored free position is clamped identically for drawing the orb and for paw contact.
+pub(crate) fn free_paw_center(rel: [f32; 2], width: f32, height: f32) -> Pos2 {
+    Pos2::new(
+        (rel[0].clamp(0.02, 0.98) * width).clamp(24.0, (width - 24.0).max(24.0)),
+        (rel[1].clamp(0.04, 0.96) * height).clamp(24.0, (height - 24.0).max(24.0)),
+    )
+}
+
 /// 解析桌面自由停留、拖动或飞行过程中的悬浮百宝袋视口位置（支持跨屏回退与上下自动翻面展开面板）。
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_free_stay_placement(
@@ -488,7 +496,7 @@ pub fn resolve_free_stay_placement(
     let (wa_left, wa_top, wa_right, wa_bottom) = resolved_mon.work_area;
     let ppp = ppp_override
         .unwrap_or_else(|| (resolved_mon.scale_factor_x100 as f32 / 100.0).clamp(0.75, 4.0))
-        .clamp(0.5, 4.0);
+        .clamp(0.25, 4.0);
     let wa_w_pt = ((wa_right - wa_left).max(1) as f32) / ppp;
     let wa_h_pt = ((wa_bottom - wa_top).max(1) as f32) / ppp;
 
@@ -498,10 +506,8 @@ pub fn resolve_free_stay_placement(
             ((py - wa_top) as f32 / ppp).clamp(24.0, (wa_h_pt - 24.0).max(24.0)),
         )
     } else {
-        (
-            (rel_pos[0].clamp(0.02, 0.98) * wa_w_pt).clamp(24.0, (wa_w_pt - 24.0).max(24.0)),
-            (rel_pos[1].clamp(0.04, 0.96) * wa_h_pt).clamp(24.0, (wa_h_pt - 24.0).max(24.0)),
-        )
+        let center = free_paw_center(rel_pos, wa_w_pt, wa_h_pt);
+        (center.x, center.y)
     };
 
     let win_w_pt = if panel_open {

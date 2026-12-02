@@ -2004,6 +2004,7 @@ fn top_paw_overflow_opens_pending_items_and_short_notices_restore_music() {
         expires_unix: now.timestamp() + 3600,
         snooze_until_unix: None,
         care_task_id: None,
+        todo_id: None,
     });
 
     let song = MediaSnapshot {
@@ -2155,6 +2156,7 @@ fn three_stage_dynamic_island_notice_unread_stack_and_popover() {
         expires_unix: now_unix + 3600,
         snooze_until_unix: None,
         care_task_id: None,
+        todo_id: None,
     });
     let render_arrival = |daily: &mut DailyState, panel: &mut PawPanelState, top_presents: bool, badge_click: Option<egui::Pos2>| {
         let mut banner_out = None;
@@ -2375,6 +2377,7 @@ fn three_stage_dynamic_island_notice_unread_stack_and_popover() {
         expires_unix: now_unix + 7200,
         snooze_until_unix: None,
         care_task_id: Some("nails".into()),
+        todo_id: None,
     });
     let unreads = vec![
         UnreadItem {
@@ -3538,4 +3541,325 @@ fn top_left_paw_bag_emblem_and_pull_down_detach_work_from_header_and_dots() {
             "{tab:?} 从左上角百宝袋球下拉远离顶边松手后应脱离 TopFixed 转为 FreeStay，实得 {settled:?}"
         );
     }
+}
+
+#[test]
+fn top_capsule_toolbox_salary_startup_load_zero_jitter_1hz_tick_and_direct_jump() {
+    use chrono::TimeZone;
+    use pawkit::app::CompanionApp;
+    use pawkit::assist::safe_clipboard::SafeClipboardService;
+    use pawkit::assist::toolbox_data::ToolboxStore;
+    use pawkit::care::{Pomodoro, WeatherPairSnapshot};
+    use pawkit::config::{DailyState, PawAnchorMode, PawTab, PawVisibility, Settings};
+    use pawkit::shell::native_stage::{resolve_top_paw_canvas, MonitorWorkArea};
+    use pawkit::ui::paw_panel::TopFixedPawInput;
+    use pawkit::ui::stage_view::StageCommand;
+    use std::time::Duration;
+
+    fn find_yen_text(shapes: &[egui::epaint::ClippedShape]) -> Option<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape) -> Option<(String, egui::Rect)> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with('¥') => {
+                    Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                }
+                egui::Shape::Vec(children) => children.iter().find_map(walk),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape))
+    }
+
+    let _lock = PEEKO_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!(
+        "peeko-capsule-toolbox-{}-{}",
+        std::process::id(),
+        Local::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _profile = RestorePeekoDataDir::set(&dir);
+
+    let settings = Settings {
+        weather_enabled: false,
+        auto_schedule: false,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_visibility: PawVisibility::Always,
+        paw_reduce_motion: true,
+        paw_treasure_bag_events: false,
+        capsule_show_clock: true,
+        ..Default::default()
+    };
+    let placement = resolve_top_paw_canvas(
+        0.5,
+        Some(0),
+        &[MonitorWorkArea {
+            index: 0,
+            work_area: (0, 0, 1920, 1040),
+            scale_factor_x100: 100,
+            primary: true,
+        }],
+    );
+    let screen = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(placement.win_w_pt, placement.win_h_pt),
+    );
+    let weather = WeatherPairSnapshot::default();
+    let clip_svc = SafeClipboardService::start(false, || {});
+    let mut daily = DailyState::default();
+
+    let t_work_a = Local.with_ymd_and_hms(2026, 11, 30, 10, 11, 12).single().unwrap();
+    let t_work_b = Local.with_ymd_and_hms(2026, 11, 30, 14, 48, 57).single().unwrap();
+    let t_after = Local.with_ymd_and_hms(2026, 11, 30, 20, 15, 0).single().unwrap();
+
+    // 1. 默认未固定任何小工具时，启动 CompanionApp 后胶囊保持精确经典宽度（0.0pt 额外增量）
+    let ctx_default = egui::Context::default();
+    let mut app_default = CompanionApp::new(&ctx_default, settings.clone(), false).unwrap();
+    app_default.renderer.paw_panel.top_capsule_morph_t = Some(1.0);
+    let mut default_rect = egui::Rect::NOTHING;
+    for i in 0..3 {
+        let _ = ctx_default.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(i as f64 * 0.05),
+                ..Default::default()
+            },
+            |ctx| {
+                let out = app_default.renderer.paw_panel.render_top_fixed(
+                    ctx,
+                    TopFixedPawInput {
+                        now: t_work_a,
+                        settings: &settings,
+                        daily: &mut daily,
+                        pomo: Pomodoro::Idle,
+                        sedentary_secs: 0.0,
+                        weather: &weather,
+                        clip_svc: &clip_svc,
+                        recent_otps: &[],
+                        media: None,
+                        lyrics: None,
+                        calendar: None,
+                        unreads: &[],
+                        active_bubble_kind: None,
+                        gesture_owns_click: false,
+                        is_top_fixed_mode: true,
+                        top_presents: false,
+                        placement,
+                        cursor_in_window: None,
+                        pointer_pressed: false,
+                        pointer_down: false,
+                        dt_anim: 0.05,
+                        life_time: i as f32 * 0.05,
+                    },
+                );
+                default_rect = out.interactive_rects[0];
+            },
+        );
+    }
+    let mut baseline_panel = pawkit::ui::paw_panel::PawPanelState::default();
+    baseline_panel.top_capsule_morph_t = Some(1.0);
+    let mut baseline_rect = egui::Rect::NOTHING;
+    let _ = ctx_default.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.15),
+            ..Default::default()
+        },
+        |ctx| {
+            let out = baseline_panel.render_top_fixed(
+                ctx,
+                TopFixedPawInput {
+                    now: t_work_a,
+                    settings: &settings,
+                    daily: &mut daily,
+                    pomo: Pomodoro::Idle,
+                    sedentary_secs: 0.0,
+                    weather: &weather,
+                    clip_svc: &clip_svc,
+                    recent_otps: &[],
+                    media: None,
+                    lyrics: None,
+                    calendar: None,
+                    unreads: &[],
+                    active_bubble_kind: None,
+                    gesture_owns_click: false,
+                    is_top_fixed_mode: true,
+                    top_presents: false,
+                    placement,
+                    cursor_in_window: None,
+                    pointer_pressed: false,
+                    pointer_down: false,
+                    dt_anim: 0.05,
+                    life_time: 0.15,
+                },
+            );
+            baseline_rect = out.interactive_rects[0];
+        },
+    );
+    assert!(
+        (default_rect.width() - baseline_rect.width()).abs() < 0.01,
+        "全部小工具未固定时胶囊宽度增量应精确为 0.0pt: app={}, baseline={}",
+        default_rect.width(),
+        baseline_rect.width()
+    );
+
+    // 2. 落盘固定「实时收入」后冷启动 CompanionApp：无需先点开工具箱即可直接渲染 ¥...
+    let mut persisted = ToolboxStore::default();
+    persisted.salary.monthly_salary = 21_750.0;
+    persisted.salary.work_days_per_month = 21.75;
+    persisted.salary.start_time = "09:00".into();
+    persisted.salary.end_time = "18:00".into();
+    persisted.salary.count_overtime = false;
+    persisted.salary.show_in_capsule = true;
+    persisted.save().expect("persist toolbox.json");
+
+    let ctx = egui::Context::default();
+    let mut app = CompanionApp::new(&ctx, settings.clone(), false).unwrap();
+    app.renderer.paw_panel.top_capsule_morph_t = Some(1.0);
+
+    let run_cap = |panel: &mut pawkit::ui::paw_panel::PawPanelState,
+                   daily: &mut DailyState,
+                   now_dt: chrono::DateTime<Local>,
+                   cursor: Option<egui::Pos2>,
+                   pressed: Option<bool>,
+                   t: f64| {
+        let mut events = Vec::new();
+        if let Some(pos) = cursor {
+            events.push(egui::Event::PointerMoved(pos));
+            if let Some(down) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: down,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let mut paw_out = Default::default();
+        let full = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(t),
+                ..Default::default()
+            },
+            |ctx| {
+                paw_out = panel.render_top_fixed(
+                    ctx,
+                    TopFixedPawInput {
+                        now: now_dt,
+                        settings: &settings,
+                        daily,
+                        pomo: Pomodoro::Idle,
+                        sedentary_secs: 0.0,
+                        weather: &weather,
+                        clip_svc: &clip_svc,
+                        recent_otps: &[],
+                        media: None,
+                        lyrics: None,
+                        calendar: None,
+                        unreads: &[],
+                        active_bubble_kind: None,
+                        gesture_owns_click: false,
+                        is_top_fixed_mode: true,
+                        top_presents: false,
+                        placement,
+                        cursor_in_window: cursor,
+                        pointer_pressed: pressed == Some(true),
+                        pointer_down: pressed == Some(true),
+                        dt_anim: 0.05,
+                        life_time: t as f32,
+                    },
+                );
+            },
+        );
+        (full, paw_out)
+    };
+
+    let _ = run_cap(&mut app.renderer.paw_panel, &mut daily, t_work_a, None, None, 0.05);
+    let (full_a, out_a) =
+        run_cap(&mut app.renderer.paw_panel, &mut daily, t_work_a, None, None, 0.10);
+    let (full_b, out_b) =
+        run_cap(&mut app.renderer.paw_panel, &mut daily, t_work_b, None, None, 1.10);
+
+    let w_a = out_a.interactive_rects[0].width();
+    let w_b = out_b.interactive_rects[0].width();
+    assert!(w_a > default_rect.width() + 30.0);
+    assert!(
+        (w_a - w_b).abs() < 0.01,
+        "上班时段秒级数字变化严禁引起胶囊宽度抖动: w_a={w_a}, w_b={w_b}"
+    );
+    let (txt_a, _) = find_yen_text(&full_a.shapes).expect("¥ salary text at t_work_a");
+    let (txt_b, yen_rect_b) = find_yen_text(&full_b.shapes).expect("¥ salary text at t_work_b");
+    assert_ne!(txt_a, txt_b);
+
+    let delay_work = full_b.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(
+        delay_work <= Duration::from_millis(1050),
+        "上班时段应按 1Hz 整秒对齐调度重绘，实测 {delay_work:?}"
+    );
+
+    let (full_after, _) =
+        run_cap(&mut app.renderer.paw_panel, &mut daily, t_after, None, None, 2.10);
+    let delay_after = full_after.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(
+        delay_after > Duration::from_secs(2),
+        "下班后不计加班时不得继续触发 1s 重绘，实测 {delay_after:?}"
+    );
+
+    // 3. 点击胶囊上的实时收入药丸：直接展开百宝袋并定位到 ToolboxTool::Salary
+    let click_pt = yen_rect_b.center();
+    let _ = run_cap(
+        &mut app.renderer.paw_panel,
+        &mut daily,
+        t_work_b,
+        Some(click_pt),
+        Some(true),
+        2.20,
+    );
+    let (_, click_out) = run_cap(
+        &mut app.renderer.paw_panel,
+        &mut daily,
+        t_work_b,
+        Some(click_pt),
+        Some(false),
+        2.25,
+    );
+    assert!(app.renderer.paw_panel.open);
+    assert_eq!(app.renderer.paw_panel.active_tab, PawTab::Toolbox);
+    assert!(click_out
+        .commands
+        .iter()
+        .any(|c| matches!(c, StageCommand::SetPawTab(PawTab::Toolbox))));
+    let mut expanded_full = egui::FullOutput::default();
+    for step in 0..4 {
+        let (f, _) = run_cap(
+            &mut app.renderer.paw_panel,
+            &mut daily,
+            t_work_b,
+            None,
+            None,
+            2.30 + f64::from(step) * 0.05,
+        );
+        expanded_full = f;
+    }
+    fn collect_all_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+    let expanded_texts = collect_all_texts(&expanded_full.shapes);
+    assert!(
+        expanded_texts.iter().any(|t| t.contains("/秒"))
+            && !expanded_texts.iter().any(|t| t == "音量混音"),
+        "点击胶囊实时收入药丸后应直接进入实时收入二级页而非一级 App 网格: {expanded_texts:?}"
+    );
 }

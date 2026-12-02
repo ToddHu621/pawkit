@@ -7,7 +7,7 @@ fn full_tour_checks_frame_seams_and_bidirectional_walk() {
 
     let paths = AssetPaths::discover().expect("应能发现进宝动作资产目录");
     let atlas = Jb6Atlas::load(&paths).expect("应成功加载全部新连贯原动图清晰关键帧");
-    assert_eq!(atlas.total_frames, 206);
+    assert_eq!(atlas.total_frames, 206 + pawkit_pet::window_perch::FRAME_COUNT + pawkit_pet::window_perch::CLIMB_FRAMES);
     assert!(atlas.water_bowl.is_some());
 
     let mut b = Behavior::new(93, Personality::Gentle);
@@ -1498,7 +1498,10 @@ fn hidden_frames_count_real_time_and_exit_flushes_recent_changes() {
     let face = app.stage.atlas.clips["frontsit"].frames[0].landmark.face;
     let x = app.stage.behavior.x as f32 - 160.0 + face[0] * 1.25;
     let y = app.stage.behavior.y as f32 - 300.0 + (face[1] - 12.0) * 1.25 + STAGE_Y_OFFSET;
+    // Feed real pointer samples at a frame cadence after the simulated hidden interval.
+    frame(&mut app, None);
     for dx in [-8.0, 8.0, -8.0, 8.0] {
+        std::thread::sleep(Duration::from_millis(16));
         frame(&mut app, Some(egui::pos2(x + dx, y)));
     }
     assert_eq!(app.daily.pet_strokes, 2);
@@ -2476,7 +2479,7 @@ fn new_cat_actions_play_once_and_connect_to_other_poses() {
         "不依赖 280MB motion.jb6 即可独立加载原动图资产"
     );
     let atlas = Jb6Atlas::load(&paths).expect("应成功加载全部新连贯原动图清晰画格");
-    assert_eq!(atlas.total_frames, 206);
+    assert_eq!(atlas.total_frames, 206 + pawkit_pet::window_perch::FRAME_COUNT + pawkit_pet::window_perch::CLIMB_FRAMES);
     assert_eq!(
         SittingAction::ALL.len(),
         4,
@@ -2811,7 +2814,7 @@ fn canonical_five_hub_showcase_flows_stationary_props_and_runtime_resilience() {
 
     let paths = AssetPaths::discover().expect("应发现进宝资产目录");
     let atlas = Jb6Atlas::load(&paths).expect("应成功加载 202 帧连贯动作图集与独立水碗");
-    assert_eq!(atlas.total_frames, 206);
+    assert_eq!(atlas.total_frames, 206 + pawkit_pet::window_perch::FRAME_COUNT + pawkit_pet::window_perch::CLIMB_FRAMES);
     let wb = atlas.water_bowl.as_ref().expect("应加载独立水碗 water_bowl.png");
     assert_eq!((wb.width, wb.height), (93, 55));
 
@@ -3979,10 +3982,10 @@ fn nest_keeps_its_size_and_wheel_zooms_only_on_the_pet() {
         settings.desktop_skin = theme;
         for dpi in [1.0, 1.5] {
             let (expected_width, expected_height) = (226.0 * dpi, 180.0 * dpi);
-            for scale in [0.65, 0.75, 1.0, 1.25] {
+            for scale in [0.4, 0.45, 0.55, 0.65, 0.75, 1.0, 1.25] {
                 settings.stage_scale = scale;
                 let (mut output, mut frame) = render(&settings, &mut drawer, dpi, None);
-                if scale != 0.65 {
+                if scale != 0.4 {
                     let (l, t, r, b) = *output.hit_snapshot.ui_rects_px.last()
                         .expect("小窝应在缩放后的第一帧继续展示");
                     assert!(((r - l) as f32 - 3.0 * dpi - expected_width).abs() <= 2.0);
@@ -4020,7 +4023,9 @@ fn nest_keeps_its_size_and_wheel_zooms_only_on_the_pet() {
     drawer = None;
     for (scale, delta, expected) in [
         (0.65, 1.0, Some(70)),
-        (0.65, -1.0, None),
+        (0.65, -1.0, Some(60)),
+        (0.4, 1.0, Some(45)),
+        (0.4, -1.0, None),
         (1.0, 1.0, Some(105)),
         (1.0, 2.0, Some(110)),
         (1.0, -1.0, Some(95)),
@@ -4046,7 +4051,7 @@ fn nest_keeps_its_size_and_wheel_zooms_only_on_the_pet() {
                 StageCommand::ZoomPetAtPointer { percent, .. } => Some(*percent),
                 _ => None,
             });
-            let expected = (scale > 0.65 && part == 4)
+            let expected = (scale > 0.40 && part == 4)
                 .then_some(settings.stage_scale_percent() - 5);
             assert_eq!(target, expected, "滚轮零碎增量应累加为一格");
         }
@@ -4084,7 +4089,7 @@ fn repeated_wheel_zoom_preserves_desktop_and_dock_pivots() {
     let now = Local.with_ymd_and_hms(2026, 11, 15, 14, 0, 0).unwrap();
     let os_dpi = 1.5;
     let offset = egui::vec2(-46.0, -115.0);
-    let zoom_steps = (65..125).step_by(5).rev().chain((70..=125).step_by(5));
+    let zoom_steps = (40..125).step_by(5).rev().chain((45..=125).step_by(5));
     let anchor = |app: &CompanionApp| {
         let ppp = app.settings.stage_scale * os_dpi;
         let (x, y) = resolved_cat_screen_anchor(
@@ -5022,7 +5027,7 @@ fn walk_16_frame_pipeline_stride_durations_and_transitions() {
         .join("actions")
         .join("03-walk-right.gif");
     let atlas = Jb6Atlas::load(&paths).expect("应成功加载 202 帧全图集");
-    assert_eq!(atlas.total_frames, 206);
+    assert_eq!(atlas.total_frames, 206 + pawkit_pet::window_perch::FRAME_COUNT + pawkit_pet::window_perch::CLIMB_FRAMES);
 
     let gif_clip = Jb6Atlas::load_gif_clip(&raw_gif, "walk", &atlas.landmarks)
         .expect("应成功解码 03-walk-right.gif");
@@ -5148,4 +5153,121 @@ fn walk_16_frame_pipeline_stride_durations_and_transitions() {
         }
     }
     assert!(saw_walking_left);
+}
+
+#[test]
+fn office_and_docked_health_actions_keep_the_pet_in_its_mode() {
+    use pawkit::app::CompanionApp;
+    use pawkit::config::PetDisplayMode;
+    use pawkit::ui::stage_view::StageCommand;
+    let _guard = PEEKO_DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = std::env::temp_dir().join(format!("pawkit-daily-only-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let _restore = RestorePeekoDataDir::set(&temp);
+    let ctx = egui::Context::default();
+    let mut app = CompanionApp::new(&ctx, Settings { weather_enabled:false, auto_schedule:false, ..Settings::default() }, false).unwrap();
+    let now = Local::now();
+    for mode in [PetDisplayMode::Office, PetDisplayMode::Docked] {
+        app.execute_command(now, StageCommand::SetPetDisplayMode(mode));
+        let drinks=app.daily.water_cups;
+        for cmd in [StageCommand::DrinkWater, StageCommand::RequestStretch, StageCommand::RequestActivity(Activity::Drink),
+            StageCommand::TriggerCatStretchOnly, StageCommand::RequestGroom] {
+            app.execute_command(now,cmd);
+        }
+        assert_eq!(app.daily.water_cups,drinks+1);
+        assert_eq!(app.settings.pet_display_mode(),mode);
+        for _ in 0..120 {
+            app.stage.step_frame(1.0/60.0,None,false);
+            assert_eq!(app.stage.behavior.current,Activity::FrontSit);
+            assert!(!matches!(app.stage.behavior.phase,Phase::Stretching | Phase::Grooming | Phase::Walking));
+            assert!(app.stage.window_perch.is_none());
+        }
+    }
+}
+
+#[test]
+fn real_fur_has_one_jump_arc_and_planted_paws_on_both_window_sides() {
+    use pawkit_pet::window_perch::{Approach, WallAngle, WindowPerch};
+
+    let paths = AssetPaths::discover().unwrap();
+    let atlas = Jb6Atlas::load(&paths).unwrap();
+    let mut stage = StageEvaluator::new(atlas, Behavior::new(93, Personality::Gentle));
+    stage.behavior.automatic = false;
+    for dir in [-1.0, 1.0] {
+        let base_x = stage.behavior.x;
+        let edge = 180.0 * dir;
+        for direct in [true, false] {
+            let target = if direct {
+                [65.0 * dir, -115.0]
+            } else {
+                [edge + 100.0 * dir, -280.0]
+            };
+            let approach = if direct {
+                Approach::direct(target[0])
+            } else {
+                Approach::Wall { edge_x: edge }
+            };
+            stage.window_perch = Some(WindowPerch::route(target, dir < 0.0, approach));
+            let mut samples = 0;
+            let mut level = None;
+            let mut two_paws = false;
+            let mut corner_frames = 0;
+            for _ in 0..850 {
+                stage.step_frame(1.0 / 60.0, None, false);
+                let route = stage.window_perch.unwrap();
+                if route.resting() {
+                    break;
+                }
+                if route.corner_position().is_some() {
+                    let outer_alpha = (0..256).flat_map(|i| [i, 255 * 256 + i, i * 256, i * 256 + 255])
+                        .map(|index| stage.current_pixels[4 * index + 3]).max().unwrap_or(0);
+                    assert!(outer_alpha < 24, "a paw, ear or tail was cropped at the corner: {outer_alpha}");
+                    corner_frames += 1;
+                }
+                // Once the corner starts, support is shared by the side and top.
+                let climbing = route.bank() == Some(WallAngle::UPRIGHT) && route.corner_position().is_none()
+                    && (route.offset()[0] - edge).abs() < 0.01;
+                if !route.airborne_hop() && !climbing {
+                    continue;
+                }
+                let [px, py] = stage.display_position();
+                let mut side = f64::NEG_INFINITY;
+                let (mut first, mut last) = (f64::INFINITY, f64::NEG_INFINITY);
+                let (mut mass, mut moment) = (0.0, 0.0);
+                for (i, pixel) in stage.current_pixels.chunks_exact(4).enumerate() {
+                    let alpha = f64::from(pixel[3]);
+                    let x = px + (i as f64 % 256.0 - 128.0) * 1.25;
+                    let y = py + ((i / 256) as f64 - 240.0) * 1.25;
+                    mass += alpha;
+                    moment += alpha * y;
+                    if alpha > 145.0 {
+                        side = side.max((x - base_x - edge) * dir);
+                        if (x - base_x - edge).abs() < 6.0 {
+                            first = first.min(y);
+                            last = last.max(y);
+                        }
+                    }
+                }
+                assert!(mass > 1000.0);
+                if climbing {
+                    assert!(
+                        side.abs() < 5.5,
+                        "visible paws missed the side by {side} points"
+                    );
+                    two_paws |= last - first > 44.0;
+                } else {
+                    let relative = moment / mass - route.offset()[1];
+                    let registered = level.get_or_insert(relative);
+                    assert!(
+                        (relative - *registered).abs() < 1.1,
+                        "visible body jumped on a sprite change"
+                    );
+                }
+                samples += 1;
+            }
+            assert!(stage.window_perch.unwrap().resting());
+            assert!(stage.current_clip_tag().unwrap().0.starts_with("sleep"));
+            assert!(if direct { samples > 10 } else { samples > 45 && two_paws && corner_frames > 35 });
+        }
+    }
 }

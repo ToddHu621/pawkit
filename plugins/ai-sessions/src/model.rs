@@ -2,13 +2,15 @@
 
 use pawkit_core::{PluginCategory, PluginMeta, PluginOrigin};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
 
 pub fn plugin_meta() -> PluginMeta {
     PluginMeta {
         id: "ai-sessions".into(),
         name: "AI 会话".into(),
         version: env!("CARGO_PKG_VERSION").into(),
-        description: "只读感知本机 Codex / Claude Code 会话的运行、等待操作与完成状态，支持任务完成提醒与安全一键回到原会话。".into(),
+        description: "只读感知本机多平台 AI 编程助手（Codex / Claude Code / Antigravity / WorkBuddy / Cursor / Kiro / OpenCode / Gemini CLI / Cline / Windsurf / Trae 等）的运行、等待操作与完成状态，支持完成提醒、一键接入 Hook 与安全回到原会话。".into(),
         author: "Pawkit".into(),
         category: PluginCategory::Efficiency,
         origin: PluginOrigin::Builtin,
@@ -21,6 +23,17 @@ pub fn plugin_meta() -> PluginMeta {
             "session".into(),
             "codex".into(),
             "claude".into(),
+            "antigravity".into(),
+            "workbuddy".into(),
+            "cursor".into(),
+            "kiro".into(),
+            "opencode".into(),
+            "gemini".into(),
+            "cline".into(),
+            "windsurf".into(),
+            "trae".into(),
+            "kimi".into(),
+            "qwen".into(),
             "会话".into(),
             "任务".into(),
             "完成提醒".into(),
@@ -30,41 +43,145 @@ pub fn plugin_meta() -> PluginMeta {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AgentProvider {
     #[default]
+    #[serde(alias = "Codex")]
     Codex,
+    #[serde(alias = "ClaudeCode")]
     ClaudeCode,
+    #[serde(alias = "Antigravity")]
+    Antigravity,
+    #[serde(alias = "WorkBuddy")]
+    WorkBuddy,
+    #[serde(alias = "CursorAgent")]
     CursorAgent,
+    #[serde(alias = "Kiro")]
+    Kiro,
+    #[serde(alias = "OpenCode")]
+    OpenCode,
+    #[serde(alias = "GeminiCli")]
+    GeminiCli,
+    #[serde(alias = "Cline")]
+    Cline,
+    #[serde(alias = "Windsurf")]
+    Windsurf,
+    #[serde(alias = "Trae")]
+    Trae,
+    #[serde(alias = "KimiCli")]
+    KimiCli,
+    #[serde(alias = "QwenCode")]
+    QwenCode,
+    #[serde(alias = "Custom")]
     Custom,
 }
 
 impl AgentProvider {
+    pub const ALL: &'static [AgentProvider] = &[
+        Self::Codex,
+        Self::ClaudeCode,
+        Self::Antigravity,
+        Self::WorkBuddy,
+        Self::CursorAgent,
+        Self::Kiro,
+        Self::OpenCode,
+        Self::GeminiCli,
+        Self::Cline,
+        Self::Windsurf,
+        Self::Trae,
+        Self::KimiCli,
+        Self::QwenCode,
+        Self::Custom,
+    ];
+
     pub fn id_str(&self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::ClaudeCode => "claude_code",
+            Self::Antigravity => "antigravity",
+            Self::WorkBuddy => "work_buddy",
             Self::CursorAgent => "cursor_agent",
+            Self::Kiro => "kiro",
+            Self::OpenCode => "open_code",
+            Self::GeminiCli => "gemini_cli",
+            Self::Cline => "cline",
+            Self::Windsurf => "windsurf",
+            Self::Trae => "trae",
+            Self::KimiCli => "kimi_cli",
+            Self::QwenCode => "qwen_code",
             Self::Custom => "custom",
         }
     }
 
     pub fn from_id_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "codex" => Some(Self::Codex),
-            "claude_code" | "claude-code" | "claude" => Some(Self::ClaudeCode),
-            "cursor_agent" | "cursor-agent" | "cursor" => Some(Self::CursorAgent),
+            "codex" | "codex_cli" | "codex-cli" | "codex_desktop" | "codex-desktop"
+            | "openai_codex" | "openai-codex" => Some(Self::Codex),
+            "claude_code" | "claude-code" | "claude" | "claudecode" => Some(Self::ClaudeCode),
+            "antigravity" | "agy" | "antigravity_cli" | "antigravity-cli" | "antigravity_ide"
+            | "antigravity-ide" | "google_antigravity" | "google-antigravity" => {
+                Some(Self::Antigravity)
+            }
+            "workbuddy" | "work_buddy" | "work-buddy" | "codebuddy" | "code_buddy"
+            | "code-buddy" => Some(Self::WorkBuddy),
+            "cursor" | "cursor_agent" | "cursor-agent" | "cursor_cli" | "cursor-cli" => {
+                Some(Self::CursorAgent)
+            }
+            "kiro" | "kiro_cli" | "kiro-cli" | "kiro_ide" | "kiro-ide" => Some(Self::Kiro),
+            "opencode" | "open_code" | "open-code" => Some(Self::OpenCode),
+            "gemini" | "gemini_cli" | "gemini-cli" => Some(Self::GeminiCli),
+            "cline" | "roo" | "roo_code" | "roo-code" | "roocode" | "roo_cline" | "roo-cline" => {
+                Some(Self::Cline)
+            }
+            "windsurf" | "cascade" | "codeium" => Some(Self::Windsurf),
+            "trae" | "trae_cn" | "trae-cn" => Some(Self::Trae),
+            "kimi" | "kimi_cli" | "kimi-cli" => Some(Self::KimiCli),
+            "qwen" | "qwen_code" | "qwen-code" | "qwencode" | "qoder" | "factory" | "droid" => {
+                Some(Self::QwenCode)
+            }
             "custom" => Some(Self::Custom),
             _ => None,
         }
+    }
+
+    /// 供 `notice_server.rs` 校验所有受支持的主流 AI 平台别名。
+    pub fn is_known_hook_provider(raw: &str) -> bool {
+        Self::from_id_str(raw).is_some()
     }
 
     pub fn label(&self) -> &'static str {
         match self {
             Self::Codex => "Codex",
             Self::ClaudeCode => "Claude Code",
-            Self::CursorAgent => "Cursor Agent",
+            Self::Antigravity => "Antigravity",
+            Self::WorkBuddy => "WorkBuddy",
+            Self::CursorAgent => "Cursor",
+            Self::Kiro => "Kiro",
+            Self::OpenCode => "OpenCode",
+            Self::GeminiCli => "Gemini CLI",
+            Self::Cline => "Cline",
+            Self::Windsurf => "Windsurf",
+            Self::Trae => "Trae",
+            Self::KimiCli => "Kimi CLI",
+            Self::QwenCode => "Qwen Code",
             Self::Custom => "自定义 Agent",
         }
+    }
+
+    /// 是否支持按桌面窗口聚焦切换（用于无专用深链协议的桌面/IDE/终端 Agent）。
+    pub fn supports_window_focus(&self) -> bool {
+        matches!(
+            self,
+            Self::Antigravity
+                | Self::WorkBuddy
+                | Self::CursorAgent
+                | Self::Kiro
+                | Self::Windsurf
+                | Self::Trae
+                | Self::ClaudeCode
+                | Self::OpenCode
+                | Self::Cline
+        )
     }
 }
 
@@ -204,7 +321,7 @@ pub struct SessionTransition {
     pub timestamp_ts: i64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSessionSnapshot {
     pub enabled: bool,
     pub sessions: Vec<AgentSession>,
@@ -215,9 +332,22 @@ pub struct AgentSessionSnapshot {
     pub unknown_origin_count: usize,
     pub codex_root_present: bool,
     pub claude_root_present: bool,
+    #[serde(default)]
+    pub any_root_present: bool,
+    #[serde(default)]
+    pub detected_providers: Vec<AgentProvider>,
     pub last_scan_ts: Option<i64>,
     pub last_error: Option<String>,
     pub generation: u64,
+}
+
+impl AgentSessionSnapshot {
+    pub fn has_any_root(&self) -> bool {
+        self.any_root_present
+            || self.codex_root_present
+            || self.claude_root_present
+            || !self.detected_providers.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +397,53 @@ pub fn validate_thread_id(id: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// 将任意外部会话 ID 归一化为必然通过 `validate_thread_id` 校验的安全 ID（上限 120 字节）。
+pub fn sanitize_thread_id(raw: &str, fallback_seed: &str) -> String {
+    let trimmed = raw.trim();
+    if validate_thread_id(trimmed) && trimmed.len() <= 120 {
+        return trimmed.to_string();
+    }
+    let mut cleaned = String::with_capacity(trimmed.len().min(120));
+    let mut prev_dot = false;
+    for b in trimmed.bytes() {
+        if cleaned.len() >= 120 {
+            break;
+        }
+        let ch = if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            prev_dot = false;
+            b as char
+        } else if b == b'.' {
+            if prev_dot || cleaned.is_empty() {
+                continue;
+            }
+            prev_dot = true;
+            '.'
+        } else {
+            prev_dot = false;
+            '-'
+        };
+        cleaned.push(ch);
+    }
+    let cleaned = cleaned.trim_matches('.').trim_matches('-').to_string();
+    let candidate = if cleaned.is_empty() {
+        format!("sess-{:016x}", fnv1a_64_str(fallback_seed))
+    } else if cleaned.eq_ignore_ascii_case("new") {
+        format!("sess-{cleaned}")
+    } else {
+        cleaned
+    };
+    let mut truncated = candidate;
+    if truncated.len() > 120 {
+        truncated.truncate(120);
+        truncated = truncated.trim_end_matches('.').to_string();
+    }
+    if validate_thread_id(&truncated) {
+        truncated
+    } else {
+        format!("sess-{:016x}", fnv1a_64_str(fallback_seed))
+    }
+}
+
 /// 严格白名单深链构造器：仅针对通过 `validate_thread_id` 校验的 Codex 会话生成 `codex://threads/{thread_id}`。
 pub fn build_deep_link_uri(key: &SessionKey) -> Option<String> {
     match key.provider {
@@ -309,6 +486,102 @@ pub fn format_relative_age(updated_ts: i64, now_ts: i64) -> String {
     }
 }
 
+pub(crate) fn fnv1a_64_str(s: &str) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in s.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+pub(crate) fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in cleaned.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn normalize_unix_ts_i64(n: i64) -> Option<i64> {
+    if n <= 0 {
+        return None;
+    }
+    if n > 10_000_000_000_000_000 {
+        Some(n / 1_000_000_000)
+    } else if n > 10_000_000_000_000 {
+        Some(n / 1_000_000)
+    } else if n > 10_000_000_000 {
+        Some(n / 1_000)
+    } else {
+        Some(n)
+    }
+}
+
+pub(crate) fn parse_flexible_timestamp_str(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return normalize_unix_ts_i64(n);
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        if f.is_finite() && f > 0.0 {
+            return normalize_unix_ts_i64(f as i64);
+        }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp());
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return Some(naive.and_utc().timestamp());
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(naive.and_utc().timestamp());
+    }
+    None
+}
+
+pub(crate) fn parse_flexible_timestamp(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        return normalize_unix_ts_i64(n);
+    }
+    if let Some(f) = val.as_f64().filter(|f| f.is_finite()) {
+        return normalize_unix_ts_i64(f as i64);
+    }
+    if let Some(s) = val.as_str() {
+        return parse_flexible_timestamp_str(s);
+    }
+    None
+}
+
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn appdata_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn local_appdata_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +598,7 @@ mod tests {
         assert!(meta.has_capsule);
         assert!(meta.has_settings);
         assert!(meta.keywords.iter().any(|k| k == "codex"));
+        assert!(meta.keywords.iter().any(|k| k == "antigravity"));
         assert!(meta.keywords.iter().any(|k| k == "回到会话"));
 
         let cfg = AiSessionsConfig::default();
@@ -353,10 +627,12 @@ mod tests {
         }
 
         // 非 Codex 渠道绝不误发 codex:// 深链
-        assert_eq!(
-            build_deep_link_uri(&SessionKey::new(AgentProvider::ClaudeCode, "abc-123")),
-            None
-        );
+        for other in AgentProvider::ALL.iter().copied().filter(|p| *p != AgentProvider::Codex) {
+            assert_eq!(
+                build_deep_link_uri(&SessionKey::new(other, "abc-123")),
+                None
+            );
+        }
 
         let too_long = "a".repeat(129);
         for invalid in [
@@ -384,6 +660,94 @@ mod tests {
             assert!(!validate_thread_id(invalid), "must reject {invalid:?}");
             let key = SessionKey::new(AgentProvider::Codex, invalid);
             assert_eq!(build_deep_link_uri(&key), None);
+        }
+    }
+
+    #[test]
+    fn agent_provider_aliases_serde_labels_and_focus_support() {
+        assert_eq!(AgentProvider::ALL.len(), 14);
+        for &p in AgentProvider::ALL {
+            assert_eq!(AgentProvider::from_id_str(p.id_str()), Some(p));
+            assert!(AgentProvider::is_known_hook_provider(p.id_str()));
+            assert!(!p.label().is_empty());
+            let json = serde_json::to_string(&p).unwrap();
+            assert_eq!(json, format!("\"{}\"", p.id_str()));
+            let back: AgentProvider = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, p);
+        }
+
+        // 兼容旧缓存中的 PascalCase 枚举名
+        assert_eq!(
+            serde_json::from_str::<AgentProvider>("\"Codex\"").unwrap(),
+            AgentProvider::Codex
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentProvider>("\"ClaudeCode\"").unwrap(),
+            AgentProvider::ClaudeCode
+        );
+
+        let alias_cases = [
+            ("agy", AgentProvider::Antigravity),
+            ("antigravity-ide", AgentProvider::Antigravity),
+            ("workbuddy", AgentProvider::WorkBuddy),
+            ("code_buddy", AgentProvider::WorkBuddy),
+            ("cursor", AgentProvider::CursorAgent),
+            ("cursor-agent", AgentProvider::CursorAgent),
+            ("kiro", AgentProvider::Kiro),
+            ("opencode", AgentProvider::OpenCode),
+            ("open-code", AgentProvider::OpenCode),
+            ("gemini", AgentProvider::GeminiCli),
+            ("gemini-cli", AgentProvider::GeminiCli),
+            ("roo-code", AgentProvider::Cline),
+            ("cascade", AgentProvider::Windsurf),
+            ("codeium", AgentProvider::Windsurf),
+            ("trae-cn", AgentProvider::Trae),
+            ("kimi", AgentProvider::KimiCli),
+            ("qwen", AgentProvider::QwenCode),
+            ("qoder", AgentProvider::QwenCode),
+            ("factory", AgentProvider::QwenCode),
+            ("droid", AgentProvider::QwenCode),
+        ];
+        for (raw, expected) in alias_cases {
+            assert_eq!(AgentProvider::from_id_str(raw), Some(expected), "alias {raw}");
+            assert!(AgentProvider::is_known_hook_provider(raw), "known {raw}");
+        }
+        assert!(!AgentProvider::is_known_hook_provider("unknown-agent"));
+        assert!(!AgentProvider::is_known_hook_provider(""));
+
+        assert!(AgentProvider::Antigravity.supports_window_focus());
+        assert!(AgentProvider::WorkBuddy.supports_window_focus());
+        assert!(AgentProvider::CursorAgent.supports_window_focus());
+        assert!(AgentProvider::Kiro.supports_window_focus());
+        assert!(AgentProvider::Windsurf.supports_window_focus());
+        assert!(AgentProvider::Trae.supports_window_focus());
+        assert!(AgentProvider::ClaudeCode.supports_window_focus());
+        assert!(AgentProvider::OpenCode.supports_window_focus());
+        assert!(AgentProvider::Cline.supports_window_focus());
+        assert!(!AgentProvider::Codex.supports_window_focus());
+        assert!(!AgentProvider::Custom.supports_window_focus());
+
+        let mut snap = AgentSessionSnapshot::default();
+        assert!(!snap.has_any_root());
+        snap.detected_providers.push(AgentProvider::Antigravity);
+        assert!(snap.has_any_root());
+    }
+
+    #[test]
+    fn sanitize_thread_id_always_produces_allowlisted_id() {
+        for raw in [
+            "",
+            "new",
+            "NEW",
+            "../../etc/passwd",
+            "codex://threads/abc:def?x=1",
+            "  .leading..dots.  ",
+            &"x".repeat(200),
+            "会话 id 空格",
+        ] {
+            let safe = sanitize_thread_id(raw, "fallback-seed");
+            assert!(validate_thread_id(&safe), "raw={raw:?} -> safe={safe:?}");
+            assert!(safe.len() <= 120);
         }
     }
 

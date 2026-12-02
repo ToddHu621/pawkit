@@ -10,7 +10,12 @@ use crate::config::{
 pub const DEFAULT_WATER_VALID_SECS: i64 = 75 * 60;
 pub const DEFAULT_SEDENTARY_VALID_SECS: i64 = 120 * 60;
 pub const DEFAULT_CARE_VALID_SECS: i64 = 6 * 3600;
+pub const DEFAULT_TODO_VALID_SECS: i64 = 12 * 3600;
 pub const DEFAULT_SNOOZE_SECS: i64 = 10 * 60;
+
+pub fn todo_reminder_id(todo_id: &str) -> String {
+    format!("todo-due-{todo_id}")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CalendarEventPhase {
@@ -84,6 +89,62 @@ pub fn upsert_reminder(
             expires_unix,
             snooze_until_unix: None,
             care_task_id,
+            todo_id: None,
+        });
+    }
+    daily.save();
+    true
+}
+
+pub fn upsert_todo_reminder(
+    daily: &mut DailyState,
+    todo_id: &str,
+    title: &str,
+    remind_time: &str,
+    now_unix: i64,
+    valid_secs: i64,
+) -> bool {
+    let todo_id = todo_id.trim();
+    if todo_id.is_empty() {
+        return false;
+    }
+    let id = todo_reminder_id(todo_id);
+    let summary = format!("{} · {}", title.trim(), remind_time.trim());
+    let expires_unix = now_unix + valid_secs.max(1800);
+    daily.prune_expired_reminders(now_unix);
+
+    if let Some(existing) = daily.reminders.iter_mut().find(|r| r.id == id) {
+        match existing.state {
+            PersistedReminderState::Snoozed
+                if existing.snooze_until_unix.is_none_or(|u| u > now_unix) =>
+            {
+                return false;
+            }
+            PersistedReminderState::Dismissed | PersistedReminderState::Acknowledged => {
+                return false;
+            }
+            PersistedReminderState::Expired | PersistedReminderState::Snoozed => {
+                existing.state = PersistedReminderState::Pending;
+                existing.snooze_until_unix = None;
+            }
+            PersistedReminderState::Pending | PersistedReminderState::Presented => {}
+        }
+        existing.kind = PersistedReminderKind::Todo;
+        existing.summary = summary;
+        existing.created_unix = now_unix;
+        existing.expires_unix = expires_unix;
+        existing.todo_id = Some(todo_id.to_string());
+    } else {
+        daily.reminders.push(PersistedReminder {
+            id,
+            kind: PersistedReminderKind::Todo,
+            state: PersistedReminderState::Pending,
+            summary,
+            created_unix: now_unix,
+            expires_unix,
+            snooze_until_unix: None,
+            care_task_id: None,
+            todo_id: Some(todo_id.to_string()),
         });
     }
     daily.save();
@@ -183,6 +244,22 @@ pub fn acknowledge_reminder_id(daily: &mut DailyState, id: &str) -> bool {
 }
 
 pub fn dismiss_reminder_id(daily: &mut DailyState, id: &str) -> bool {
+    if let Some(rem) = daily
+        .reminders
+        .iter_mut()
+        .find(|r| r.id == id && r.kind == PersistedReminderKind::Todo)
+    {
+        if rem.state == PersistedReminderState::Dismissed {
+            return false;
+        }
+        rem.state = PersistedReminderState::Dismissed;
+        rem.snooze_until_unix = None;
+        rem.expires_unix = rem
+            .expires_unix
+            .max(rem.created_unix.saturating_add(86_400));
+        daily.save();
+        return true;
+    }
     acknowledge_reminder_id(daily, id)
 }
 
@@ -285,5 +362,64 @@ mod tests {
             CalendarEventPhase::classify(3400, 1600, Some(3400), false),
             CalendarEventPhase::Expired
         );
+    }
+
+    #[test]
+    fn todo_reminder_upsert_snooze_dismiss_and_acknowledge_lifecycle() {
+        let mut daily = DailyState::default();
+        let t0 = 1_760_000_000;
+        let todo_id = "todo-clockin";
+        let rem_id = todo_reminder_id(todo_id);
+        assert_eq!(rem_id, "todo-due-todo-clockin");
+
+        // 1. Upsert creates Pending Todo reminder with >= 1800s lifetime
+        assert!(upsert_todo_reminder(&mut daily, todo_id, "上班打卡", "09:00", t0, 600));
+        let active = active_valid_reminders(&daily, t0 + 10);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, rem_id);
+        assert_eq!(active[0].kind, PersistedReminderKind::Todo);
+        assert_eq!(active[0].todo_id.as_deref(), Some(todo_id));
+        assert_eq!(active[0].summary, "上班打卡 · 09:00");
+        assert_eq!(active[0].expires_unix, t0 + 1800);
+
+        // 2. Snooze strictly suppresses upsert until snooze expires
+        assert!(snooze_reminder(&mut daily, &rem_id, t0 + 10, 600));
+        assert!(active_valid_reminders(&daily, t0 + 120).is_empty());
+        assert!(!upsert_todo_reminder(
+            &mut daily,
+            todo_id,
+            "上班打卡（不应覆盖）",
+            "09:00",
+            t0 + 120,
+            3600
+        ));
+        assert_eq!(daily.reminders[0].summary, "上班打卡 · 09:00");
+        assert_eq!(daily.reminders[0].state, PersistedReminderState::Snoozed);
+
+        // Waking snooze restores Pending and allows update
+        let woke = poll_due_snoozed_reminders(&mut daily, t0 + 615);
+        assert_eq!(woke.len(), 1);
+        assert_eq!(woke[0].kind, PersistedReminderKind::Todo);
+        assert!(upsert_todo_reminder(&mut daily, todo_id, "上班打卡", "09:00", t0 + 615, 3600));
+        assert_eq!(active_valid_reminders(&daily, t0 + 620).len(), 1);
+
+        // 3. Dismiss marks Dismissed, hides from active_valid_reminders, and blocks re-upsert today
+        assert!(dismiss_reminder_id(&mut daily, &rem_id));
+        assert!(active_valid_reminders(&daily, t0 + 700).is_empty());
+        assert!(!upsert_todo_reminder(
+            &mut daily,
+            todo_id,
+            "上班打卡（不应复活）",
+            "09:00",
+            t0 + 700,
+            3600
+        ));
+        assert_eq!(daily.reminders[0].state, PersistedReminderState::Dismissed);
+
+        // 4. Acknowledged state also suppresses upsert, and acknowledge_reminder_id cleans up completely
+        daily.reminders[0].state = PersistedReminderState::Acknowledged;
+        assert!(!upsert_todo_reminder(&mut daily, todo_id, "上班打卡", "09:00", t0 + 800, 3600));
+        assert!(acknowledge_reminder_id(&mut daily, &rem_id));
+        assert!(daily.reminders.is_empty());
     }
 }

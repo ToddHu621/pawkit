@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
@@ -688,16 +689,18 @@ const WORKBUDDY_SUMMARY_ENDPOINT: &str =
 
 pub(crate) fn detect_workbuddy_local_path() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-    let path = local
-        .join("CodeBuddyExtension")
-        .join("Data")
-        .join("Public")
-        .join("auth")
-        .join("workbuddy-desktop-ai.info");
-    if path.with_extension("info.logged-out").exists() {
-        return None;
+    for ext_folder in ["WorkBuddyExtension", "CodeBuddyExtension"] {
+        let path = local
+            .join(ext_folder)
+            .join("Data")
+            .join("Public")
+            .join("auth")
+            .join("workbuddy-desktop-ai.info");
+        if !path.with_extension("info.logged-out").exists() && path.is_file() {
+            return Some(path);
+        }
     }
-    path.is_file().then_some(path)
+    None
 }
 
 pub(crate) fn parse_workbuddy_response(
@@ -769,16 +772,30 @@ fn workbuddy_local_auth() -> Result<(String, String, String), FetchError> {
     let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
         return Err(FetchError::msg("未找到本机用户目录", 0));
     };
-    let path = local
-        .join("CodeBuddyExtension")
-        .join("Data")
-        .join("Public")
-        .join("auth")
-        .join("workbuddy-desktop-ai.info");
-    if path.with_extension("info.logged-out").exists() {
-        return Err(FetchError::msg("WorkBuddy 客户端已退出登录", 0));
-    }
-    let raw = std::fs::read(&path)
+    let candidates = ["WorkBuddyExtension", "CodeBuddyExtension"].map(|ext_folder| {
+        local
+            .join(ext_folder)
+            .join("Data")
+            .join("Public")
+            .join("auth")
+            .join("workbuddy-desktop-ai.info")
+    });
+    let active_path = candidates
+        .iter()
+        .find(|p| p.is_file() && !p.with_extension("info.logged-out").exists());
+    let Some(path) = active_path else {
+        if candidates
+            .iter()
+            .any(|p| p.with_extension("info.logged-out").exists())
+        {
+            return Err(FetchError::msg("WorkBuddy 客户端已退出登录", 0));
+        }
+        return Err(FetchError::msg(
+            "未检测到 WorkBuddy 本机登录，可先登录客户端或手动填写凭据",
+            0,
+        ));
+    };
+    let raw = std::fs::read(path)
         .map_err(|_| FetchError::msg("未检测到 WorkBuddy 本机登录，可先登录客户端或手动填写凭据", 0))?;
     let root: Value =
         serde_json::from_slice(&raw).map_err(|_| FetchError::msg("WorkBuddy 客户端凭据格式无效", 30))?;
@@ -1079,6 +1096,7 @@ mod win_job {
     use std::process::Child;
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0008;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 
     #[repr(C)]
@@ -1140,7 +1158,14 @@ mod win_job {
             }
             let job = Self(handle);
             let mut info = JobObjectExtendedLimitInformation::default();
-            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // 内核级硬限制：
+            // 1. JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE：超时或中途取消时立即终止进程；
+            // 2. JOB_OBJECT_LIMIT_ACTIVE_PROCESS (ActiveProcessLimit = 1)：
+            //    严禁 agy.exe 派生任何子进程（包括 rundll32.exe 弹浏览器 OAuth 登录页、
+            //    cmd.exe / npx.cmd / node.exe / python MCP 进程等），彻底消除后台弹网页与提权窗。
+            info.basic_limit_information.limit_flags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            info.basic_limit_information.active_process_limit = 1;
             let ok = unsafe {
                 SetInformationJobObject(
                     job.0,
@@ -1172,15 +1197,18 @@ mod win_job {
     }
 }
 
-fn run_cli_with_timeout(
-    exe: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<(Option<i32>, Vec<u8>, Vec<u8>), FetchError> {
-    let mut cmd = Command::new(exe);
-    cmd.args(args)
-        .current_dir(std::env::temp_dir())
+#[cfg(windows)]
+const WIN_ERROR_ELEVATION_REQUIRED: i32 = 740;
+
+fn configure_isolated_cli_command(cmd: &mut Command) {
+    cmd.current_dir(std::env::temp_dir())
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        // 清空 PATH 并移除 ComSpec / PATHEXT：阻止 agy 内嵌语言服务在后台探测额度时
+        // 拉起用户配置的 npx / cmd / python MCP 子进程（既消除额外开销，也避免命中
+        // AppCompatFlags RUNASADMIN 弹出 Windows 740 权限提升对话框）。
+        .env("PATH", "")
+        .env_remove("ComSpec")
+        .env_remove("PATHEXT")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1188,35 +1216,129 @@ fn run_cli_with_timeout(
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        // 覆盖 AppCompatFlags\Layers 中的 RUNASADMIN 标记，禁止后台子进程触发 UAC 提权弹窗。
+        cmd.env("__COMPAT_LAYER", "RunAsInvoker")
+            .creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+fn map_cli_spawn_error(err: &std::io::Error) -> FetchError {
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(WIN_ERROR_ELEVATION_REQUIRED) {
+        return FetchError::msg("Antigravity CLI 需要管理员权限，已跳过后台探测", 300);
+    }
+    #[cfg(not(windows))]
+    let _ = err;
+    FetchError::msg("无法启动 Antigravity CLI，请检查安装状态", 30)
+}
+
+const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(18);
+const AGY_CREDITS_TIMEOUT: Duration = Duration::from_secs(10);
+const OAUTH_SNIFF_TAIL_BYTES: usize = 2048;
+
+fn is_interactive_oauth_prompt(bytes: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    [
+        "accounts.google.com/o/oauth2",
+        "please visit the url to log in",
+        "open this url in your local browser",
+        "authentication required",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub(crate) fn run_cli_with_timeout(
+    exe: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Option<i32>, Vec<u8>, Vec<u8>), FetchError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(FetchError::msg("操作已取消", 0));
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| FetchError::msg("无法启动 Antigravity CLI，请检查安装状态", 30))?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    configure_isolated_cli_command(&mut cmd);
+
+    let mut child = cmd.spawn().map_err(|err| map_cli_spawn_error(&err))?;
     #[cfg(windows)]
     let mut job = win_job::KillOnCloseJob::create_and_assign(&child);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let oauth_prompt_seen = Arc::new(AtomicBool::new(false));
+    let oauth_out_flag = Arc::clone(&oauth_prompt_seen);
+    let oauth_err_flag = Arc::clone(&oauth_prompt_seen);
 
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(pipe) = stdout_pipe {
-            let _ = pipe.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut buf);
+        let max_len = (MAX_RESPONSE_BYTES + 1) as usize;
+        if let Some(mut pipe) = stdout_pipe {
+            let mut chunk = [0u8; 4096];
+            while buf.len() < max_len {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = max_len.saturating_sub(buf.len());
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                        let tail = &buf[buf.len().saturating_sub(OAUTH_SNIFF_TAIL_BYTES)..];
+                        if is_interactive_oauth_prompt(tail) {
+                            oauth_out_flag.store(true, Ordering::Release);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
         }
         buf
     });
     let err_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe {
-            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+        if let Some(mut pipe) = stderr_pipe {
+            let mut chunk = [0u8; 4096];
+            while buf.len() < 64 * 1024 {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = (64usize * 1024).saturating_sub(buf.len());
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                        let tail = &buf[buf.len().saturating_sub(OAUTH_SNIFF_TAIL_BYTES)..];
+                        if is_interactive_oauth_prompt(tail) {
+                            oauth_err_flag.store(true, Ordering::Release);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
         }
         buf
     });
 
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            #[cfg(windows)]
+            drop(job.take());
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(FetchError::msg("操作已取消", 0));
+        }
+        if oauth_prompt_seen.load(Ordering::Acquire) {
+            #[cfg(windows)]
+            drop(job.take());
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err(FetchError::msg(
+                "Antigravity CLI 登录状态暂不可用，请确认已登录或网络通畅",
+                300,
+            ));
+        }
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
@@ -1247,6 +1369,15 @@ fn run_cli_with_timeout(
     drop(job.take());
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(FetchError::msg("操作已取消", 0));
+    }
+    if oauth_prompt_seen.load(Ordering::Acquire) {
+        return Err(FetchError::msg(
+            "Antigravity CLI 登录状态暂不可用，请确认已登录或网络通畅",
+            300,
+        ));
+    }
     if stdout.len() as u64 > MAX_RESPONSE_BYTES {
         return Err(FetchError::msg("Antigravity CLI 输出超限", 60));
     }
@@ -1289,12 +1420,29 @@ fn classify_antigravity_cli_failure(stderr: &[u8], stdout: &[u8], json: &Value) 
     }
 }
 
-pub(crate) fn fetch_antigravity(now_ts: i64) -> Result<AiAccountSnapshot, FetchError> {
+pub(crate) fn fetch_antigravity(
+    now_ts: i64,
+    cancel: Option<&AtomicBool>,
+) -> Result<AiAccountSnapshot, FetchError> {
     let Some(exe) = detect_antigravity_cli() else {
         return Err(FetchError::msg(ANTIGRAVITY_MISSING_MSG, 0));
     };
-    let (code, stdout, stderr) = run_cli_with_timeout(
-        &exe,
+    fetch_antigravity_with_runner(now_ts, cancel, |args, timeout, cancel_tok| {
+        run_cli_with_timeout(&exe, args, timeout, cancel_tok)
+    })
+}
+
+fn fetch_antigravity_with_runner(
+    now_ts: i64,
+    cancel: Option<&AtomicBool>,
+    mut runner: impl FnMut(
+        &[&str],
+        Duration,
+        Option<&AtomicBool>,
+    ) -> Result<(Option<i32>, Vec<u8>, Vec<u8>), FetchError>,
+) -> Result<AiAccountSnapshot, FetchError> {
+    // `/usage` 若触发交互式 OAuth 提示、超时或被用户取消，`?` 立即返回，绝不再串联执行 `/credits`！
+    let (code, stdout, stderr) = runner(
         &[
             "--disable-slash-commands=false",
             "-p",
@@ -1302,15 +1450,23 @@ pub(crate) fn fetch_antigravity(now_ts: i64) -> Result<AiAccountSnapshot, FetchE
             "--output-format",
             "json",
         ],
-        Duration::from_secs(20),
+        AGY_USAGE_TIMEOUT,
+        cancel,
     )?;
+    let out_tail = &stdout[stdout.len().saturating_sub(OAUTH_SNIFF_TAIL_BYTES)..];
+    let err_tail = &stderr[stderr.len().saturating_sub(OAUTH_SNIFF_TAIL_BYTES)..];
+    if is_interactive_oauth_prompt(out_tail) || is_interactive_oauth_prompt(err_tail) {
+        return Err(FetchError::msg(
+            "Antigravity CLI 登录状态暂不可用，请确认已登录或网络通畅",
+            300,
+        ));
+    }
     let usage_json = serde_json::from_slice::<Value>(strip_utf8_bom(&stdout)).unwrap_or(Value::Null);
     if code != Some(0) || agy_report_data(&usage_json, "usage").is_none() {
         return Err(classify_antigravity_cli_failure(&stderr, &stdout, &usage_json));
     }
 
-    let credits_json = run_cli_with_timeout(
-        &exe,
+    let credits_res = runner(
         &[
             "--disable-slash-commands=false",
             "-p",
@@ -1318,10 +1474,13 @@ pub(crate) fn fetch_antigravity(now_ts: i64) -> Result<AiAccountSnapshot, FetchE
             "--output-format",
             "json",
         ],
-        Duration::from_secs(15),
-    )
-    .ok()
-    .and_then(|(c_code, c_out, _)| {
+        AGY_CREDITS_TIMEOUT,
+        cancel,
+    );
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(FetchError::msg("操作已取消", 0));
+    }
+    let credits_json = credits_res.ok().and_then(|(c_code, c_out, _)| {
         (c_code == Some(0))
             .then(|| serde_json::from_slice::<Value>(strip_utf8_bom(&c_out)).ok())
             .flatten()
@@ -1684,5 +1843,232 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_cli_isolation_env_and_elevation_error_handling() {
+        let mut cmd = Command::new("agy");
+        configure_isolated_cli_command(&mut cmd);
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_ascii_uppercase(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            envs.get("AGY_CLI_DISABLE_AUTO_UPDATE")
+                .and_then(|v| v.as_deref()),
+            Some("true")
+        );
+        assert_eq!(envs.get("PATH").and_then(|v| v.as_deref()), Some(""));
+        assert_eq!(envs.get("COMSPEC"), Some(&None));
+        assert_eq!(envs.get("PATHEXT"), Some(&None));
+        #[cfg(windows)]
+        assert_eq!(
+            envs.get("__COMPAT_LAYER").and_then(|v| v.as_deref()),
+            Some("RunAsInvoker")
+        );
+
+        #[cfg(windows)]
+        {
+            let err740 = std::io::Error::from_raw_os_error(WIN_ERROR_ELEVATION_REQUIRED);
+            let mapped = map_cli_spawn_error(&err740);
+            assert_eq!(
+                mapped.message,
+                "Antigravity CLI 需要管理员权限，已跳过后台探测"
+            );
+            assert_eq!(mapped.cooldown_secs, 300);
+        }
+
+        let generic = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        let mapped_generic = map_cli_spawn_error(&generic);
+        assert_eq!(
+            mapped_generic.message,
+            "无法启动 Antigravity CLI，请检查安装状态"
+        );
+        assert_eq!(mapped_generic.cooldown_secs, 30);
+
+        assert!(is_interactive_oauth_prompt(
+            b"Authentication required. Please visit the URL to log in:\n  https://accounts.google.com/o/oauth2/auth?client_id=123"
+        ));
+        assert!(is_interactive_oauth_prompt(
+            b"Open this URL in your local browser to sign in: https://example.com"
+        ));
+        assert!(!is_interactive_oauth_prompt(
+            b"{\"status\":\"SUCCESS\",\"usage\":{}}"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win_job_blocks_grandchild_process_spawn_at_kernel_level() {
+        // 使用 powershell 在 ActiveProcessLimit=1 的 Job 内尝试派生子进程，验证内核必然拦截。
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "try { Start-Process -FilePath 'where.exe' -ArgumentList 'where.exe' -Wait -NoNewWindow -ErrorAction Stop; exit 0 } catch { exit 42 }",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+
+        let mut child = cmd.spawn().expect("spawn powershell test harness");
+        let job = win_job::KillOnCloseJob::create_and_assign(&child)
+            .expect("Windows 10/11 should create and assign ActiveProcessLimit=1 Job Object");
+        let status = child.wait().expect("wait test child");
+        drop(job);
+        assert_eq!(
+            status.code(),
+            Some(42),
+            "ActiveProcessLimit=1 必须在内核层拦截一切孙进程（如 rundll32 / 浏览器）启动"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn oauth_sniffer_kills_stdout_and_stderr_prompts_fast_and_skips_credits_and_honors_cancel() {
+        assert_eq!(AGY_USAGE_TIMEOUT, Duration::from_secs(18));
+        assert_eq!(AGY_CREDITS_TIMEOUT, Duration::from_secs(10));
+
+        // 1. OAuth prompt printed on STDOUT after > 4 KiB padding kills hanging child immediately without waiting 18s
+        let pad = "X".repeat(5000);
+        let t0 = Instant::now();
+        let err_stdout = run_cli_with_timeout(
+            Path::new("powershell.exe"),
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "[Console]::Out.WriteLine('{pad}'); [Console]::Out.WriteLine('Please visit the URL to log in: https://accounts.google.com/o/oauth2/auth'); [Console]::Out.Flush(); Start-Sleep -Seconds 25"
+                ),
+            ],
+            Duration::from_secs(18),
+            None,
+        )
+        .expect_err("stdout OAuth prompt must abort CLI immediately");
+        assert!(
+            t0.elapsed() < Duration::from_secs(8),
+            "stdout OAuth sniffer must abort quickly, took {:?}",
+            t0.elapsed()
+        );
+        assert!(err_stdout.message.contains("登录状态暂不可用"));
+
+        // 2. OAuth prompt printed on STDERR kills hanging child immediately
+        let t1 = Instant::now();
+        let err_stderr = run_cli_with_timeout(
+            Path::new("powershell.exe"),
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Error.WriteLine('Authentication required: open this url in your local browser'); [Console]::Error.Flush(); Start-Sleep -Seconds 25",
+            ],
+            Duration::from_secs(18),
+            None,
+        )
+        .expect_err("stderr OAuth prompt must abort CLI immediately");
+        assert!(t1.elapsed() < Duration::from_secs(8));
+        assert!(err_stderr.message.contains("登录状态暂不可用"));
+
+        // 3. Cancel token kills sleeping CLI child promptly (~40ms poll)
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let t2 = Instant::now();
+        let cancelled = run_cli_with_timeout(
+            Path::new("powershell.exe"),
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 25",
+            ],
+            Duration::from_secs(18),
+            Some(cancel.as_ref()),
+        )
+        .expect_err("cancel flag must terminate child process");
+        assert!(
+            t2.elapsed() < Duration::from_secs(5),
+            "cancel should stop child promptly, took {:?}",
+            t2.elapsed()
+        );
+        assert_eq!(cancelled.cooldown_secs, 0);
+
+        // 4. `fetch_antigravity_with_runner`: when `/usage` fails with OAuth prompt OR timeout, `/credits` is NEVER executed;
+        //    and when `/usage` succeeds, `/usage` uses 18s timeout and `/credits` uses 10s timeout.
+        let mut oauth_calls = Vec::new();
+        let oauth_res = fetch_antigravity_with_runner(1_800_000_000, None, |args, timeout, _| {
+            oauth_calls.push((args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(), timeout));
+            Err(FetchError::msg(
+                "Antigravity CLI 登录状态暂不可用，请确认已登录或网络通畅",
+                300,
+            ))
+        });
+        assert!(oauth_res.is_err());
+        assert_eq!(oauth_calls.len(), 1, "OAuth failure on /usage must NEVER invoke /credits");
+        assert_eq!(oauth_calls[0].1, Duration::from_secs(18));
+
+        let mut timeout_calls = Vec::new();
+        let timeout_res = fetch_antigravity_with_runner(1_800_000_000, None, |args, timeout, _| {
+            timeout_calls.push((args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(), timeout));
+            Err(FetchError::msg("Antigravity 额度查询超时", 60))
+        });
+        assert!(timeout_res.is_err());
+        assert_eq!(timeout_calls.len(), 1, "Timeout on /usage must NEVER invoke /credits");
+
+        let mut ok_calls = Vec::new();
+        let ok_res = fetch_antigravity_with_runner(1_800_000_000, None, |args, timeout, _| {
+            ok_calls.push((args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(), timeout));
+            if args.contains(&"/usage") {
+                Ok((
+                    Some(0),
+                    serde_json::to_vec(&json!({
+                        "status": "SUCCESS",
+                        "num_turns": 0,
+                        "usage": { "total_tokens": 0 },
+                        "command": {
+                            "name": "usage",
+                            "data": {
+                                "groups": [{
+                                    "name": "Gemini",
+                                    "buckets": [{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.5}]
+                                }]
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                    Vec::new(),
+                ))
+            } else {
+                Ok((
+                    Some(0),
+                    serde_json::to_vec(&json!({
+                        "status": "SUCCESS",
+                        "num_turns": 0,
+                        "usage": { "total_tokens": 0 },
+                        "command": { "name": "credits", "data": { "remaining_credits": 100.0 } }
+                    }))
+                    .unwrap(),
+                    Vec::new(),
+                ))
+            }
+        })
+        .expect("healthy /usage + /credits should parse");
+        assert_eq!(ok_calls.len(), 2);
+        assert_eq!(ok_calls[0].1, Duration::from_secs(18));
+        assert_eq!(ok_calls[1].1, Duration::from_secs(10));
+        assert_eq!(ok_res.wallet.unwrap().remaining, 100.0);
     }
 }

@@ -1,4 +1,4 @@
-use super::{ActiveDrawer, StageCommand, StageRenderer};
+use super::{safe_clamp_f32, ActiveDrawer, StageCommand, StageRenderer};
 use crate::assist::mail_otp::{MailConnectionPhase, MailStatusSnapshot};
 use crate::assist::safe_clipboard::{
     classify_clip_text, clip_line_count, copy_from_history, preview_single_line, ClipKind,
@@ -20,31 +20,20 @@ use crate::ui::theme::{
     paint_treasure_bag_cushion, pill_action_button, reserve_card_shadow, set_active_drawer_scale,
     tfont, tfont_w, DesktopSkinPalette, PawBagIcon, PawCushionStyle, Surface, TypeRole, Weight,
 };
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Timelike};
 use eframe::egui::{
     self, Color32, CursorIcon, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
 
-const NEST_DRAWER_SIZE: Vec2 = Vec2::new(226.0, 180.0);
+use crate::shell::native_stage::INTERACTION_PANEL_SIZE;
 const NEST_CONTENT_SCALE: f32 = 0.69;
 
 const fn nest_drawer_height(mode: PetDisplayMode) -> f32 {
     match mode {
-        PetDisplayMode::Daily => NEST_DRAWER_SIZE.y,
+        PetDisplayMode::Daily => INTERACTION_PANEL_SIZE.y,
         PetDisplayMode::Office => 126.0,
         PetDisplayMode::Docked => 116.0,
         PetDisplayMode::Hidden => 96.0,
-    }
-}
-
-#[inline]
-fn safe_clamp_f32(val: f32, lo: f32, hi: f32) -> f32 {
-    let lo = if lo.is_finite() { lo } else { 0.0 };
-    let hi = if hi.is_finite() { hi.max(lo) } else { lo };
-    if val.is_finite() {
-        val.clamp(lo, hi)
-    } else {
-        lo
     }
 }
 
@@ -169,7 +158,7 @@ impl StageRenderer {
             };
             let margin_edge = if fixed_nest { 4.0 / stage_zoom } else { 6.0 };
             let card_w = if fixed_nest {
-                (NEST_DRAWER_SIZE.x / stage_zoom).min((stage_w - 2.0 * margin_edge).max(1.0))
+                (INTERACTION_PANEL_SIZE.x / stage_zoom).min((stage_w - 2.0 * margin_edge).max(1.0))
             } else if narrow_canvas {
                 (336.0 * d_s).min((stage_w - 12.0).max(1.0))
             } else {
@@ -468,23 +457,7 @@ pub(super) fn split_row_right_first(
     add_left: impl FnOnce(&mut egui::Ui),
     add_right: impl FnOnce(&mut egui::Ui),
 ) {
-    let w = ui.available_width().max(40.0);
-    ui.allocate_ui_with_layout(
-        Vec2::new(w, min_h),
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            add_right(ui);
-            let rem_w = ui.available_width().max(24.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(rem_w, min_h),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_max_width(rem_w);
-                    add_left(ui);
-                },
-            );
-        },
-    );
+    crate::ui::theme::controls::split_row_layout(ui, min_h, 40.0, 24.0, false, add_left, add_right);
 }
 
 /// 桌宠互动高对比磨砂动作磁贴：深浅壁纸下均具轻盈边框质感，激活态升起实体胶囊并点亮焦糖微光锚点。
@@ -918,34 +891,6 @@ fn render_bed_drawer(
         }
         PetDisplayMode::Office => {
             let tile_h = 26.2 * s;
-            let office_actions = [
-                (
-                    "抬眼看看",
-                    active_sitting == Some(SittingAction::Blink),
-                    StageCommand::RequestSittingAction(SittingAction::Blink),
-                ),
-                (
-                    "抬爪打招呼",
-                    active_sitting == Some(SittingAction::RaisePaw),
-                    StageCommand::RequestSittingAction(SittingAction::RaisePaw),
-                ),
-                ("伸个懒腰", false, StageCommand::TriggerCatStretchOnly),
-            ];
-            let tile_w_3 = (full_w - 2.0 * gap) / 3.0;
-            nest_section_eyebrow(ui, "办公互动", &skin, s);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (label, selected, command) in office_actions {
-                    if nest_action_tile_btn(ui, label, selected, Vec2::new(tile_w_3, tile_h), &skin, s)
-                        .clicked()
-                    {
-                        commands.push(command);
-                        *close_drawer = true;
-                    }
-                }
-            });
-
-            ui.add_space(1.5 * s);
             let scale_pct = (settings.stage_scale * 100.0).round() as u32;
             let size_items = [
                 ("小巧", scale_pct <= 85, StageCommand::SetStageScalePercent(80), false),
@@ -2079,7 +2024,15 @@ fn render_yarn_drawer(
                     continue;
                 }
                 let mut done = item.is_done(&today_str);
+                let was_done = done;
                 let repeating = item.is_repeating();
+                let remind_time = item.normalized_remind_time();
+                let due_undone = !was_done
+                    && item.is_due_undone(
+                        today_date,
+                        &today_str,
+                        (now.hour() * 60 + now.minute()) as u16,
+                    );
                 split_row_right_first(
                     ui,
                     22.5 * s,
@@ -2100,6 +2053,25 @@ fn render_yarn_drawer(
                     |ui| {
                         if drawer_micro_btn(ui, "×", true, &skin, s).clicked() {
                             delete_todo = Some(idx);
+                        }
+                        if let Some(rt) = remind_time.as_deref() {
+                            let badge = if item.nag_until_done {
+                                format!("{rt}·催")
+                            } else {
+                                rt.to_owned()
+                            };
+                            let col = if due_undone {
+                                skin.coral
+                            } else if was_done {
+                                skin.text_muted
+                            } else {
+                                skin.caramel
+                            };
+                            ui.label(
+                                egui::RichText::new(badge)
+                                    .font(f_loop.clone())
+                                    .color(col),
+                            );
                         }
                         if repeating {
                             ui.label(

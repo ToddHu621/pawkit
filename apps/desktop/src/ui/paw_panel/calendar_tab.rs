@@ -1,6 +1,8 @@
 //! 日程分页：7×6 交互月历、当日日程流与本机日程内联新建/编辑表单。
 
-use super::tab_helpers::{fit_single_line_galley, island_pill_btn_role, mix_tint};
+use super::tab_helpers::{
+    fit_single_line_galley, island_pill_btn_role, mix_tint, text_edit_wants_focus,
+};
 use super::*;
 use crate::assist::calendar::{
     events_on_day, month_grid, month_start, occurs_on, shift_month, CalendarEvent, CalendarSource,
@@ -892,7 +894,7 @@ impl PawPanelState {
                     ui.painter()
                         .rect_filled(icon_rect.shrink(1.0 * s), 4.5 * s, skin.hover_fill);
                 }
-                let stroke_col = if resp.has_focus() || picker_active {
+                let stroke_col = if text_edit_wants_focus(&resp) || picker_active {
                     opaque_accent
                 } else {
                     idle_stroke
@@ -958,7 +960,7 @@ impl PawPanelState {
             title_resp.request_focus();
             draft.focus_title_once = false;
         }
-        let title_stroke = if title_resp.has_focus() {
+        let title_stroke = if text_edit_wants_focus(&title_resp) {
             opaque_accent
         } else {
             idle_stroke

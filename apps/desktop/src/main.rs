@@ -25,6 +25,8 @@ struct DesktopPawGeometry {
     panel_size_pt: Option<(i32, i32)>,
     avoid_bubble: bool,
     office_desk: bool,
+    perch_target: Option<(i32,i32)>,
+    bag_destination: Option<(i32, i32)>,
 }
 
 impl DesktopPawGeometry {
@@ -40,6 +42,8 @@ impl DesktopPawGeometry {
             panel_size_pt,
             avoid_bubble: panel_size_pt.is_some() && app.bubble.is_some(),
             office_desk: app.settings.office_mode && app.settings.edge_dock.is_none(),
+            bag_destination: app.stage.bag_chase.map(|c| { let [x, y] = c.destination(); (x.round() as i32, y.round() as i32) }),
+            perch_target: app.stage.window_perch.map(|p| { let [x,y]=p.target(); (x.round() as i32,y.round() as i32) }),
         }
     }
 }
@@ -460,7 +464,7 @@ impl eframe::App for Shell {
             self.app.want_reset_pos = false;
             if let Some(native) = &mut self.native {
                 if let Some(dock) = docked {
-                    let vp = StageViewport::for_peek(has_drawer);
+                    let vp = StageViewport::for_peek_at_scale(has_drawer, self.app.settings.stage_scale);
                     self.app.renderer.viewport = Some(vp);
                     self.app.viewport_expanded = has_drawer;
                     if let Some((resolved, along_pt)) = native.place_edge_docked(
@@ -483,6 +487,7 @@ impl eframe::App for Shell {
                         self.app.settings.full_pos
                     };
                     let extra_bounds = self.app.desktop_paw_extra_bounds(media_playing, ppp);
+                    let span = self.app.pet_excursion_screen_span();
                     if let Some((resolved_origin, vp, wa, size_changed)) = native
                         .sync_desktop_viewport_with_extra(
                             self.app.stage.behavior.x as f32,
@@ -491,13 +496,15 @@ impl eframe::App for Shell {
                             desktop_expanded,
                             extra_bounds,
                             ppp,
-                            saved,
-                            self.app.last_work_area_px,
+                            span.map(|(origin, _)| origin).or(saved),
+                            span.map(|(_, area)| area).or(self.app.last_work_area_px),
                         )
                     {
                         self.app.renderer.viewport = Some(vp);
                         self.app.viewport_expanded = desktop_expanded;
-                        self.app.last_work_area_px = Some(wa);
+                        if span.is_none() {
+                            self.app.last_work_area_px = Some(wa);
+                        }
                         if compact && self.app.settings.compact_pos.is_none() {
                             self.app.settings.compact_pos = Some(resolved_origin);
                         } else if !compact && self.app.settings.full_pos.is_none() {
@@ -622,7 +629,7 @@ impl eframe::App for Shell {
                         self.app.settings.edge_dock_anchor_px =
                             cursor_now.map(|(cx, cy)| [cx as f32, cy as f32]);
                         self.app.stage.behavior.set_edge_peek(true);
-                        let vp = StageViewport::for_peek(has_drawer_after);
+                        let vp = StageViewport::for_peek_at_scale(has_drawer_after, self.app.settings.stage_scale);
                         self.app.renderer.viewport = Some(vp);
                         if let Some((resolved, along_pt)) = native.place_edge_docked(
                             edge,
@@ -673,7 +680,7 @@ impl eframe::App for Shell {
                         if let Some((cx, cy)) = cursor_now {
                             self.app.settings.edge_dock_anchor_px = Some([cx as f32, cy as f32]);
                         }
-                        let vp = StageViewport::for_peek(has_drawer_after);
+                        let vp = StageViewport::for_peek_at_scale(has_drawer_after, self.app.settings.stage_scale);
                         self.app.renderer.viewport = Some(vp);
                         if let Some((resolved, along_pt)) = native.place_edge_docked(
                             cur_edge,
@@ -690,7 +697,7 @@ impl eframe::App for Shell {
                     }
                     (None, _) => {
                         if let Some((wx, wy)) = native.window_pos_px() {
-                            let drag_vp = self.app.renderer.viewport.unwrap_or_else(|| {
+                            let mut drag_vp = self.app.renderer.viewport.unwrap_or_else(|| {
                                 StageViewport::for_desktop(
                                     self.app.stage.behavior.x as f32,
                                     compact_after,
@@ -699,6 +706,9 @@ impl eframe::App for Shell {
                                 )
                             });
                             let base_ox = if compact_after { COMPACT_X_OFFSET } else { 0.0 };
+                            let carry = self.app.take_perch_drag_offset();
+                            drag_vp.cam_x -= carry[0];
+                            drag_vp.cam_y -= carry[1];
                             let cat_screen_pt = (
                                 wx + ((self.app.stage.behavior.x as f32 + base_ox - drag_vp.cam_x)
                                     * ppp)
@@ -807,7 +817,125 @@ impl Shell {
     }
 }
 
+fn parse_ai_hook_source_arg() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--ai-hook" {
+            return Some(args.next().unwrap_or_default());
+        }
+        if let Some(rest) = arg.strip_prefix("--ai-hook=") {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn hook_noop_stdout_bytes(source: &str) -> Option<&'static [u8]> {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "cursor" | "cursor_agent" | "cursor-agent" => Some(b"{\"continue\":true}\n"),
+        "gemini" | "gemini_cli" | "gemini-cli" => Some(b"{}\n"),
+        _ => None,
+    }
+}
+
+fn write_hook_noop_stdout(source: &str, mut writer: impl std::io::Write) {
+    if let Some(bytes) = hook_noop_stdout_bytes(source) {
+        let _ = writer.write_all(bytes);
+        let _ = writer.flush();
+    }
+}
+
+fn emit_hook_noop_stdout(source: &str) {
+    let stdout = std::io::stdout();
+    write_hook_noop_stdout(source, stdout.lock());
+}
+
+/// 极速 fail-open 外部 AI Hook 转发子命令（`pawkit.exe --ai-hook <source>`）：
+/// - 对要求 JSON stdout 的宿主（Cursor 输出 `{"continue":true}\n`、Gemini CLI 输出 `{}\n`）在所有退出路径输出合规响应，其余宿主保持 0 字节透传；
+/// - 绝不输出任何 stderr，绝不阻塞或返回非零退出码；
+/// - 设置 `PAWKIT_SKIP_HOOKS=1` 或 `true` 时立即放行退出；
+/// - 最多读取 256 KiB stdin，归一化后通过本地回环短超时转发给运行中的小兜主进程。
+fn run_ai_hook_cli(source: &str) {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, SocketAddr, TcpStream};
+
+    if let Ok(skip) = std::env::var("PAWKIT_SKIP_HOOKS") {
+        let t = skip.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            emit_hook_noop_stdout(source);
+            return;
+        }
+    }
+
+    let raw = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("pawkit-hook-stdin".into())
+            .spawn(move || {
+                let mut buf = String::new();
+                let stdin = std::io::stdin();
+                let _ = stdin.lock().take(256 * 1024).read_to_string(&mut buf);
+                let _ = tx.send(buf);
+            });
+        match rx.recv_timeout(Duration::from_millis(800)) {
+            Ok(buf) => buf,
+            Err(_) => {
+                emit_hook_noop_stdout(source);
+                std::process::exit(0);
+            }
+        }
+    };
+    if raw.trim().is_empty() {
+        emit_hook_noop_stdout(source);
+        return;
+    }
+
+    let Some(fwd) = pawkit::assist::ai_sessions::normalize_external_hook_payload(source, &raw)
+    else {
+        emit_hook_noop_stdout(source);
+        return;
+    };
+    let Some((port, token)) = pawkit::shell::notice_server::read_hook_bridge_endpoint() else {
+        emit_hook_noop_stdout(source);
+        return;
+    };
+    let Some(frame) = pawkit::shell::notice_server::format_ai_hook_forward_frame(&token, &fwd)
+    else {
+        emit_hook_noop_stdout(source);
+        return;
+    };
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        emit_hook_noop_stdout(source);
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    if stream.write_all(&frame).is_ok() {
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+        let mut ack = [0u8; 64];
+        let _ = stream.read(&mut ack);
+    }
+    emit_hook_noop_stdout(source);
+}
+
 fn main() {
+    if let Some(source) = parse_ai_hook_source_arg() {
+        run_ai_hook_cli(&source);
+        return;
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Diagnostics::Debug::{
+            SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX,
+        };
+        let _ = SetErrorMode(
+            SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX,
+        );
+    }
     diagnostics::wait_for_previous_instance();
     let Some(_instance) = tray::acquire_single_instance_or_wake() else {
         return;
@@ -865,5 +993,45 @@ fn main() {
 
     if let Err(err) = run_result {
         diagnostics::report("小兜启动失败", &err.to_string());
+    }
+}
+
+#[cfg(test)]
+mod hook_stdout_tests {
+    use super::{hook_noop_stdout_bytes, write_hook_noop_stdout};
+
+    #[test]
+    fn cursor_and_gemini_emit_required_json_while_other_providers_stay_silent() {
+        for cursor_alias in ["cursor", "cursor_agent", "cursor-agent", "Cursor"] {
+            let mut out = Vec::new();
+            write_hook_noop_stdout(cursor_alias, &mut out);
+            assert_eq!(out, b"{\"continue\":true}\n", "alias={cursor_alias}");
+            let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(parsed["continue"], true);
+        }
+
+        for gemini_alias in ["gemini", "gemini_cli", "gemini-cli", "Gemini"] {
+            let mut out = Vec::new();
+            write_hook_noop_stdout(gemini_alias, &mut out);
+            assert_eq!(out, b"{}\n", "alias={gemini_alias}");
+            let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert!(parsed.is_object());
+        }
+
+        for passthrough in [
+            "claude",
+            "claude_code",
+            "codex",
+            "workbuddy",
+            "codebuddy",
+            "windsurf",
+            "qwen",
+            "antigravity",
+        ] {
+            assert!(hook_noop_stdout_bytes(passthrough).is_none());
+            let mut out = Vec::new();
+            write_hook_noop_stdout(passthrough, &mut out);
+            assert!(out.is_empty(), "expected 0-byte stdout for {passthrough}");
+        }
     }
 }

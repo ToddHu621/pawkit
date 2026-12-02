@@ -30,7 +30,7 @@ fn matches_avoidance_rule(path: &str, settings: &crate::config::Settings) -> boo
 }
 
 #[cfg(windows)]
-pub(crate) use native::{foreground_overlaps_top_capsule, running_avoidance_apps};
+pub(crate) use native::{foreground_overlaps_top_capsule, is_external_app_window, running_avoidance_apps};
 
 #[cfg(not(windows))]
 pub(crate) fn running_avoidance_apps() -> Vec<AvoidanceApp> {
@@ -71,7 +71,7 @@ mod native {
         }
     }
 
-    fn is_external_app_window(hwnd: HWND) -> bool {
+    pub(crate) fn is_external_app_window(hwnd: HWND) -> bool {
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() {
                 return false;

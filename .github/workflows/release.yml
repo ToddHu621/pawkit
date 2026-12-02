@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build-and-publish:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Resolve and validate release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "${{ github.ref_name }}".Trim()
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Release tag must match vMAJOR.MINOR.PATCH, got: $tag"
+          }
+          $cargoVersion = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+          if ($tag -ne "v$cargoVersion") {
+            throw "Tag ($tag) does not match Cargo.toml workspace version (v$cargoVersion). Run tooling/build/bump-version.ps1 first."
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$cargoVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Package portable ZIP and NSIS Setup installer
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $PWD "dist/ci-release"
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\tooling\build\package.ps1 -OutputDirectory $outDir
+          if ($LASTEXITCODE -ne 0) {
+            throw "package.ps1 failed with exit code $LASTEXITCODE"
+          }
+          $ver = "${{ steps.meta.outputs.version }}"
+          $setup = Join-Path $outDir "Pawkit-Setup-v$ver-x64.exe"
+          $zip = Join-Path $outDir "Pawkit-v$ver-windows-x64.zip"
+          $sums = Join-Path $outDir "SHA256SUMS.txt"
+          foreach ($f in @($setup, $zip, $sums)) {
+            if (-not (Test-Path -LiteralPath $f -PathType Leaf) -or (Get-Item -LiteralPath $f).Length -le 0) {
+              throw "Expected release artifact missing or empty: $f"
+            }
+          }
+          Get-Content -LiteralPath $sums
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $changelog = Get-Content -LiteralPath CHANGELOG.md -Raw -Encoding UTF8
+          $pattern = "(?ms)^## \[$([regex]::Escape($tag))\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+          $m = [regex]::Match($changelog, $pattern)
+          if ($m.Success -and $m.Groups[1].Value.Trim().Length -gt 0) {
+            $body = $m.Groups[1].Value.Trim() -replace "(?m)^---\s*$", ""
+            [IO.File]::WriteAllText((Join-Path $PWD "dist/ci-release/RELEASE_NOTES.md"), $body.Trim(), [Text.UTF8Encoding]::new($false))
+            "has_notes=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "has_notes=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = Join-Path $PWD "dist/ci-release"
+          $assets = @(
+            (Join-Path $outDir "Pawkit-Setup-v$ver-x64.exe"),
+            (Join-Path $outDir "Pawkit-v$ver-windows-x64.zip"),
+            (Join-Path $outDir "SHA256SUMS.txt")
+          )
+          $exists = $false
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+            gh release view $tag 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } finally {
+            $ErrorActionPreference = $prevEap
+          }
+
+          if ($exists) {
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed for $tag" }
+            if ("${{ steps.notes.outputs.has_notes }}" -eq "true") {
+              gh release edit $tag --notes-file (Join-Path $outDir "RELEASE_NOTES.md")
+              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed for $tag" }
+            }
+          } else {
+            $args = @("release", "create", $tag) + $assets + @("--title", "小兜 · Pawkit $tag", "--verify-tag")
+            if ("${{ steps.notes.outputs.has_notes }}" -eq "true") {
+              $args += @("--notes-file", (Join-Path $outDir "RELEASE_NOTES.md"))
+            } else {
+              $args += @("--generate-notes")
+            }
+            & gh @args
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed for $tag" }
+          }

@@ -13,7 +13,9 @@ pub use pawkit_plugin_mail_otp as mail_otp;
 pub use pawkit_plugin_messenger as messenger;
 pub use pawkit_plugin_clipboard as safe_clipboard;
 pub use pawkit_plugin_stock_watch as stock_watch;
+pub mod audio_mixer;
 pub(crate) mod shelf_metadata;
+pub mod toolbox_data;
 
 pub use ai_quota::{
     discover_local_accounts, AiAccount, AiAccountSnapshot, AiAccountStatus, AiDisplayMode,
@@ -580,7 +582,8 @@ pub fn open_file_or_reveal(path: &Path, reveal_in_folder: bool) {
                 CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
             };
             use windows::Win32::UI::Shell::{
-                ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW,
+                ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteExW,
+                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
             };
             use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -592,14 +595,15 @@ pub fn open_file_or_reveal(path: &Path, reveal_in_folder: bool) {
 
             let shell_open_path = |target: &Path| {
                 let wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-                let _ = ShellExecuteW(
-                    None,
-                    w!("open"),
-                    PCWSTR(wide.as_ptr()),
-                    None,
-                    None,
-                    SW_SHOWNORMAL,
-                );
+                let mut info = SHELLEXECUTEINFOW {
+                    cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                    fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+                    lpVerb: w!("open"),
+                    lpFile: PCWSTR(wide.as_ptr()),
+                    nShow: SW_SHOWNORMAL.0,
+                    ..Default::default()
+                };
+                let _ = ShellExecuteExW(&mut info);
             };
 
             if reveal_in_folder {

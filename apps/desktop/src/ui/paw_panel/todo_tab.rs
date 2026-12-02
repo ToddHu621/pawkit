@@ -1,9 +1,9 @@
 //! 单列待办清单：顶部常驻内联输入栏、左侧勾选沉底、行末「⋯」内联编辑与移除。
 
-use super::tab_helpers::fit_single_line_galley;
+use super::tab_helpers::{fit_single_line_galley, text_edit_wants_focus};
 use super::todo_theme::{todo_page_theme, TodoPageTheme};
 use super::*;
-use crate::config::TodoItem;
+use crate::config::{TodoItem, TodoPreset};
 use crate::ui::island_paint;
 use crate::ui::theme::{tfont, tfont_w, Surface, TypeRole};
 
@@ -11,8 +11,18 @@ pub(super) const TODO_PANEL_HEIGHT: f32 = 168.0;
 const BODY_HEIGHT: f32 = 111.0;
 const INPUT_HEIGHT: f32 = 29.0;
 const INPUT_GAP: f32 = 4.0;
+const SUBBAR_HEIGHT: f32 = 22.0;
+const SUBBAR_GAP: f32 = 3.0;
 const ROW_HEIGHT: f32 = 25.0;
 const ROW_GAP: f32 = 1.5;
+
+fn normalize_hhmm_input(raw: &str) -> Option<String> {
+    Settings::parse_hhmm(raw).map(|m| format!("{:02}:{:02}", m / 60, m % 60))
+}
+
+fn is_invalid_nonempty_hhmm(raw: &str) -> bool {
+    !raw.trim().is_empty() && normalize_hhmm_input(raw).is_none()
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum TodoComposer {
@@ -28,17 +38,22 @@ pub(super) enum TodoComposer {
         original_text: String,
         draft: String,
         repeat_mask: u8,
+        remind_time: String,
+        nag_until_done: bool,
         focus_once: bool,
     },
 }
 
 enum TodoAction {
     SubmitAdd,
+    ToggleTimeBar,
+    ApplyPreset(TodoPreset),
+    CloseTemplates,
     Toggle(usize),
     OpenMenu(usize),
     CloseMenu,
     StartEdit(usize),
-    CommitEdit,
+    CommitEdit { from_enter: bool },
     CancelEdit,
     Delete(usize),
 }
@@ -54,6 +69,20 @@ impl PawPanelState {
         self.todo_repeat_mask = 0;
         self.todo_repeat_open = false;
         self.todo_focus_input = false;
+        self.todo_remind_time.clear();
+        self.todo_nag = false;
+        self.todo_time_open = false;
+        self.todo_templates_open = false;
+    }
+
+    fn resolve_workplace_shift_times(&mut self, settings: &Settings) -> (String, String) {
+        self.toolbox_state.ensure_loaded();
+        let work_start = normalize_hhmm_input(&self.toolbox_state.store.salary.start_time)
+            .unwrap_or_else(|| "09:00".to_owned());
+        let offwork_time = normalize_hhmm_input(&settings.offwork_time)
+            .or_else(|| normalize_hhmm_input(&self.toolbox_state.store.salary.end_time))
+            .unwrap_or_else(|| "18:00".to_owned());
+        (work_start, offwork_time)
     }
 
     pub(super) fn render_tab_todo(
@@ -66,6 +95,7 @@ impl PawPanelState {
         let reduce_motion = body.settings.paw_reduce_motion;
         let date = body.now.date_naive();
         let today = date.to_string();
+        let now_minutes = (body.now.hour() * 60 + body.now.minute()) as u16;
         let ime_active = ui.ctx().viewport(|v| v.ime_owns_keys || v.ime_composing);
 
         // 校验正在展开菜单或行内编辑的索引仍指向当日有效任务
@@ -105,22 +135,51 @@ impl PawPanelState {
         }
         let is_empty = ordered.is_empty();
 
+        let (work_start, offwork_time) = if self.todo_templates_open || is_empty {
+            self.resolve_workplace_shift_times(body.settings)
+        } else {
+            (String::new(), String::new())
+        };
+
         let width = ui.available_width();
         ui.spacing_mut().item_spacing.y = 0.0;
         let (body_rect, _) = ui.allocate_exact_size(Vec2::new(width, BODY_HEIGHT * s), Sense::hover());
 
         let mut action: Option<TodoAction> = None;
         let mut editing_text = false;
+        let mut cursor_y = body_rect.top();
 
-        // ================= 第 1 行：常驻全宽内联输入栏 =================
-        let input_bar_rect = Rect::from_min_size(body_rect.min, Vec2::new(width, INPUT_HEIGHT * s));
+        // ================= 可选顶栏：职场快捷模板条 =================
+        if self.todo_templates_open {
+            let tpl_rect = Rect::from_min_size(
+                Pos2::new(body_rect.left(), cursor_y),
+                Vec2::new(width, SUBBAR_HEIGHT * s),
+            );
+            if let Some(tpl_act) =
+                render_templates_bar(ui, tpl_rect, &work_start, &offwork_time, theme, s)
+            {
+                action = Some(tpl_act);
+            }
+            cursor_y = tpl_rect.bottom() + SUBBAR_GAP * s;
+        }
+
+        // ================= 常驻全宽内联输入栏（含定时提醒入口） =================
+        let input_bar_rect = Rect::from_min_size(
+            Pos2::new(body_rect.left(), cursor_y),
+            Vec2::new(width, INPUT_HEIGHT * s),
+        );
+        cursor_y = input_bar_rect.bottom() + INPUT_GAP * s;
         let add_input_id = ui.make_persistent_id("paw_todo_inline_add_input");
+        let time_input_id = ui.make_persistent_id("paw_todo_sched_time_input");
         let (add_action, add_focused) = render_inline_add_bar(
             ui,
             input_bar_rect,
             add_input_id,
             &mut self.todo_draft,
             &mut self.todo_focus_input,
+            &self.todo_remind_time,
+            self.todo_nag,
+            self.todo_time_open,
             is_empty,
             ime_active,
             theme,
@@ -131,17 +190,57 @@ impl PawPanelState {
         }
         editing_text |= add_focused;
 
+        // ================= 可选内联定时提醒配置条 =================
+        let show_sched_bar = self.todo_time_open
+            && !self.todo_templates_open
+            && !matches!(self.todo_composer, TodoComposer::Edit { .. });
+        if show_sched_bar {
+            let sched_rect = Rect::from_min_size(
+                Pos2::new(body_rect.left(), cursor_y),
+                Vec2::new(width, SUBBAR_HEIGHT * s),
+            );
+            cursor_y = sched_rect.bottom() + SUBBAR_GAP * s;
+            let (sched_act, sched_focused) = render_inline_scheduler_bar(
+                ui,
+                sched_rect,
+                time_input_id,
+                add_input_id,
+                &mut self.todo_remind_time,
+                &mut self.todo_nag,
+                &mut self.todo_time_open,
+                !self.todo_draft.trim().is_empty(),
+                ime_active,
+                theme,
+                s,
+            );
+            if sched_act.is_some() && action.is_none() {
+                action = sched_act;
+            }
+            editing_text |= sched_focused;
+        }
+
         // ================= 下方正文：空态 / 单列可滚动任务列表 =================
-        let content_top = input_bar_rect.bottom() + INPUT_GAP * s;
         let content_rect = Rect::from_min_max(
-            Pos2::new(body_rect.left(), content_top),
+            Pos2::new(body_rect.left(), cursor_y.min(body_rect.bottom())),
             body_rect.max,
         );
 
         let mut menu_row_rect: Option<Rect> = None;
 
         if is_empty {
-            paint_empty_state(ui, content_rect, theme, s);
+            if let Some(empty_act) = render_empty_state(
+                ui,
+                content_rect,
+                self.todo_templates_open,
+                &work_start,
+                &offwork_time,
+                theme,
+                s,
+            ) {
+                if action.is_none() {
+                    action = Some(empty_act);
+                }
+            }
         } else {
             let list_w = content_rect.width().max(40.0 * s);
             let mut list_ui = ui.new_child(
@@ -189,12 +288,15 @@ impl PawPanelState {
                             TodoComposer::Menu { index: i } if i == index
                         );
                         if is_menu_open {
-                            menu_row_rect = Some(row);
+                            let visible_row = row.intersect(content_rect);
+                            menu_row_rect = visible_row.is_positive().then_some(visible_row);
                         }
 
                         if is_editing {
                             if let TodoComposer::Edit {
                                 ref mut draft,
+                                ref mut remind_time,
+                                ref mut nag_until_done,
                                 ref mut focus_once,
                                 ..
                             } = self.todo_composer
@@ -206,6 +308,8 @@ impl PawPanelState {
                                     item,
                                     &today,
                                     draft,
+                                    remind_time,
+                                    nag_until_done,
                                     focus_once,
                                     ime_active,
                                     theme,
@@ -221,7 +325,9 @@ impl PawPanelState {
                             row,
                             index,
                             item,
+                            date,
                             &today,
+                            now_minutes,
                             is_menu_open,
                             reduce_motion,
                             theme,
@@ -251,32 +357,83 @@ impl PawPanelState {
         }
 
         if let Some(act) = action {
-            self.apply_todo_action(act, body.daily, &today, ui.ctx(), add_input_id);
+            self.apply_todo_action(
+                act,
+                body.daily,
+                body.settings,
+                &today,
+                ui.ctx(),
+                add_input_id,
+                time_input_id,
+            );
             ui.ctx().request_repaint();
         }
 
-        let add_now_focused =
-            ui.ctx().memory(|m| m.focused() == Some(add_input_id)) || self.todo_focus_input;
+        let add_now_focused = ui.ctx().memory(|m| {
+            let f = m.focused();
+            f == Some(add_input_id) || f == Some(time_input_id)
+        }) || self.todo_focus_input;
         let edit_now_active = matches!(self.todo_composer, TodoComposer::Edit { .. });
         editing_text || add_now_focused || edit_now_active
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_todo_action(
         &mut self,
         action: TodoAction,
         daily: &mut DailyState,
+        settings: &Settings,
         today: &str,
         ctx: &egui::Context,
         add_input_id: Id,
+        time_input_id: Id,
     ) {
         match action {
             TodoAction::SubmitAdd => {
-                if daily.add_todo(&mut self.todo_draft, 0) {
+                let trimmed = self.todo_draft.trim();
+                if !trimmed.is_empty() {
+                    if is_invalid_nonempty_hhmm(&self.todo_remind_time) {
+                        self.todo_time_open = true;
+                        self.todo_templates_open = false;
+                        if matches!(self.todo_composer, TodoComposer::Menu { .. }) {
+                            self.todo_composer = TodoComposer::Closed;
+                        }
+                        ctx.memory_mut(|m| m.request_focus(time_input_id));
+                        return;
+                    }
+                    let remind_time = normalize_hhmm_input(&self.todo_remind_time);
+                    let nag = remind_time.is_some() && self.todo_nag;
+                    let item = TodoItem::new_scheduled(
+                        trimmed.to_owned(),
+                        self.todo_repeat_mask,
+                        remind_time,
+                        nag,
+                    );
+                    daily.add_todo_item(item);
+                    self.reset_todo_composer(TodoComposer::Closed);
+                    ctx.memory_mut(|m| m.request_focus(add_input_id));
+                }
+            }
+            TodoAction::ToggleTimeBar => {
+                let next = !self.todo_time_open;
+                self.todo_time_open = next;
+                if next {
+                    self.todo_templates_open = false;
                     if matches!(self.todo_composer, TodoComposer::Menu { .. }) {
                         self.todo_composer = TodoComposer::Closed;
                     }
-                    ctx.memory_mut(|m| m.request_focus(add_input_id));
                 }
+            }
+            TodoAction::ApplyPreset(preset) => {
+                let (work_start, offwork_time) = self.resolve_workplace_shift_times(settings);
+                let _ = daily.apply_workplace_todo_preset(preset, &work_start, &offwork_time);
+                self.todo_templates_open = false;
+                if matches!(self.todo_composer, TodoComposer::Menu { .. }) {
+                    self.todo_composer = TodoComposer::Closed;
+                }
+            }
+            TodoAction::CloseTemplates => {
+                self.todo_templates_open = false;
             }
             TodoAction::Toggle(index) => {
                 daily.edit_todos(today, [TodoEdit::Toggle(index)]);
@@ -294,32 +451,74 @@ impl PawPanelState {
             }
             TodoAction::StartEdit(index) => {
                 if let Some(item) = daily.todos.get(index) {
+                    self.todo_time_open = false;
+                    self.todo_templates_open = false;
                     self.todo_composer = TodoComposer::Edit {
                         index,
                         original_text: item.text.clone(),
                         draft: item.text.clone(),
                         repeat_mask: item.repeat_mask,
+                        remind_time: item.normalized_remind_time().unwrap_or_default(),
+                        nag_until_done: item.nag_until_done,
                         focus_once: true,
                     };
                 }
             }
-            TodoAction::CommitEdit => {
+            TodoAction::CommitEdit { from_enter } => {
                 let prev = std::mem::replace(&mut self.todo_composer, TodoComposer::Closed);
                 if let TodoComposer::Edit {
                     index,
+                    original_text,
                     draft,
                     repeat_mask,
+                    remind_time,
+                    nag_until_done,
                     ..
                 } = prev
                 {
                     let trimmed = draft.trim();
+                    if is_invalid_nonempty_hhmm(&remind_time) {
+                        if from_enter {
+                            self.todo_composer = TodoComposer::Edit {
+                                index,
+                                original_text,
+                                draft,
+                                repeat_mask,
+                                remind_time,
+                                nag_until_done,
+                                focus_once: false,
+                            };
+                            return;
+                        }
+                        if !trimmed.is_empty() {
+                            if let Some(existing) = daily.todos.get(index) {
+                                let preserved_rt = existing.normalized_remind_time();
+                                let preserved_nag = preserved_rt.is_some() && existing.nag_until_done;
+                                daily.edit_todos(
+                                    today,
+                                    [TodoEdit::Update {
+                                        index,
+                                        text: trimmed.to_owned(),
+                                        repeat_mask,
+                                        remind_time: preserved_rt,
+                                        nag_until_done: preserved_nag,
+                                    }],
+                                );
+                            }
+                        }
+                        return;
+                    }
                     if !trimmed.is_empty() {
+                        let normalized = normalize_hhmm_input(&remind_time);
+                        let effective_nag = normalized.is_some() && nag_until_done;
                         daily.edit_todos(
                             today,
                             [TodoEdit::Update {
                                 index,
                                 text: trimmed.to_owned(),
                                 repeat_mask,
+                                remind_time: normalized,
+                                nag_until_done: effective_nag,
                             }],
                         );
                     }
@@ -337,12 +536,134 @@ impl PawPanelState {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_templates_bar(
+    ui: &mut egui::Ui,
+    row: Rect,
+    _work_start: &str,
+    _offwork_time: &str,
+    theme: TodoPageTheme,
+    s: f32,
+) -> Option<TodoAction> {
+    if ui.is_rect_visible(row) {
+        let corner = 7.0 * s;
+        ui.painter().rect_filled(row, corner, theme.row_hover_bg);
+        ui.painter().rect_stroke(
+            row,
+            corner,
+            Stroke::new((1.0 * s).max(1.0), theme.row_hover_border),
+            StrokeKind::Inside,
+        );
+    }
+
+    let pill_h = 18.0 * s;
+    let close_w = 32.0 * s;
+    let close_rect = right_control(row, close_w, pill_h, 4.0 * s);
+    let close_resp = ui
+        .interact(
+            close_rect,
+            ui.make_persistent_id("paw_todo_tpl_close"),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    close_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "收起")
+    });
+    if ui.is_rect_visible(close_rect) {
+        let fill = if close_resp.hovered() || close_resp.has_focus() {
+            theme.pill_hover_bg
+        } else {
+            theme.pill_bg
+        };
+        let ink = if close_resp.hovered() || close_resp.has_focus() {
+            theme.primary
+        } else {
+            theme.muted
+        };
+        paint_action_pill(ui.painter(), close_rect, "收起", fill, ink, s);
+    }
+
+    let mut cur_x = row.left() + 7.0 * s;
+    let max_right = close_rect.left() - 5.0 * s;
+    let title_g = ui.painter().layout_no_wrap(
+        "快捷模板".to_owned(),
+        tfont_w(Surface::Panel, TypeRole::Caption, Weight::Regular, s),
+        theme.muted,
+    );
+    if cur_x + title_g.size().x <= max_right && ui.is_rect_visible(row) {
+        let tw = title_g.size().x;
+        paint_crisp_galley(
+            ui.painter(),
+            Pos2::new(cur_x, row.center().y - title_g.size().y * 0.5),
+            title_g,
+            theme.muted,
+        );
+        cur_x += tw + 6.0 * s;
+    }
+
+    let presets = [
+        ("paw_todo_tpl_clock", "上下班打卡", TodoPreset::WorkClockInOut),
+        (
+            "paw_todo_tpl_weekly",
+            "周五交周报",
+            TodoPreset::FridayWeeklyReport,
+        ),
+    ];
+
+    let mut clicked = None;
+    for (id_salt, label, preset) in presets {
+        let g = ui.painter().layout_no_wrap(
+            label.to_owned(),
+            tfont_w(Surface::Panel, TypeRole::Caption, Weight::Medium, s),
+            theme.primary,
+        );
+        let w = g.size().x + 12.0 * s;
+        if cur_x + w > max_right {
+            break;
+        }
+        let rect = Rect::from_min_size(
+            Pos2::new(cur_x, row.center().y - pill_h * 0.5),
+            Vec2::new(w, pill_h),
+        );
+        let resp = ui
+            .interact(rect, ui.make_persistent_id(id_salt), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+        });
+        if ui.is_rect_visible(rect) {
+            let hov = resp.hovered() || resp.has_focus();
+            let fill = if hov {
+                theme.pill_hover_bg
+            } else {
+                theme.pill_bg
+            };
+            paint_action_pill(ui.painter(), rect, label, fill, theme.primary, s);
+        }
+        if resp.clicked() {
+            clicked = Some(TodoAction::ApplyPreset(preset));
+        }
+        cur_x = rect.right() + 5.0 * s;
+    }
+
+    if clicked.is_some() {
+        clicked
+    } else if close_resp.clicked() {
+        Some(TodoAction::CloseTemplates)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_inline_add_bar(
     ui: &mut egui::Ui,
     row: Rect,
     input_id: Id,
     draft: &mut String,
     focus_once: &mut bool,
+    remind_time: &str,
+    nag: bool,
+    time_open: bool,
     is_empty: bool,
     ime_active: bool,
     theme: TodoPageTheme,
@@ -354,6 +675,31 @@ fn render_inline_add_bar(
     let submit_w = 26.0 * s;
     let submit_h = 24.0 * s;
     let submit_rect = right_control(row, submit_w, submit_h, 4.0 * s);
+
+    let normalized_time = normalize_hhmm_input(remind_time);
+    let sched_label = normalized_time.as_deref().map(|rt| {
+        if nag {
+            format!("{rt}·催")
+        } else {
+            rt.to_owned()
+        }
+    });
+    let sched_h = 21.0 * s;
+    let sched_w = match &sched_label {
+        Some(lbl) => {
+            let g = ui.painter().layout_no_wrap(
+                lbl.clone(),
+                tfont_w(Surface::Panel, TypeRole::Caption, Weight::Medium, s),
+                theme.accent,
+            );
+            (g.size().x + 10.0 * s).clamp(36.0 * s, 78.0 * s)
+        }
+        None => 22.0 * s,
+    };
+    let sched_rect = Rect::from_min_size(
+        Pos2::new(submit_rect.left() - 3.0 * s - sched_w, row.center().y - sched_h * 0.5),
+        Vec2::new(sched_w, sched_h),
+    );
     let plus_zone = Rect::from_min_max(row.min, Pos2::new(row.left() + 26.0 * s, row.bottom()));
 
     if ui.is_rect_visible(row) {
@@ -383,6 +729,56 @@ fn render_inline_add_bar(
         .interact(plus_zone, ui.make_persistent_id("paw_todo_add_plus"), Sense::click())
         .on_hover_cursor(CursorIcon::Text);
 
+    let sched_resp = ui
+        .interact(
+            sched_rect,
+            ui.make_persistent_id("paw_todo_add_sched"),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    sched_resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            time_open || normalized_time.is_some(),
+            "定时提醒",
+        )
+    });
+    if ui.is_rect_visible(sched_rect) {
+        let hov = sched_resp.hovered() || sched_resp.has_focus();
+        if let Some(lbl) = &sched_label {
+            let fill = if nag {
+                if hov || time_open {
+                    theme.danger_hover
+                } else {
+                    theme.danger_soft
+                }
+            } else {
+                mix_rgb(
+                    theme.input_bg,
+                    theme.accent,
+                    if hov || time_open { 0.24_f32 } else { 0.14_f32 },
+                )
+            };
+            let ink = if nag {
+                theme.danger
+            } else {
+                ensure_contrast_over(theme.accent, fill, 4.5)
+            };
+            paint_action_pill(ui.painter(), sched_rect, lbl, fill, ink, s);
+        } else {
+            if time_open || hov {
+                ui.painter().rect_filled(sched_rect, 5.5 * s, theme.pill_bg);
+            }
+            let icon_ink = if time_open || hov {
+                theme.accent
+            } else {
+                theme.muted
+            };
+            paint_clock_icon(ui.painter(), sched_rect.center(), 11.0 * s, icon_ink, s);
+        }
+    }
+
     let submit_resp = ui
         .interact(
             submit_rect,
@@ -405,7 +801,7 @@ fn render_inline_add_bar(
         ui,
         row,
         row.left() + 26.0 * s,
-        submit_rect.left() - 4.0 * s,
+        sched_rect.left() - 4.0 * s,
         TypeRole::Body,
         s,
     );
@@ -438,9 +834,11 @@ fn render_inline_add_bar(
     if std::mem::take(focus_once)
         || plus_resp.clicked()
         || (!submit_resp.clicked()
+            && !sched_resp.clicked()
             && ui.input(|i| i.pointer.primary_clicked())
             && ui.rect_contains_pointer(row)
-            && !ui.rect_contains_pointer(submit_rect))
+            && !ui.rect_contains_pointer(submit_rect)
+            && !ui.rect_contains_pointer(sched_rect))
     {
         input.request_focus();
     }
@@ -455,12 +853,246 @@ fn render_inline_add_bar(
     let enter_submit =
         !pressed_escape && pressed_enter && (input.lost_focus() || input.has_focus());
     let mut action = None;
-    if (enter_submit || submit_resp.clicked()) && !draft.trim().is_empty() {
+    if sched_resp.clicked() {
+        action = Some(TodoAction::ToggleTimeBar);
+    } else if (enter_submit || submit_resp.clicked()) && !draft.trim().is_empty() {
         action = Some(TodoAction::SubmitAdd);
     }
 
-    let still_focused =
-        !pressed_escape && (input.has_focus() || ui.ctx().memory(|m| m.focused() == Some(input_id)));
+    let still_focused = !pressed_escape && text_edit_wants_focus(&input);
+    (action, still_focused)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inline_scheduler_bar(
+    ui: &mut egui::Ui,
+    row: Rect,
+    time_input_id: Id,
+    add_input_id: Id,
+    remind_time: &mut String,
+    nag: &mut bool,
+    time_open: &mut bool,
+    can_submit: bool,
+    ime_active: bool,
+    theme: TodoPageTheme,
+    s: f32,
+) -> (Option<TodoAction>, bool) {
+    let focused_before = ui.ctx().memory(|m| m.focused() == Some(time_input_id));
+    let had_valid_before = normalize_hhmm_input(remind_time).is_some();
+
+    if ui.is_rect_visible(row) {
+        let corner = 7.0 * s;
+        ui.painter().rect_filled(row, corner, theme.row_hover_bg);
+        ui.painter().rect_stroke(
+            row,
+            corner,
+            Stroke::new((1.0 * s).max(1.0), theme.row_hover_border),
+            StrokeKind::Inside,
+        );
+    }
+
+    let pill_h = 18.0 * s;
+    let time_box_w = 45.0 * s;
+    let time_box = Rect::from_min_size(
+        Pos2::new(row.left() + 5.0 * s, row.center().y - pill_h * 0.5),
+        Vec2::new(time_box_w, pill_h),
+    );
+    let invalid_nonempty = !remind_time.trim().is_empty() && !had_valid_before;
+    if ui.is_rect_visible(time_box) {
+        ui.painter().rect_filled(time_box, 5.0 * s, theme.input_bg);
+        let border = if invalid_nonempty {
+            theme.danger
+        } else if focused_before {
+            theme.input_focus_border
+        } else {
+            theme.input_border
+        };
+        ui.painter().rect_stroke(
+            time_box,
+            5.0 * s,
+            Stroke::new((1.0 * s).max(1.0), border),
+            StrokeKind::Inside,
+        );
+    }
+
+    let time_inner = centered_input_rect(
+        ui,
+        time_box,
+        time_box.left() + 4.0 * s,
+        time_box.right() - 4.0 * s,
+        TypeRole::Caption,
+        s,
+    );
+    let mut time_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(time_inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    time_ui.set_clip_rect(ui.clip_rect().intersect(time_box));
+    let time_resp = time_ui.add_sized(
+        time_inner.size(),
+        egui::TextEdit::singleline(remind_time)
+            .id(time_input_id)
+            .frame(false)
+            .margin(egui::Margin::ZERO)
+            .font(tfont(Surface::Panel, TypeRole::Caption, s))
+            .text_color(theme.primary)
+            .hint_text(egui::RichText::new("09:00").color(theme.muted)),
+    );
+    if time_resp.changed() && !had_valid_before && normalize_hhmm_input(remind_time).is_some() {
+        *nag = true;
+    }
+
+    let has_value = !remind_time.trim().is_empty() || *nag;
+    let clear_w = 28.0 * s;
+    let clear_rect = right_control(row, clear_w, pill_h, 4.0 * s);
+    let right_limit = if has_value {
+        clear_rect.left() - 4.0 * s
+    } else {
+        row.right() - 4.0 * s
+    };
+
+    let nag_label = "持续催办";
+    let nag_g = ui.painter().layout_no_wrap(
+        nag_label.to_owned(),
+        tfont_w(Surface::Panel, TypeRole::Caption, Weight::Medium, s),
+        theme.primary,
+    );
+    let nag_w = nag_g.size().x + 10.0 * s;
+
+    let mut cur_x = time_box.right() + 5.0 * s;
+    let normalized_now = normalize_hhmm_input(remind_time);
+    for preset in ["09:00", "12:00", "16:30", "18:00"] {
+        let g = ui.painter().layout_no_wrap(
+            preset.to_owned(),
+            tfont_w(Surface::Panel, TypeRole::Caption, Weight::Medium, s),
+            theme.primary,
+        );
+        let w = g.size().x + 8.0 * s;
+        if cur_x + w + 5.0 * s + nag_w > right_limit {
+            break;
+        }
+        let rect = Rect::from_min_size(
+            Pos2::new(cur_x, row.center().y - pill_h * 0.5),
+            Vec2::new(w, pill_h),
+        );
+        let active = normalized_now.as_deref() == Some(preset);
+        let resp = ui
+            .interact(
+                rect,
+                ui.make_persistent_id(("paw_todo_sched_preset", preset)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, preset)
+        });
+        if ui.is_rect_visible(rect) {
+            let hov = resp.hovered() || resp.has_focus();
+            let (fill, ink) = if active {
+                let bg = mix_rgb(theme.row_hover_bg, theme.accent, 0.22);
+                (bg, ensure_contrast_over(theme.accent, bg, 4.5))
+            } else {
+                (
+                    if hov { theme.pill_hover_bg } else { theme.pill_bg },
+                    if hov { theme.primary } else { theme.secondary },
+                )
+            };
+            paint_action_pill(ui.painter(), rect, preset, fill, ink, s);
+        }
+        if resp.clicked() {
+            *remind_time = preset.to_owned();
+            *nag = true;
+            ui.ctx().request_repaint();
+        }
+        cur_x = rect.right() + 3.0 * s;
+    }
+
+    if cur_x + 2.0 * s + nag_w <= right_limit + 0.5 {
+        let nag_rect = Rect::from_min_size(
+            Pos2::new(cur_x + 2.0 * s, row.center().y - pill_h * 0.5),
+            Vec2::new(nag_w, pill_h),
+        );
+        let nag_resp = ui
+            .interact(
+                nag_rect,
+                ui.make_persistent_id("paw_todo_sched_nag"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        nag_resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), *nag, nag_label)
+        });
+        if ui.is_rect_visible(nag_rect) {
+            let hov = nag_resp.hovered() || nag_resp.has_focus();
+            let (fill, ink) = if *nag {
+                (
+                    if hov {
+                        theme.danger_hover
+                    } else {
+                        theme.danger_soft
+                    },
+                    theme.danger,
+                )
+            } else {
+                (
+                    if hov { theme.pill_hover_bg } else { theme.pill_bg },
+                    if hov { theme.primary } else { theme.secondary },
+                )
+            };
+            paint_action_pill(ui.painter(), nag_rect, nag_label, fill, ink, s);
+        }
+        if nag_resp.clicked() {
+            *nag = !*nag;
+            if *nag && normalize_hhmm_input(remind_time).is_none() {
+                *remind_time = "09:00".to_owned();
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
+    if has_value {
+        let clear_resp = ui
+            .interact(
+                clear_rect,
+                ui.make_persistent_id("paw_todo_sched_clear"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        clear_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "清除")
+        });
+        if ui.is_rect_visible(clear_rect) {
+            let hov = clear_resp.hovered() || clear_resp.has_focus();
+            let fill = if hov {
+                theme.pill_hover_bg
+            } else {
+                theme.pill_bg
+            };
+            let ink = if hov { theme.primary } else { theme.muted };
+            paint_action_pill(ui.painter(), clear_rect, "清除", fill, ink, s);
+        }
+        if clear_resp.clicked() {
+            remind_time.clear();
+            *nag = false;
+        }
+    }
+
+    let pressed_escape = !ime_active && ui.input(|i| i.key_pressed(Key::Escape));
+    let pressed_enter = !ime_active && ui.input(|i| i.key_pressed(Key::Enter));
+    let mut action = None;
+    if pressed_escape && (time_resp.has_focus() || focused_before) {
+        ui.ctx().memory_mut(|m| m.surrender_focus(time_input_id));
+        *time_open = false;
+    } else if pressed_enter && (time_resp.has_focus() || time_resp.lost_focus()) {
+        if can_submit {
+            action = Some(TodoAction::SubmitAdd);
+        } else {
+            ui.ctx().memory_mut(|m| m.request_focus(add_input_id));
+        }
+    }
+
+    let still_focused = !pressed_escape && text_edit_wants_focus(&time_resp);
     (action, still_focused)
 }
 
@@ -472,6 +1104,8 @@ fn render_editing_row(
     item: &TodoItem,
     today: &str,
     draft: &mut String,
+    remind_time: &mut String,
+    nag_until_done: &mut bool,
     focus_once: &mut bool,
     ime_active: bool,
     theme: TodoPageTheme,
@@ -480,6 +1114,19 @@ fn render_editing_row(
     let done = item.is_done(today);
     let check_rect = checkbox_rect(row, s);
     let edit_id = ui.make_persistent_id(("paw_todo_inline_edit", index));
+    let time_edit_id = ui.make_persistent_id(("paw_todo_inline_edit_time", index));
+
+    let ctrl_h = 18.5 * s;
+    let nag_w = 22.0 * s;
+    let time_w = 43.0 * s;
+    let right_inset = 4.0 * s;
+    let ctrl_gap = 4.0 * s;
+    let nag_rect = right_control(row, nag_w, ctrl_h, right_inset);
+    let time_box_rect = right_control(row, time_w, ctrl_h, right_inset + nag_w + ctrl_gap);
+
+    let time_focused_before = ui.ctx().memory(|m| m.focused() == Some(time_edit_id));
+    let time_valid_before = normalize_hhmm_input(remind_time).is_some();
+    let time_invalid = !remind_time.trim().is_empty() && !time_valid_before;
 
     if ui.is_rect_visible(row) {
         let corner = 7.0 * s;
@@ -498,10 +1145,27 @@ fn render_editing_row(
             theme,
             s,
         );
+        ui.painter().rect_filled(time_box_rect, 5.0 * s, theme.pill_bg);
+        if time_invalid {
+            ui.painter().rect_stroke(
+                time_box_rect,
+                5.0 * s,
+                Stroke::new((1.0 * s).max(1.0), theme.danger),
+                StrokeKind::Inside,
+            );
+        } else if time_focused_before {
+            ui.painter().rect_stroke(
+                time_box_rect,
+                5.0 * s,
+                Stroke::new((1.0 * s).max(1.0), theme.input_focus_border),
+                StrokeKind::Inside,
+            );
+        }
     }
 
     let text_left = check_rect.right() + 9.0 * s;
-    let input_rect = centered_input_rect(ui, row, text_left, row.right() - 8.0 * s, TypeRole::Body, s);
+    let text_right = (time_box_rect.left() - 5.0 * s).max(text_left + 24.0 * s);
+    let input_rect = centered_input_rect(ui, row, text_left, text_right, TypeRole::Body, s);
     let mut input_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(input_rect)
@@ -523,6 +1187,76 @@ fn render_editing_row(
             .hint_text(egui::RichText::new("待办名称").color(theme.muted)),
     );
 
+    let time_inner = centered_input_rect(
+        ui,
+        time_box_rect,
+        time_box_rect.left() + 4.0 * s,
+        time_box_rect.right() - 4.0 * s,
+        TypeRole::Caption,
+        s,
+    );
+    let mut time_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(time_inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    time_ui.set_clip_rect(ui.clip_rect().intersect(time_box_rect));
+    let time_resp = time_ui.add_sized(
+        time_inner.size(),
+        egui::TextEdit::singleline(remind_time)
+            .id(time_edit_id)
+            .frame(false)
+            .margin(egui::Margin::ZERO)
+            .font(tfont(Surface::Panel, TypeRole::Caption, s))
+            .text_color(theme.primary)
+            .hint_text(egui::RichText::new("HH:MM").color(theme.muted)),
+    );
+    if time_resp.changed() && !time_valid_before && normalize_hhmm_input(remind_time).is_some() {
+        *nag_until_done = true;
+    }
+
+    let nag_resp = ui
+        .interact(
+            nag_rect,
+            ui.make_persistent_id(("paw_todo_inline_edit_nag", index)),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    nag_resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            *nag_until_done,
+            "到点未完成持续催办",
+        )
+    });
+    if nag_resp.clicked() {
+        *nag_until_done = !*nag_until_done;
+        if *nag_until_done && normalize_hhmm_input(remind_time).is_none() {
+            *remind_time = "09:00".to_owned();
+        }
+        edit_resp.request_focus();
+    }
+    if ui.is_rect_visible(nag_rect) {
+        let hov = nag_resp.hovered() || nag_resp.has_focus();
+        let (fill, ink) = if *nag_until_done {
+            (
+                if hov {
+                    theme.danger_hover
+                } else {
+                    theme.danger_soft
+                },
+                theme.danger,
+            )
+        } else {
+            (
+                if hov { theme.pill_hover_bg } else { theme.pill_bg },
+                if hov { theme.primary } else { theme.muted },
+            )
+        };
+        paint_action_pill(ui.painter(), nag_rect, "催", fill, ink, s);
+    }
+
     let just_focused = std::mem::take(focus_once);
     if just_focused {
         edit_resp.request_focus();
@@ -530,19 +1264,50 @@ fn render_editing_row(
 
     let pressed_escape = !ime_active && ui.input(|i| i.key_pressed(Key::Escape));
     let pressed_enter = !ime_active && ui.input(|i| i.key_pressed(Key::Enter));
+    let enter_commit = pressed_enter;
+    let clicked_outside = !just_focused
+        && !ime_active
+        && ui.input(|i| i.pointer.primary_clicked())
+        && !ui.rect_contains_pointer(row);
+    let now_focused = ui.ctx().memory(|m| m.focused());
+    let lost_both_focus = !just_focused
+        && !ime_active
+        && !nag_resp.clicked()
+        && !ui.rect_contains_pointer(row)
+        && (edit_resp.lost_focus() || time_resp.lost_focus())
+        && now_focused != Some(edit_id)
+        && now_focused != Some(time_edit_id);
 
     let action = if pressed_escape {
-        ui.ctx().memory_mut(|m| m.surrender_focus(edit_id));
+        ui.ctx().memory_mut(|m| {
+            m.surrender_focus(edit_id);
+            m.surrender_focus(time_edit_id);
+        });
         Some(TodoAction::CancelEdit)
-    } else if !ime_active && !just_focused && (edit_resp.lost_focus() || (edit_resp.has_focus() && pressed_enter)) {
-        ui.ctx().memory_mut(|m| m.surrender_focus(edit_id));
-        Some(TodoAction::CommitEdit)
+    } else if !ime_active && !just_focused && enter_commit {
+        if time_invalid {
+            ui.ctx().memory_mut(|m| m.request_focus(time_edit_id));
+        } else {
+            ui.ctx().memory_mut(|m| {
+                m.surrender_focus(edit_id);
+                m.surrender_focus(time_edit_id);
+            });
+        }
+        Some(TodoAction::CommitEdit { from_enter: true })
+    } else if !ime_active && !just_focused && (clicked_outside || lost_both_focus) {
+        ui.ctx().memory_mut(|m| {
+            m.surrender_focus(edit_id);
+            m.surrender_focus(time_edit_id);
+        });
+        Some(TodoAction::CommitEdit { from_enter: false })
     } else {
         None
     };
 
-    let focused = action.is_none()
-        && (edit_resp.has_focus() || ui.ctx().memory(|m| m.focused() == Some(edit_id)));
+    let focused = (action.is_none() || (enter_commit && time_invalid))
+        && (text_edit_wants_focus(&edit_resp)
+            || text_edit_wants_focus(&time_resp)
+            || (enter_commit && time_invalid));
     (action, focused)
 }
 
@@ -552,13 +1317,16 @@ fn render_task_row(
     row: Rect,
     index: usize,
     item: &TodoItem,
+    date: chrono::NaiveDate,
     today: &str,
+    now_minutes: u16,
     menu_open: bool,
     reduce_motion: bool,
     theme: TodoPageTheme,
     s: f32,
 ) -> Option<TodoAction> {
     let done = item.is_done(today);
+    let due_undone = !done && item.is_due_undone(date, today, now_minutes);
     let check_rect = checkbox_rect(row, s);
     let text_left = check_rect.right() + 9.0 * s;
 
@@ -637,7 +1405,7 @@ fn render_task_row(
                 Pos2::new(text_left, row.top()),
                 Pos2::new((edit_rect.left() - 6.0 * s).max(text_left + 12.0 * s), row.bottom()),
             );
-            paint_task_name(ui, label_rect, item, ct, theme, s);
+            paint_task_name(ui, label_rect, item, ct, due_undone, theme, s);
 
             paint_action_pill(
                 ui.painter(),
@@ -734,7 +1502,7 @@ fn render_task_row(
             Pos2::new(text_left, row.top()),
             Pos2::new(text_right, row.bottom()),
         );
-        paint_task_name(ui, label_rect, item, ct, theme, s);
+        paint_task_name(ui, label_rect, item, ct, due_undone, theme, s);
 
         if row_hovered {
             if more_resp.hovered() || more_resp.has_focus() {
@@ -808,6 +1576,20 @@ fn paint_plus_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Colo
     );
 }
 
+fn paint_clock_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32, s: f32) {
+    let r = size * 0.44;
+    let st = Stroke::new((1.25 * s).max(1.0), color);
+    painter.circle_stroke(center, r, st);
+    painter.add(egui::Shape::line(
+        vec![
+            Pos2::new(center.x, center.y - r * 0.56),
+            center,
+            Pos2::new(center.x + r * 0.46, center.y + r * 0.14),
+        ],
+        st,
+    ));
+}
+
 fn paint_return_arrow_icon(
     painter: &egui::Painter,
     center: Pos2,
@@ -859,30 +1641,123 @@ fn paint_action_pill(
     );
 }
 
-fn paint_empty_state(ui: &egui::Ui, rect: Rect, theme: TodoPageTheme, s: f32) {
+#[allow(clippy::too_many_arguments)]
+fn render_empty_state(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    templates_open: bool,
+    _work_start: &str,
+    _offwork_time: &str,
+    theme: TodoPageTheme,
+    s: f32,
+) -> Option<TodoAction> {
     if !ui.is_rect_visible(rect) {
-        return;
+        return None;
     }
     let label = ui.painter().layout_no_wrap(
         "今天还没有待办".to_owned(),
         tfont(Surface::Panel, TypeRole::Callout, s),
         theme.muted,
     );
-    let icon_size = 29.0 * s;
-    let gap = 6.5 * s;
-    let total_h = icon_size + gap + label.size().y;
-    let top_y = rect.center().y - total_h * 0.5;
+    let show_pills = !templates_open && rect.height() >= 38.0 * s;
+    let show_icon = if show_pills {
+        rect.height() >= 66.0 * s
+    } else {
+        rect.height() >= 38.0 * s
+    };
+    let icon_size = if show_pills { 23.0 * s } else { 19.0 * s };
+    let icon_gap = 4.0 * s;
+    let pill_gap = 6.0 * s;
+    let pill_h = 19.0 * s;
+
+    let mut total_h = label.size().y;
+    if show_icon {
+        total_h += icon_size + icon_gap;
+    }
+    if show_pills {
+        total_h += pill_gap + pill_h;
+    }
+
+    let mut cur_y = (rect.center().y - total_h * 0.5).max(rect.top());
     let cx = rect.center().x;
 
-    let icon_center = Pos2::new(cx, top_y + icon_size * 0.5);
-    paint_minimal_checklist_icon(ui.painter(), icon_center, icon_size, theme, s);
+    if show_icon {
+        let icon_center = Pos2::new(cx, cur_y + icon_size * 0.5);
+        paint_minimal_checklist_icon(ui.painter(), icon_center, icon_size, theme, s);
+        cur_y += icon_size + icon_gap;
+    }
 
+    let label_h = label.size().y;
     paint_crisp_galley(
         ui.painter(),
-        Pos2::new(cx - label.size().x * 0.5, top_y + icon_size + gap),
+        Pos2::new(cx - label.size().x * 0.5, cur_y),
         label,
         theme.muted,
     );
+    cur_y += label_h;
+
+    if !show_pills {
+        return None;
+    }
+
+    cur_y += pill_gap;
+    let items = [
+        (
+            "paw_todo_empty_tpl_clock",
+            "+ 上下班打卡",
+            TodoPreset::WorkClockInOut,
+        ),
+        (
+            "paw_todo_empty_tpl_weekly",
+            "+ 周五交周报",
+            TodoPreset::FridayWeeklyReport,
+        ),
+    ];
+    let widths: Vec<f32> = items
+        .iter()
+        .map(|(_, lbl, _)| {
+            ui.painter()
+                .layout_no_wrap(
+                    (*lbl).to_owned(),
+                    tfont_w(Surface::Panel, TypeRole::Caption, Weight::Medium, s),
+                    theme.secondary,
+                )
+                .size()
+                .x
+                + 12.0 * s
+        })
+        .collect();
+    let between = 7.0 * s;
+    let row_w = widths.iter().sum::<f32>() + between * (widths.len().saturating_sub(1) as f32);
+    let mut px = (cx - row_w * 0.5).max(rect.left() + 4.0 * s);
+    let mut action = None;
+
+    for ((id_salt, lbl, preset), w) in items.into_iter().zip(widths) {
+        if px + w > rect.right() - 2.0 * s {
+            break;
+        }
+        let pill_rect = Rect::from_min_size(Pos2::new(px, cur_y), Vec2::new(w, pill_h));
+        let resp = ui
+            .interact(pill_rect, ui.make_persistent_id(id_salt), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), lbl)
+        });
+        let hov = resp.hovered() || resp.has_focus();
+        let fill = if hov {
+            theme.pill_hover_bg
+        } else {
+            theme.pill_bg
+        };
+        let ink = if hov { theme.primary } else { theme.secondary };
+        paint_action_pill(ui.painter(), pill_rect, lbl, fill, ink, s);
+        if resp.clicked() {
+            action = Some(TodoAction::ApplyPreset(preset));
+        }
+        px = pill_rect.right() + between;
+    }
+
+    action
 }
 
 fn paint_minimal_checklist_icon(
@@ -945,16 +1820,6 @@ fn paint_minimal_checklist_icon(
     );
 }
 
-fn ease_out_cubic(t: f32) -> f32 {
-    let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
-}
-
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 fn paint_checkbox(
     painter: &egui::Painter,
     rect: Rect,
@@ -981,7 +1846,7 @@ fn paint_checkbox(
         let scale = ease_out_cubic((ct / 0.55).min(1.0));
         let fill_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
         painter.rect_filled(fill_rect, corner * scale, theme.check_fill);
-        let check_p = smoothstep(0.25, 1.0, ct);
+        let check_p = smoothstep((ct - 0.25) / 0.75);
         if check_p > 0.01 {
             island_paint::paint_check_icon(
                 painter,
@@ -995,15 +1860,42 @@ fn paint_checkbox(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_task_name(
     ui: &egui::Ui,
     rect: Rect,
     item: &TodoItem,
     ct: f32,
+    due_undone: bool,
     theme: TodoPageTheme,
     s: f32,
 ) {
     let painter = ui.painter().with_clip_rect(rect);
+
+    let time_badge = item.normalized_remind_time().map(|rt| {
+        let text = if item.nag_until_done {
+            format!("{rt}·催")
+        } else {
+            rt
+        };
+        let (ink, bg, weight) = if due_undone {
+            (theme.danger, Some(theme.danger_soft), Weight::Medium)
+        } else {
+            let base = if item.nag_until_done {
+                theme.accent
+            } else {
+                theme.secondary
+            };
+            (mix_rgb(base, theme.muted, ct * 0.75), None, Weight::Regular)
+        };
+        let g = ui.painter().layout_no_wrap(
+            text,
+            tfont_w(Surface::Panel, TypeRole::Caption, weight, s),
+            ink,
+        );
+        (g, ink, bg)
+    });
+
     let tag_galley = item.is_repeating().then(|| {
         let tag_ink = mix_rgb(theme.accent, theme.muted, ct * 0.75);
         let g = ui.painter().layout_no_wrap(
@@ -1013,10 +1905,15 @@ fn paint_task_name(
         );
         (g, tag_ink)
     });
+
+    let time_reserved = time_badge.as_ref().map_or(0.0, |(g, _, bg)| {
+        let pad = if bg.is_some() { 8.0 * s } else { 0.0 };
+        g.size().x + pad + 5.5 * s
+    });
     let tag_reserved = tag_galley
         .as_ref()
-        .map_or(0.0, |(g, _)| g.size().x + 6.0 * s);
-    let max_title_w = (rect.width() - tag_reserved).max(24.0 * s);
+        .map_or(0.0, |(g, _)| g.size().x + 5.0 * s);
+    let max_title_w = (rect.width() - time_reserved - tag_reserved).max(24.0 * s);
 
     let title_ink = mix_rgb(theme.primary, theme.muted, ct);
     let name = fit_single_line_galley(
@@ -1030,9 +1927,33 @@ fn paint_task_name(
     let title_pos = Pos2::new(rect.left(), rect.center().y - name.size().y * 0.5);
     paint_crisp_galley(&painter, title_pos, name, title_ink);
 
+    let mut cur_x = rect.left() + title_w;
+    if let Some((badge, badge_ink, badge_bg)) = time_badge {
+        let pad_x = if badge_bg.is_some() { 4.0 * s } else { 0.0 };
+        let bw = badge.size().x + pad_x * 2.0;
+        let bx = cur_x + 5.5 * s;
+        if bx + bw <= rect.right() + 0.5 {
+            if let Some(fill) = badge_bg {
+                let bh = (badge.size().y + 2.5 * s).min(rect.height() - 4.0 * s);
+                let br = Rect::from_min_size(
+                    Pos2::new(bx, rect.center().y - bh * 0.5),
+                    Vec2::new(bw, bh),
+                );
+                painter.rect_filled(br, 4.0 * s, fill);
+            }
+            paint_crisp_galley(
+                &painter,
+                Pos2::new(bx + pad_x, rect.center().y - badge.size().y * 0.5 + 0.2 * s),
+                badge,
+                badge_ink,
+            );
+            cur_x = bx + bw;
+        }
+    }
+
     if let Some((tag, tag_ink)) = tag_galley {
-        let tag_x = rect.left() + title_w + 6.0 * s;
-        if tag_x < rect.right() {
+        let tag_x = cur_x + 5.0 * s;
+        if tag_x + tag.size().x <= rect.right() + 0.5 {
             paint_crisp_galley(
                 &painter,
                 Pos2::new(tag_x, rect.center().y - tag.size().y * 0.5 + 0.3 * s),
@@ -1043,7 +1964,7 @@ fn paint_task_name(
     }
 
     if ct > 0.01 && title_w > 0.0 {
-        let strike_w = title_w * smoothstep(0.15, 1.0, ct);
+        let strike_w = title_w * smoothstep((ct - 0.15) / 0.85);
         if strike_w > 0.5 {
             painter.hline(
                 rect.left()..=rect.left() + strike_w,
@@ -1587,5 +2508,400 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn todo_workplace_templates_create_scheduled_nag_items_and_deduplicate() {
+        use chrono::TimeZone;
+
+        let mut h = TodoHarness::new("workplace-templates");
+        h.now = chrono::Local
+            .with_ymd_and_hms(2026, 11, 30, 10, 0, 0)
+            .unwrap(); // 周一
+        h.state.toolbox_state.store_loaded = true;
+        h.state.toolbox_state.store.salary.start_time = "08:30".into();
+        h.settings.offwork_time = "19:15".into();
+
+        // 1. 空态快捷添加「+ 上下班打卡」
+        let (_, empty_out) = h.frame_out(vec![]);
+        let _ = h.find_text(&empty_out, "今天还没有待办");
+        let clock_pill = h.find_text(&empty_out, "+ 上下班打卡");
+        let _weekly_pill = h.find_text(&empty_out, "+ 周五交周报");
+        h.click(clock_pill.center());
+
+        assert_eq!(h.daily.todos.len(), 2);
+        assert_eq!(h.daily.todos[0].text, "上班打卡");
+        assert_eq!(h.daily.todos[0].repeat_mask, 0b0001_1111);
+        assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("08:30"));
+        assert!(h.daily.todos[0].nag_until_done);
+        assert_eq!(h.daily.todos[1].text, "下班打卡");
+        assert_eq!(h.daily.todos[1].repeat_mask, 0b0001_1111);
+        assert_eq!(h.daily.todos[1].remind_time.as_deref(), Some("19:15"));
+        assert!(h.daily.todos[1].nag_until_done);
+
+        // 2. 打开模板条重复点击「上下班打卡」应去重并自动收起模板条
+        h.state.todo_templates_open = true;
+        let (_, tpl_out) = h.frame_out(vec![]);
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 220.0));
+        for (txt, rect) in h.texts(&tpl_out) {
+            if !txt.is_empty() {
+                assert!(
+                    bounds.expand(1.0).contains_rect(rect),
+                    "模板条文本 {txt:?} 越界: {rect:?}"
+                );
+            }
+        }
+        let tpl_clock = h.find_text(&tpl_out, "上下班打卡");
+        let _tpl_close = h.find_text(&tpl_out, "收起");
+        h.click(tpl_clock.center());
+        assert_eq!(h.daily.todos.len(), 2, "重复应用上下班打卡模板应去重");
+        assert!(!h.state.todo_templates_open);
+
+        // 3. 模板条添加「周五交周报」并验证去重
+        h.state.todo_templates_open = true;
+        let (_, tpl_out) = h.frame_out(vec![]);
+        let tpl_weekly = h.find_text(&tpl_out, "周五交周报");
+        h.click(tpl_weekly.center());
+        assert_eq!(h.daily.todos.len(), 3);
+        assert_eq!(h.daily.todos[2].text, "周五交周报");
+        assert_eq!(h.daily.todos[2].repeat_mask, 0b0001_0000);
+        assert_eq!(h.daily.todos[2].remind_time.as_deref(), Some("16:30"));
+        assert!(h.daily.todos[2].nag_until_done);
+        assert!(!h.state.todo_templates_open);
+
+        h.state.todo_templates_open = true;
+        let (_, tpl_out) = h.frame_out(vec![]);
+        let tpl_weekly = h.find_text(&tpl_out, "周五交周报");
+        h.click(tpl_weekly.center());
+        assert_eq!(h.daily.todos.len(), 3, "重复应用周五交周报模板应去重");
+    }
+
+    #[test]
+    fn todo_inline_scheduler_creates_and_edits_timed_nag_item_within_168pt_height() {
+        use chrono::TimeZone;
+
+        let mut h = TodoHarness::new("inline-scheduler");
+        h.now = chrono::Local
+            .with_ymd_and_hms(2026, 11, 30, 17, 0, 0)
+            .unwrap();
+        assert_eq!(h.state.todo_panel_height(0), 168.0);
+        assert_eq!(h.state.todo_panel_height(12), 168.0);
+
+        // 1. 打开内联定时条并检查全部皮肤零越界与不透明描边
+        h.state.todo_time_open = true;
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 220.0));
+        for preset in [
+            DesktopSkinPreset::ClassicBlack,
+            DesktopSkinPreset::FluidCloud,
+            DesktopSkinPreset::MochaNight,
+            DesktopSkinPreset::WarmPorcelain,
+            DesktopSkinPreset::MistMica,
+        ] {
+            h.settings.desktop_skin = preset;
+            let (_, sched_out) = h.frame_out(vec![]);
+            let mut flat = Vec::new();
+            for cs in &sched_out.shapes {
+                flatten_shapes(&cs.shape, &mut flat);
+            }
+            for shape in &flat {
+                if let egui::Shape::Rect(r) = shape {
+                    if r.stroke.width > 0.0 && r.rect.width() >= 22.0 && r.rect.width() < 360.0 {
+                        assert!(
+                            r.stroke.width >= 0.99 && r.stroke.color.a() == 255,
+                            "{preset:?} 定时条矩形描边须 >= 1px 且不透明: rect={:?} stroke={:?}",
+                            r.rect,
+                            r.stroke
+                        );
+                    }
+                }
+            }
+            for (txt, rect) in h.texts(&sched_out) {
+                if !txt.is_empty() {
+                    assert!(
+                        bounds.expand(1.0).contains_rect(rect),
+                        "{preset:?} 定时条文本 {txt:?} 越界: {rect:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. 选择 16:30 快捷时刻并输入待办提交
+        let (_, sched_out) = h.frame_out(vec![]);
+        let p_1630 = h.find_text(&sched_out, "16:30");
+        let _nag_btn = h.find_text(&sched_out, "持续催办");
+        h.click(p_1630.center());
+        assert_eq!(h.state.todo_remind_time, "16:30");
+        assert!(h.state.todo_nag);
+
+        let (_, out) = h.frame_out(vec![]);
+        let hint_rect = h.find_text(&out, "写下第一件事...");
+        h.click(hint_rect.center());
+        let _ = h.frame(vec![egui::Event::Text("提交周报".into())]);
+        let _ = h.frame(vec![key_press(Key::Enter)]);
+
+        assert_eq!(h.daily.todos.len(), 1);
+        assert_eq!(h.daily.todos[0].text, "提交周报");
+        assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("16:30"));
+        assert!(h.daily.todos[0].nag_until_done);
+        assert!(h.state.todo_remind_time.is_empty());
+        assert!(!h.state.todo_nag);
+        assert!(!h.state.todo_time_open);
+
+        // 3. 17:00 时 16:30 任务应渲染「16:30·催」且零越界
+        let (_, list_out) = h.frame_out(vec![]);
+        let badge_r = h.find_text(&list_out, "16:30·催");
+        assert!(bounds.expand(1.0).contains_rect(badge_r));
+
+        // 4. 行内编辑修改定时时刻与关闭催办
+        let row_r = h.find_text(&list_out, "提交周报");
+        h.click(Pos2::new(336.0, row_r.center().y));
+        let (_, menu_out) = h.frame_out(vec![]);
+        let edit_btn = h.find_text(&menu_out, "编辑");
+        h.click(edit_btn.center());
+        assert!(h.frame(vec![]));
+        if let TodoComposer::Edit {
+            ref mut remind_time,
+            ..
+        } = h.state.todo_composer
+        {
+            *remind_time = "18:30".into();
+        }
+        let (_, edit_out) = h.frame_out(vec![]);
+        let nag_chip = h.find_text(&edit_out, "催");
+        h.click(nag_chip.center());
+        assert!(!h.frame(vec![key_press(Key::Enter)]));
+
+        assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("18:30"));
+        assert!(!h.daily.todos[0].nag_until_done);
+    }
+
+    #[test]
+    fn todo_header_templates_pill_preserves_centered_date_time_baseline() {
+        use chrono::TimeZone;
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts_and_theme(&ctx);
+        let settings = Settings {
+            paw_reduce_motion: true,
+            paw_treasure_bag_events: true,
+            ..Default::default()
+        };
+        let bag = PawBagSummary {
+            icon: PawBagIcon::Paw,
+            has_more_dot: false,
+            hover_tooltip: String::new(),
+            items: Vec::new(),
+        };
+        let media = MediaSnapshot::default();
+        let service = SafeClipboardService::start(false, || {});
+        let mut daily = DailyState::default();
+        let weather = WeatherPairSnapshot::default();
+        let style = PawCushionStyle::from_paw_color(settings.effective_paw_color());
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 11, 25, 22, 3, 0)
+            .unwrap();
+        let mut panel = PawPanelState::default();
+
+        let run_hdr = |panel: &mut PawPanelState,
+                       tab: PawTab,
+                       daily: &mut DailyState,
+                       events: Vec<egui::Event>| {
+            panel.active_tab = tab;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(403.0, 80.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let mut body = PawPanelBodyData {
+                                now,
+                                settings: &settings,
+                                daily,
+                                pomo: Pomodoro::Idle,
+                                sedentary_secs: 0.0,
+                                weather: &weather,
+                                clip_svc: &service,
+                                recent_otps: &[],
+                                media: Some(&media),
+                                lyrics: None,
+                                calendar: None,
+                                bag: &bag,
+                                unreads_count: 0,
+                            };
+                            panel.render_workbench_header(
+                                ui,
+                                &PawTab::ALL,
+                                &mut body,
+                                &style,
+                                true,
+                                false,
+                                &mut false,
+                                &mut PawFrameOutput::default(),
+                            );
+                        });
+                },
+            )
+        };
+
+        let find_text_shape = |out: &egui::FullOutput, value: &str| {
+            let mut flat = Vec::new();
+            for cs in &out.shapes {
+                flatten_shapes(&cs.shape, &mut flat);
+            }
+            flat.into_iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Text(t) if t.galley.text() == value => {
+                        Some((t.pos, t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing header text {value:?}"))
+        };
+
+        let music_out = run_hdr(&mut panel, PawTab::Music, &mut daily, vec![]);
+        let (ref_date_pos, _) = find_text_shape(&music_out, "11月25日 周三");
+        let (ref_time_pos, _) = find_text_shape(&music_out, "22:03");
+
+        let todo_out = run_hdr(&mut panel, PawTab::Todo, &mut daily, vec![]);
+        let (todo_date_pos, _) = find_text_shape(&todo_out, "11月25日 周三");
+        let (todo_time_pos, todo_time_rect) = find_text_shape(&todo_out, "22:03");
+        let (_, tpl_rect) = find_text_shape(&todo_out, "模板");
+
+        assert_eq!(todo_date_pos, ref_date_pos);
+        assert_eq!(todo_time_pos, ref_time_pos);
+        assert!(
+            tpl_rect.left() > todo_time_rect.right() && tpl_rect.right() < 360.0,
+            "「模板」胶囊应位于时间右侧与图钉左侧之间: time={todo_time_rect:?}, tpl={tpl_rect:?}"
+        );
+
+        // 点击「模板」应切换展开并关闭时间配置条与行内菜单
+        panel.todo_time_open = true;
+        panel.todo_composer = TodoComposer::Menu { index: 0 };
+        let click_pos = tpl_rect.center();
+        for pressed in [true, false] {
+            let _ = run_hdr(
+                &mut panel,
+                PawTab::Todo,
+                &mut daily,
+                vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(panel.todo_templates_open);
+        assert!(!panel.todo_time_open);
+        assert_eq!(panel.todo_composer, TodoComposer::Closed);
+    }
+
+    #[test]
+    fn todo_invalid_hhmm_blocks_silent_schedule_wipe_on_add_and_edit() {
+        let mut h = TodoHarness::new("invalid-hhmm-guard");
+
+        // 1. 新增态：输入非法时刻 "25:99" 时回车，绝不静默丢弃时刻，而是展开定时栏并保持草稿
+        h.state.todo_draft = "重要汇报".into();
+        h.state.todo_remind_time = "25:99".into();
+        h.state.todo_nag = true;
+        h.state.todo_time_open = false;
+        let (_, out) = h.frame_out(vec![]);
+        let input_r = h.find_text(&out, "重要汇报");
+        h.click(input_r.center());
+        assert!(h.frame(vec![key_press(Key::Enter)]));
+        assert!(h.daily.todos.is_empty(), "非法 HH:MM 不得直接提交并丢失定时设置");
+        assert!(h.state.todo_time_open, "非法 HH:MM 应自动展开定时栏提示红框");
+        assert_eq!(h.state.todo_draft, "重要汇报");
+
+        // 修正为全角冒号 "09：30" 后在时间框按回车即可正常提交
+        h.state.todo_remind_time = "09：30".into();
+        let _ = h.frame(vec![key_press(Key::Enter)]);
+        assert_eq!(h.daily.todos.len(), 1);
+        assert_eq!(h.daily.todos[0].text, "重要汇报");
+        assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("09:30"));
+        assert!(h.daily.todos[0].nag_until_done);
+
+        // 2. 行内编辑态：改成非法时刻 "09:30:extra"
+        let (_, list_out) = h.frame_out(vec![]);
+        let row_r = h.find_text(&list_out, "重要汇报");
+        h.click(Pos2::new(336.0, row_r.center().y));
+        let (_, menu_out) = h.frame_out(vec![]);
+        let edit_btn = h.find_text(&menu_out, "编辑");
+        h.click(edit_btn.center());
+        assert!(h.frame(vec![]));
+
+        if let TodoComposer::Edit {
+            ref mut draft,
+            ref mut remind_time,
+            ..
+        } = h.state.todo_composer
+        {
+            *draft = "重要汇报（已改名）".into();
+            *remind_time = "09:30:extra".into();
+        }
+        // 按 Enter：保持编辑态不关闭，不覆盖原 09:30
+        assert!(h.frame(vec![key_press(Key::Enter)]));
+        assert!(matches!(h.state.todo_composer, TodoComposer::Edit { .. }));
+        assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("09:30"));
+
+        // 点击行外区域：提交合法标题修改，同时保留原定时 "09:30" 与持续催办，绝不静默清空
+        h.click(Pos2::new(40.0, 14.0));
+        assert_eq!(h.state.todo_composer, TodoComposer::Closed);
+        assert_eq!(h.daily.todos[0].text, "重要汇报（已改名）");
+        assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("09:30"));
+        assert!(h.daily.todos[0].nag_until_done);
+    }
+
+    #[test]
+    fn todo_two_rows_with_scheduler_bar_fit_cleanly_and_scrolled_menu_never_blocks_top_input() {
+        let mut h = TodoHarness::new("two-row-fit-and-scroll-menu");
+        h.daily.todos.push(TodoItem::new("第一项任务".into(), 0));
+        h.daily.todos.push(TodoItem::new("第二项任务".into(), 0));
+        h.state.todo_time_open = true;
+
+        let (_, out) = h.frame_out(vec![egui::Event::PointerMoved(Pos2::new(180.0, 90.0))]);
+        let r1 = h.find_text(&out, "第一项任务");
+        let r2 = h.find_text(&out, "第二项任务");
+        assert!(
+            r2.bottom() <= 8.0 + BODY_HEIGHT + 0.5,
+            "定时条展开时前两行必须完整容纳无裁剪: r1={r1:?}, r2={r2:?}"
+        );
+        assert!(
+            !super::is_panel_wheel_owned(&h.ctx),
+            "仅 2 条待办且定时条展开时不应产生微滚动抢占滚轮"
+        );
+
+        // 追加更多待办使列表可滚动，展开第 0 行菜单后向下滚动使第 0 行滚出顶部，点击顶部输入栏应正常关闭菜单并聚焦输入栏
+        h.state.todo_time_open = false;
+        for idx in 3..=7 {
+            h.daily.todos.push(TodoItem::new(format!("第{idx}项任务"), 0));
+        }
+        let (_, list_out) = h.frame_out(vec![]);
+        let first_r = h.find_text(&list_out, "第一项任务");
+        h.click(Pos2::new(336.0, first_r.center().y));
+        assert_eq!(h.state.todo_composer, TodoComposer::Menu { index: 0 });
+
+        // 在列表区大幅向下滚动，使第 0 行滚到顶部输入栏所在 Y 区间
+        let _ = h.frame(vec![
+            egui::Event::PointerMoved(Pos2::new(180.0, 90.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -120.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let _ = h.frame(vec![]);
+
+        // 点击顶部常驻输入栏 -> 必须关闭滚出视口的行菜单并聚焦输入栏
+        let (writing, _) = h.click(Pos2::new(120.0, 14.0));
+        assert_eq!(h.state.todo_composer, TodoComposer::Closed);
+        assert!(writing);
     }
 }

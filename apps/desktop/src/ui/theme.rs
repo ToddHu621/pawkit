@@ -25,7 +25,7 @@ pub const SAGE_LIGHT: Color32 = Color32::from_rgb(233, 246, 238);
 pub const CORAL_WARN: Color32 = Color32::from_rgb(212, 68, 62);
 pub const CORAL_LIGHT: Color32 = Color32::from_rgb(253, 236, 235);
 
-mod controls;
+pub(crate) mod controls;
 mod fonts;
 mod glass;
 mod icons;

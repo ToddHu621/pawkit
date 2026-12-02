@@ -21,6 +21,135 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+/// 参数化胶囊拨动开关样式配置（零堆分配值类型，供设置页与百宝袋各分页复用）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ToggleSwitchStyle {
+    pub track_off: Color32,
+    pub track_on: Color32,
+    pub knob_off: Color32,
+    pub knob_on: Color32,
+    pub knob_radius: f32,
+    pub pressed_knob_radius: f32,
+    pub knob_shadow_alpha: u8,
+    pub hover_lighten: f32,
+    pub focus_ring_color: Option<Color32>,
+}
+
+/// 统一胶囊拨动开关动画推进与绘制基元：支持自定义轨道 `Rect`、双态轨/钮色、按压微胀、柔影、悬停提亮与焦点环，
+/// 返回本帧开关是否仍处于过渡动画中。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_toggle_switch(
+    ui: &egui::Ui,
+    rect: Rect,
+    response: &egui::Response,
+    animation_id: egui::Id,
+    checked: bool,
+    reduce_motion: bool,
+    style: ToggleSwitchStyle,
+) -> bool {
+    let dur = if reduce_motion || ui.style().animation_time <= 0.0 {
+        0.0
+    } else {
+        0.16
+    };
+    let on_t = ui.ctx().animate_bool_with_time(animation_id, checked, dur);
+    let target = if checked { 1.0 } else { 0.0 };
+    let animating = (on_t - target).abs() > 0.005;
+
+    if !ui.is_rect_visible(rect) {
+        return animating;
+    }
+
+    let enabled = ui.is_enabled();
+    let radius = rect.height() * 0.5;
+    if let Some(focus_col) = style.focus_ring_color {
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect.expand(2.5),
+                radius + 2.5,
+                Stroke::new(1.35_f32, focus_col),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    let mut track = lerp_color(style.track_off, style.track_on, on_t);
+    if !enabled {
+        track = track.gamma_multiply(0.55);
+    } else if style.hover_lighten > 0.0 {
+        let hot = response.hovered()
+            || (style.focus_ring_color.is_none() && response.has_focus());
+        let hv_dur = if dur <= 0.0 { 0.0 } else { 0.10 };
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(animation_id.with("hv"), hot, hv_dur);
+        if hover_t > 0.001 {
+            track = lerp_color(track, Color32::WHITE, hover_t * style.hover_lighten);
+        }
+    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, track);
+
+    let knob_r = if enabled && response.is_pointer_button_down_on() {
+        style.pressed_knob_radius
+    } else {
+        style.knob_radius
+    };
+    let kx = egui::lerp((rect.left() + radius)..=(rect.right() - radius), on_t);
+    let cy = rect.center().y;
+    if style.knob_shadow_alpha > 0 {
+        let shadow_dy = rect.height() * 0.036;
+        let shadow_pad = rect.height() * 0.018;
+        painter.circle_filled(
+            Pos2::new(kx, cy + shadow_dy),
+            knob_r + shadow_pad,
+            Color32::from_black_alpha(style.knob_shadow_alpha),
+        );
+    }
+    let knob_col = lerp_color(style.knob_off, style.knob_on, on_t);
+    painter.circle_filled(Pos2::new(kx, cy), knob_r, knob_col);
+
+    animating
+}
+
+/// 统一左右分栏行布局：先自右向左摆放右侧操作控件，再将剩余左侧空间分配给标题/正文（可选严格裁剪防越界）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn split_row_layout(
+    ui: &mut egui::Ui,
+    height: f32,
+    min_total_w: f32,
+    min_left_w: f32,
+    clip_left: bool,
+    left: impl FnOnce(&mut egui::Ui),
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    let w = ui.available_width().max(min_total_w);
+    ui.allocate_ui_with_layout(
+        Vec2::new(w, height),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            if clip_left {
+                ui.set_max_width(w);
+            }
+            right(ui);
+            let rem = ui.available_width().max(min_left_w);
+            ui.allocate_ui_with_layout(
+                Vec2::new(rem, height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(rem);
+                    if clip_left {
+                        ui.set_max_height(height);
+                        let clip = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+                        ui.set_clip_rect(clip);
+                    }
+                    left(ui);
+                },
+            );
+        },
+    );
+}
+
 /// 丝滑胶囊拨动开关（替代简陋的原生复选框）。
 pub fn animated_switch(
     ui: &mut egui::Ui,
@@ -56,48 +185,30 @@ pub(crate) fn switch_response(
     resp.widget_info(|| egui::WidgetInfo::selected(
         egui::WidgetType::Checkbox, ui.is_enabled(), *value, label,
     ));
-    if ui.is_rect_visible(rect) {
-        if resp.has_focus() {
-            ui.painter().rect_stroke(
-                rect.expand(2.5), 13.0, Stroke::new(1.35_f32, pal.caramel), StrokeKind::Inside,
-            );
-        }
-        let t = if ui.style().animation_time <= 0.0 {
-            if *value { 1.0 } else { 0.0 }
-        } else {
-            ui.ctx().animate_bool_with_time(animation_id, *value, 0.16)
-        };
-        let track = lerp_color(pal.switch_off, accent, t);
-        let track = if !ui.is_enabled() {
-            track.gamma_multiply(0.55)
-        } else if resp.hovered() {
-            track.gamma_multiply(1.06)
-        } else {
-            track
-        };
-        ui.painter().rect_filled(rect, 10.5, track);
-        let r = if resp.is_pointer_button_down_on() {
-            8.2
-        } else {
-            7.8
-        };
-        let x = egui::lerp((rect.left() + 10.5)..=(rect.right() - 10.5), t);
-        let cy = rect.center().y;
-        ui.painter().circle_filled(
-            Pos2::new(x, cy + 0.8),
-            r + 0.4,
-            Color32::from_black_alpha(36),
-        );
-        ui.painter().circle_filled(
-            Pos2::new(x, cy),
-            r,
-            if ui.is_enabled() {
-                Color32::from_rgb(255, 253, 250)
-            } else {
-                Color32::from_gray(220)
-            },
-        );
-    }
+    let knob = if ui.is_enabled() {
+        Color32::from_rgb(255, 253, 250)
+    } else {
+        Color32::from_gray(220)
+    };
+    paint_toggle_switch(
+        ui,
+        rect,
+        resp,
+        animation_id,
+        *value,
+        false,
+        ToggleSwitchStyle {
+            track_off: pal.switch_off,
+            track_on: accent,
+            knob_off: knob,
+            knob_on: knob,
+            knob_radius: 7.8,
+            pressed_knob_radius: 8.2,
+            knob_shadow_alpha: 36,
+            hover_lighten: 0.06,
+            focus_ring_color: Some(pal.caramel),
+        },
+    );
     changed
 }
 
@@ -382,7 +493,7 @@ pub fn set_active_drawer_scale(ctx: &egui::Context, scale: f32) {
 pub fn active_drawer_scale(ctx: &egui::Context) -> f32 {
     ctx.data(|d| d.get_temp::<f32>(egui::Id::new("peeko_active_drawer_scale")))
         .unwrap_or(1.0)
-        .clamp(0.5, 1.6)
+        .clamp(0.5, 2.5)
 }
 
 /// 精致语义胶囊徽章（用于状态展示、剩余天数、连接提示）。

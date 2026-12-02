@@ -15,7 +15,11 @@ pub(super) fn select_inline_quick_notice<'a>(
     selected_key: Option<&str>,
 ) -> Option<&'a PawBagPendingItem> {
     let candidate = selected_key
-        .and_then(|key| bag.items.iter().find(|item| item.key == key))
+        .and_then(|key| {
+            bag.items
+                .iter()
+                .find(|item| super::bag_events::bag_item_matches_key(item, key))
+        })
         .or_else(|| (bag.items.len() == 1).then(|| &bag.items[0]))?;
     (!candidate.is_messenger()).then_some(candidate)
 }
@@ -26,6 +30,22 @@ pub(super) fn inline_notice_title(item: &PawBagPendingItem) -> Cow<'_, str> {
             Cow::Owned(format!("邮箱验证码 {}", code.trim()))
         }
         PawBagAction::CopyOtp(_) => Cow::Borrowed("邮箱验证码"),
+        PawBagAction::CompleteTodo(_) => {
+            if let Some(rest) = item.summary.trim().strip_prefix("定时 ") {
+                let hhmm = rest
+                    .split([' ', '·'])
+                    .next()
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !hhmm.is_empty()
+                    && Settings::parse_hhmm(hhmm).is_some()
+                    && !item.title.contains(hhmm)
+                {
+                    return Cow::Owned(format!("{} · {hhmm}", item.title));
+                }
+            }
+            Cow::Borrowed(item.title.as_str())
+        }
         _ => Cow::Borrowed(item.title.as_str()),
     }
 }
@@ -61,6 +81,22 @@ impl PawPanelState {
             } else {
                 out.commands.push(StageCommand::SnoozeActiveBubble);
             }
+        }
+    }
+
+    pub(super) fn execute_notice_dismiss(
+        &mut self,
+        item: &PawBagPendingItem,
+        out: &mut PawFrameOutput,
+    ) {
+        if let Some(id) = &item.reminder_id {
+            out.commands.push(StageCommand::DismissReminder { id: id.clone() });
+        } else if matches!(item.action, PawBagAction::OpenMessenger(_)) {
+            self.execute_ignore_messenger(item, out);
+        } else if self.retained_notices.iter().any(|entry| entry.key == item.key) {
+            let key = item.key.clone();
+            self.forget_retained_notice(&key);
+            out.commands.push(StageCommand::DismissReminder { id: key });
         }
     }
 
@@ -143,11 +179,7 @@ impl PawPanelState {
                     self.execute_notice_snooze(item, out);
                 }
                 NoticeChoice::Dismiss => {
-                    if let Some(id) = &item.reminder_id {
-                        out.commands.push(StageCommand::DismissReminder { id: id.clone() });
-                    } else if item.is_messenger() {
-                        self.execute_ignore_messenger(item, out);
-                    }
+                    self.execute_notice_dismiss(item, out);
                 }
             }
         }

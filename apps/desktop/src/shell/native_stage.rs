@@ -23,7 +23,7 @@ pub use geometry::{
     clamp_stage_rect_to_work_area, classify_drag_edge_preview, desktop_stroll_limits,
     reanchor_after_desktop_drag, resolve_desktop_placement, resolve_desktop_placement_with_extra,
     DragEdgePreview, EdgeCarryPose, PeekTransform, StageViewport, COMPACT_STAGE_H, COMPACT_STAGE_W,
-    COMPACT_X_OFFSET, DESKTOP_WALK_HALF_SPAN, FULL_STAGE_H, FULL_STAGE_W,
+    COMPACT_X_OFFSET, DESKTOP_WALK_HALF_SPAN, FULL_STAGE_H, FULL_STAGE_W, INTERACTION_PANEL_SIZE,
     PEEK_DEFAULT_ALONG_BOTTOM, PEEK_DEFAULT_ALONG_SIDE, PEEK_TIGHT_H, PEEK_TIGHT_W, STAGE_Y_OFFSET,
     WORLD_GROUND_Y,
 };
@@ -31,6 +31,7 @@ pub(crate) use hit_test::main_stage_contains_pointer_px;
 pub use hit_test::{clear_ui_hit_rects_for_ole_drag, HitSnapshot, PropHitBox};
 pub(crate) use monitors::MonitorWorkAreaCache;
 pub use monitors::{enumerate_monitor_work_areas, MonitorWorkArea};
+pub(crate) use paw_layout::free_paw_center;
 pub use paw_layout::{
     resolve_desktop_paw_layout, resolve_free_stay_placement, resolve_top_fixed_placement,
     resolve_top_paw_canvas, resolve_top_paw_canvas_adaptive, resolve_top_paw_canvas_with_shape,

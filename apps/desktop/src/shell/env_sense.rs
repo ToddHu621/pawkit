@@ -2,6 +2,7 @@
 
 mod activity;
 mod avoidance;
+pub(crate) mod perch;
 #[cfg(any(windows, test))]
 mod fullscreen;
 mod media;

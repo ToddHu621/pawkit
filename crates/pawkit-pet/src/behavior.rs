@@ -1199,6 +1199,10 @@ impl Behavior {
         self.begin(Phase::Performing, clip_secs.max(1.2) + lead_secs);
     }
 
+    pub fn next_swat_angle(&mut self) -> f32 {
+        self.rng.range_f64(0.0, std::f64::consts::TAU) as f32
+    }
+
     /// 每种活动自然停留的随机时长（秒），结合生物钟与精力动态调节。
     fn random_rest_duration(&mut self, activity: Activity) -> f64 {
         let mut scale = match self.personality {
@@ -1428,21 +1432,7 @@ impl Behavior {
             self.y = 286.0;
             self.target_y = 286.0;
             self.facing_left = false;
-            self.speed = 0.0;
-            self.redirect_pending = false;
-            self.stretch_pending = false;
-            self.groom_pending = false;
-            self.sitting_action_pending = None;
-            self.drink_pending = None;
-            self.active_sitting_action = None;
-            self.drinking_active = false;
-            self.performing_interrupt = false;
-            self.performing_wind_down = None;
-            self.desired = Activity::FrontSit;
-            self.landing = Activity::FrontSit;
-            if self.current != Activity::FrontSit || self.phase != Phase::Rest {
-                self.enter_rest(Activity::FrontSit);
-            }
+            self.clear_daily_motion();
         } else if self.compact_mode {
             self.x = 140.0;
             self.target_x = 140.0;
@@ -1455,6 +1445,32 @@ impl Behavior {
             self.y = self.rest_y_for(self.current);
             self.target_y = self.y;
         }
+    }
+
+    /// Enter a stationary mode without finishing an earlier meal, stretch or queued walk.
+    fn clear_daily_motion(&mut self) {
+        self.chain_queue.clear();
+        self.speed = 0.0;
+        self.redirect_pending = false;
+        self.stretch_pending = false;
+        self.groom_pending = false;
+        self.sitting_action_pending = None;
+        self.drink_pending = None;
+        self.active_sitting_action = None;
+        self.drinking_active = false;
+        self.performing_interrupt = false;
+        self.performing_wind_down = None;
+        self.desired = Activity::FrontSit;
+        self.landing = Activity::FrontSit;
+        if self.current != Activity::FrontSit || self.phase != Phase::Rest {
+            self.enter_rest(Activity::FrontSit);
+        }
+    }
+
+    pub fn enter_office(&mut self) {
+        self.automatic = false;
+        self.clear_daily_motion();
+        self.request_sitting_action_for_secs(SittingAction::Blink, 5);
     }
 
     pub fn description(&self, music_title: Option<&str>) -> String {
@@ -1785,6 +1801,20 @@ impl Behavior {
             self.stroll_remaining = 0;
             self.route_to_activity(Activity::FrontSit);
         }
+    }
+
+    /// Settle at the current feet before a window walk, including when its invitation is withdrawn.
+    pub fn prepare_for_window_perch(&mut self) {
+        self.request_for_secs(Activity::FrontSit, 5);
+        if self.phase == Phase::Walking {
+            if self.walk_stage != WalkStage::Stopping {
+                self.enter_walk_stopping(0.5 * self.speed * WALK_STOP_SECS);
+            }
+        } else {
+            self.target_x = self.x;
+        }
+        self.redirect_pending = false;
+        self.pending_x = self.target_x;
     }
 
     pub fn request_core(&mut self, activity: Activity) {

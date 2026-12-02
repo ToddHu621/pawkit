@@ -418,7 +418,8 @@ mod tests {
             let norm = path.to_string_lossy().replace('\\', "/");
             if norm.ends_with("theme/fonts.rs")
                 || norm.ends_with("theme/typography.rs")
-                || norm.ends_with("theme/tests.rs")
+                || norm.ends_with("/tests.rs")
+                || norm.contains("/tests/")
             {
                 continue;
             }

@@ -112,6 +112,49 @@ impl AiQuotaDraftState {
     }
 }
 
+#[derive(Clone, Default)]
+struct AiHookInstallerUiCache {
+    statuses: Vec<crate::assist::ai_sessions::HookTargetStatus>,
+    feedback: Option<(bool, String)>,
+    refreshed_at: Option<std::time::Instant>,
+}
+
+fn pawkit_current_exe_for_hooks() -> std::path::PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("pawkit.exe"))
+}
+
+fn load_or_init_hook_installer_cache(
+    ctx: &egui::Context,
+    exe: &std::path::Path,
+) -> AiHookInstallerUiCache {
+    let key = egui::Id::new("pawkit_ai_hook_installer_cache_v1");
+    let now = std::time::Instant::now();
+    if let Some(mut cached) = ctx.data(|d| d.get_temp::<AiHookInstallerUiCache>(key)) {
+        if cached
+            .refreshed_at
+            .is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(10))
+        {
+            return cached;
+        }
+        cached.statuses = crate::assist::ai_sessions::inspect_all_hook_targets(exe);
+        cached.refreshed_at = Some(now);
+        ctx.data_mut(|d| d.insert_temp(key, cached.clone()));
+        return cached;
+    }
+    let fresh = AiHookInstallerUiCache {
+        statuses: crate::assist::ai_sessions::inspect_all_hook_targets(exe),
+        feedback: None,
+        refreshed_at: Some(now),
+    };
+    ctx.data_mut(|d| d.insert_temp(key, fresh.clone()));
+    fresh
+}
+
+fn save_hook_installer_cache(ctx: &egui::Context, cache: AiHookInstallerUiCache) {
+    let key = egui::Id::new("pawkit_ai_hook_installer_cache_v1");
+    ctx.data_mut(|d| d.insert_temp(key, cache));
+}
+
 impl SettingsBookUi {
     pub(super) fn body_ai_quota(
         &mut self,
@@ -120,9 +163,11 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let quota_active =
+            crate::app::plugins::plugin_enabled_in_settings(settings, "ai-quota");
         let enabled_cnt = settings.ai_quota.enabled_accounts().len();
         let total_cnt = settings.ai_quota.accounts.len();
-        let badge_txt = if !settings.ai_quota.enabled {
+        let badge_txt = if !quota_active {
             "已关闭".to_string()
         } else if self.ai_quota_snap.refreshing {
             "后台同步中…".to_string()
@@ -131,7 +176,7 @@ impl SettingsBookUi {
         } else {
             format!("{enabled_cnt}/{total_cnt} 监控中")
         };
-        let (badge_fg, badge_bg) = if settings.ai_quota.enabled && enabled_cnt > 0 {
+        let (badge_fg, badge_bg) = if quota_active && enabled_cnt > 0 {
             (pal.sage, pal.sage_soft)
         } else {
             (pal.muted, pal.subtle_bg)
@@ -186,6 +231,27 @@ impl SettingsBookUi {
             if !settings.ai_quota.accounts.is_empty() {
                 card_divider(ui, pal);
                 self.render_ai_connected_accounts_body(ui, pal, settings, flags);
+            }
+
+            card_divider(ui, pal);
+            let mut quota_enabled =
+                crate::app::plugins::plugin_enabled_in_settings(settings, "ai-quota");
+            if setting_switch_row(
+                ui,
+                "ai_quota_body_enable_sw",
+                "自动更新用量",
+                "每 3 分钟更新一次账号额度与余额；关闭后不影响下方的 AI 会话追踪",
+                &mut quota_enabled,
+                pal,
+            ) {
+                crate::app::plugins::set_plugin_enabled_in_settings(
+                    settings,
+                    "ai-quota",
+                    quota_enabled,
+                );
+                flags.ai_quota_changed = true;
+                flags.plugins_changed = true;
+                flags.settings_changed = true;
             }
 
             card_divider(ui, pal);
@@ -290,8 +356,8 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
-        let active = settings.ai_sessions.enabled
-            && !settings.disabled_plugins.contains("ai-sessions");
+        let active =
+            crate::app::plugins::plugin_enabled_in_settings(settings, "ai-sessions");
         let (badge_txt, badge_fg, badge_bg) = if !active {
             ("已关闭".to_owned(), pal.muted, pal.subtle_bg)
         } else if self.ai_sessions_snap.blocked_count > 0 {
@@ -313,7 +379,7 @@ impl SettingsBookUi {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
             ui.label(
-                egui::RichText::new("AI 任务与会话提醒（Codex / Claude Code）")
+                egui::RichText::new("AI 任务与会话提醒（多平台主流 AI Agent）")
                     .font(sfont_w(TypeRole::Callout, Weight::Medium))
                     .color(pal.text),
             );
@@ -323,25 +389,30 @@ impl SettingsBookUi {
             }
         });
 
+        let mut sessions_enabled = active;
         if setting_switch_row(
             ui,
             "ai_sessions_enable_sw",
             "启用 AI 会话追踪与完成提醒",
-            "只读感知本机 Codex 与 Claude Code 会话进度、等待审批及任务完成提醒",
-            &mut settings.ai_sessions.enabled,
+            "只读自动监听 Codex / Antigravity / Claude Code / WorkBuddy / Kiro / Cursor / OpenCode / Cline 等本机状态，支持 Windows 通知兜底与可选 Hook 实时同步",
+            &mut sessions_enabled,
             pal,
         ) {
-            if settings.ai_sessions.enabled {
-                settings.disabled_plugins.remove("ai-sessions");
-            } else {
-                settings.disabled_plugins.insert("ai-sessions".to_owned());
+            crate::app::plugins::set_plugin_enabled_in_settings(
+                settings,
+                "ai-sessions",
+                sessions_enabled,
+            );
+            if sessions_enabled && !settings.paw_enabled_tabs.contains(&PawTab::AiQuota) {
+                settings.paw_enabled_tabs.push(PawTab::AiQuota);
+                settings.sanitize();
             }
             flags.ai_sessions_changed = true;
             flags.plugins_changed = true;
             flags.settings_changed = true;
         }
 
-        if settings.ai_sessions.enabled {
+        if sessions_enabled {
             if setting_switch_row(
                 ui,
                 "ai_sessions_notify_complete_sw",
@@ -368,7 +439,7 @@ impl SettingsBookUi {
                 ui,
                 "ai_sessions_suppress_fg_sw",
                 "目标客户端在前台时自动静默",
-                "勾选后，当你正在 Codex / Claude 窗口前看回复时不再弹窗（测试提醒时建议关闭）",
+                "勾选后，当你正在对应 AI 工具窗口前查看回复时不再弹窗（测试提醒时建议关闭）",
                 &mut settings.ai_sessions.suppress_when_foreground,
                 pal,
             ) {
@@ -390,13 +461,233 @@ impl SettingsBookUi {
                 ui,
                 "ai_sessions_non_desktop_sw",
                 "同时显示 CLI / IDE 会话",
-                "包含 Codex 命令行 / VSCode 插件及 Claude Code 会话",
+                "包含命令行 CLI、VS Code / Cursor / Windsurf / Trae 等 IDE 扩展及桌面端会话",
                 &mut settings.ai_sessions.show_non_desktop_sessions,
                 pal,
             ) {
                 flags.ai_sessions_changed = true;
                 flags.settings_changed = true;
             }
+
+            self.render_ai_hook_installer_card(ui, pal);
+        }
+    }
+
+    fn render_ai_hook_installer_card(&self, ui: &mut egui::Ui, pal: &SettingsPalette) {
+        use crate::assist::ai_sessions::{
+            inspect_all_hook_targets, install_hook_target, uninstall_hook_target, HookTarget,
+        };
+
+        let exe = pawkit_current_exe_for_hooks();
+        let mut cache = load_or_init_hook_installer_cache(ui.ctx(), &exe);
+        let mut cache_dirty = false;
+
+        ui.add_space(6.0);
+        egui::Frame::NONE
+            .fill(pal.subtle_bg)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                    ui.label(
+                        egui::RichText::new("一键接入 Hook（可选 · 实时零延迟）")
+                            .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                            .color(pal.text),
+                    );
+                    let installed_cnt = cache.statuses.iter().filter(|s| s.installed).count();
+                    let (pill_txt, pill_fg, pill_bg) = if installed_cnt > 0 {
+                        (format!("已接入 {installed_cnt} 项"), pal.sage, pal.sage_soft)
+                    } else {
+                        ("未安装".to_owned(), pal.muted, pal.card_bg)
+                    };
+                    status_pill(ui, &pill_txt, pill_fg, pill_bg);
+                    if themed_chip_button(ui, "刷新", false, pal).clicked() {
+                        cache.statuses = inspect_all_hook_targets(&exe);
+                        cache.feedback = None;
+                        cache.refreshed_at = Some(std::time::Instant::now());
+                        cache_dirty = true;
+                    }
+                });
+
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "不装 Hook 也能自动监听；接入后可在审批/提问/完成瞬间零延迟提醒。修改前自动备份原配置，完整保留你的自定义 Hook。",
+                        )
+                        .font(sfont(TypeRole::Footnote))
+                        .color(pal.muted),
+                    )
+                    .wrap(),
+                );
+
+                if let Some((ok, msg)) = &cache.feedback {
+                    egui::Frame::NONE
+                        .fill(if *ok { pal.sage_soft } else { pal.coral_soft })
+                        .corner_radius(7.0)
+                        .inner_margin(egui::Margin::symmetric(9, 5))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(msg)
+                                        .font(sfont_w(TypeRole::Footnote, Weight::Medium))
+                                        .color(if *ok { pal.sage } else { pal.coral }),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
+                // Highlight detected / installed tools first while preserving canonical order
+                let mut indices: Vec<usize> = (0..cache.statuses.len()).collect();
+                indices.sort_by_key(|&i| {
+                    let st = &cache.statuses[i];
+                    let rank = if st.installed {
+                        0u8
+                    } else if st.tool_detected {
+                        1u8
+                    } else {
+                        2u8
+                    };
+                    (rank, i)
+                });
+
+                let mut pending_action: Option<(HookTarget, bool)> = None;
+                for idx in indices {
+                    let st = &cache.statuses[idx];
+                    let dot_col = if st.installed && st.health_note.is_none() {
+                        pal.sage
+                    } else if st.installed {
+                        pal.caramel
+                    } else if st.tool_detected {
+                        pal.sapphire
+                    } else {
+                        pal.muted
+                    };
+                    let state_text = if let Some(note) = &st.health_note {
+                        note.as_str()
+                    } else if st.installed {
+                        "已接入"
+                    } else if st.tool_detected {
+                        "检测到本机"
+                    } else {
+                        "未检测到"
+                    };
+                    let state_col = if st.health_note.is_some() {
+                        pal.coral
+                    } else if st.installed {
+                        pal.sage
+                    } else {
+                        pal.muted
+                    };
+
+                    ui.push_id(("ai_hook_row", st.target.id_str()), |ui| {
+                        let row_w = ui.available_width().max(120.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(row_w, 26.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if st.installed {
+                                    if themed_chip_button(ui, "移除", false, pal).clicked() {
+                                        pending_action = Some((st.target, false));
+                                    }
+                                    if st.health_note.is_some()
+                                        && themed_chip_button(ui, "重装", true, pal).clicked()
+                                    {
+                                        pending_action = Some((st.target, true));
+                                    }
+                                } else if themed_chip_button(
+                                    ui,
+                                    "接入",
+                                    st.tool_detected,
+                                    pal,
+                                )
+                                .clicked()
+                                {
+                                    pending_action = Some((st.target, true));
+                                }
+
+                                let left_w = (ui.available_width() - 6.0).max(40.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(left_w, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(left_w);
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(10.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot_rect.center(),
+                                            3.2_f32,
+                                            dot_col,
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(st.target.label())
+                                                    .font(sfont_w(
+                                                        TypeRole::Footnote,
+                                                        Weight::Medium,
+                                                    ))
+                                                    .color(pal.text),
+                                            )
+                                            .selectable(false)
+                                            .extend(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(state_text)
+                                                    .font(sfont(TypeRole::Caption))
+                                                    .color(state_col),
+                                            )
+                                            .selectable(false)
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                    });
+                }
+
+                if let Some((target, do_install)) = pending_action {
+                    let result = if do_install {
+                        install_hook_target(target, &exe).map(|path| {
+                            format!(
+                                "已接入 {} Hook（已自动备份原配置并保留自定义 Hook：{}）",
+                                target.label(),
+                                path.display()
+                            )
+                        })
+                    } else {
+                        uninstall_hook_target(target).map(|removed| {
+                            if removed {
+                                format!(
+                                    "已移除 {} Hook（已自动备份原配置，保留你的自定义 Hook）",
+                                    target.label()
+                                )
+                            } else {
+                                format!("{} 当前无 Pawkit 托管 Hook", target.label())
+                            }
+                        })
+                    };
+                    cache.feedback = Some(match result {
+                        Ok(msg) => (true, msg),
+                        Err(err) => (false, format!("操作 {} Hook 失败：{err}", target.label())),
+                    });
+                    cache.statuses = inspect_all_hook_targets(&exe);
+                    cache.refreshed_at = Some(std::time::Instant::now());
+                    cache_dirty = true;
+                }
+            });
+
+        if cache_dirty {
+            save_hook_installer_cache(ui.ctx(), cache);
         }
     }
 
@@ -436,9 +727,11 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let quota_active =
+            crate::app::plugins::plugin_enabled_in_settings(settings, "ai-quota");
         let enabled_cnt = settings.ai_quota.enabled_accounts().len();
         let total_cnt = settings.ai_quota.accounts.len();
-        let badge_txt = if !settings.ai_quota.enabled {
+        let badge_txt = if !quota_active {
             "已关闭".to_string()
         } else if self.ai_quota_snap.refreshing {
             "后台同步中…".to_string()
@@ -447,7 +740,7 @@ impl SettingsBookUi {
         } else {
             format!("{enabled_cnt}/{total_cnt} 监控中")
         };
-        let (badge_fg, badge_bg) = if settings.ai_quota.enabled && enabled_cnt > 0 {
+        let (badge_fg, badge_bg) = if quota_active && enabled_cnt > 0 {
             (pal.sage, pal.sage_soft)
         } else {
             (pal.muted, pal.subtle_bg)
@@ -493,15 +786,22 @@ impl SettingsBookUi {
 
                 card_divider(ui, pal);
 
+                let mut quota_enabled = quota_active;
                 if setting_switch_row(
                     ui,
                     "ai_quota_enable_sw",
                     "自动更新用量",
                     "每 3 分钟更新一次。密钥安全保存在此电脑上",
-                    &mut settings.ai_quota.enabled,
+                    &mut quota_enabled,
                     pal,
                 ) {
+                    crate::app::plugins::set_plugin_enabled_in_settings(
+                        settings,
+                        "ai-quota",
+                        quota_enabled,
+                    );
                     flags.settings_changed = true;
+                    flags.plugins_changed = true;
                     flags.ai_quota_changed = true;
                 }
             },

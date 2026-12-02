@@ -281,31 +281,26 @@ fn paint_sedentary_toggle_switch(
             "久坐提醒开关",
         )
     });
-
-    let target = if enabled { 1.0 } else { 0.0 };
-    let on_t = ui.ctx().animate_bool_with_time(
+    let knob_r = (rect.height() * 0.36).max(4.5 * s);
+    *animating |= crate::ui::theme::controls::paint_toggle_switch(
+        ui,
+        rect,
+        &response,
         id.with("on"),
         enabled,
-        if reduce_motion { 0.0 } else { 0.16 },
+        reduce_motion,
+        crate::ui::theme::controls::ToggleSwitchStyle {
+            track_off,
+            track_on,
+            knob_off,
+            knob_on,
+            knob_radius: knob_r,
+            pressed_knob_radius: knob_r,
+            knob_shadow_alpha: 0,
+            hover_lighten: 0.08,
+            focus_ring_color: None,
+        },
     );
-    if (on_t - target).abs() > 0.005 {
-        *animating = true;
-    }
-
-    if ui.is_rect_visible(rect) {
-        let mut fill = mix_rgb(track_off, track_on, on_t);
-        if response.hovered() || response.has_focus() {
-            fill = mix_rgb(fill, Color32::WHITE, 0.08);
-        }
-        let painter = ui.painter();
-        painter.rect_filled(rect, rect.height() * 0.5, fill);
-        let pad = rect.height() * 0.5;
-        let knob_r = (rect.height() * 0.36).max(4.5 * s);
-        let kx = rect.left() + pad + (rect.width() - pad * 2.0) * on_t;
-        let knob_col = mix_rgb(knob_off, knob_on, on_t);
-        painter.circle_filled(Pos2::new(kx, rect.center().y), knob_r, knob_col);
-    }
-
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 

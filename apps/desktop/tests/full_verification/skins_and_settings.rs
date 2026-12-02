@@ -1359,16 +1359,25 @@ fn overhaul_six_skins_music_inline_expanded_and_shelf_dropzone() {
     );
 
     // 全量百宝袋源码严禁出现任何悬浮提示弹窗（截断文件名通过顶栏内联展示，防止透明视口裁切）
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut paw_sources = vec![manifest_dir.join("src").join("ui").join("paw_panel.rs")];
-    for entry in std::fs::read_dir(manifest_dir.join("src").join("ui").join("paw_panel"))
-        .expect("应能读取 src/ui/paw_panel 目录")
-    {
-        let path = entry.expect("目录项").path();
-        if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-            paw_sources.push(path);
+    // 必须递归扫描 src/ui/paw_panel/**，避免后续拆分子目录后护栏静默失效。
+    fn collect_paw_panel_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("应能读取百宝袋源码目录 {dir:?}: {e}"))
+        {
+            let path = entry.expect("目录项").path();
+            if path.is_dir() {
+                collect_paw_panel_rs(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(path);
+            }
         }
     }
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut paw_sources = vec![manifest_dir.join("src").join("ui").join("paw_panel.rs")];
+    collect_paw_panel_rs(
+        &manifest_dir.join("src").join("ui").join("paw_panel"),
+        &mut paw_sources,
+    );
     assert!(paw_sources.len() >= 6, "应覆盖全部百宝袋子模块文件");
     for src_path in paw_sources {
         let content = std::fs::read_to_string(&src_path).expect("读取源码文件");

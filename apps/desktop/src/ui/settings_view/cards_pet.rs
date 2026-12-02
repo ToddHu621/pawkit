@@ -780,6 +780,22 @@ impl SettingsBookUi {
                 .push(StageCommand::SetPetDisplayMode(target));
         }
 
+        if current <= 1 {
+            flags.settings_changed |= setting_switch_row(
+                ui, "window_perch_enabled", "允许上窗沿", "日常模式下，低窗从框外跳上，高窗沿侧边爬上。猫会在窗顶走一会儿再趴下，拖动窗口也会跟着走。",
+                &mut settings.window_perch_enabled, pal,
+            );
+            if settings.window_perch_enabled {
+                flags.settings_changed |= setting_switch_row(
+                    ui, "window_perch_on_open", "打开窗口时自动上窗沿", "新开的普通窗口停稳、窗顶留有空间时，猫会自己过去。最大化、全屏或番茄专注期间会暂停上窗。",
+                    &mut settings.window_perch_on_open, pal,
+                );
+                flags.settings_changed |= setting_switch_row(
+                    ui, "window_perch_auto", "窗口移近时自动上窗沿", "把已有窗口拖近小猫并停稳约半秒，空闲的猫会过去。两次上窗至少间隔 10 分钟才会再次响应拖近。",
+                    &mut settings.window_perch_auto, pal,
+                );
+            }
+        }
         // 按当前陪伴方式条件展示相关子选项，避免无效开关误导用户
         match current {
             0 => {

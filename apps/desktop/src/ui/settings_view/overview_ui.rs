@@ -57,7 +57,7 @@ impl SettingsBookUi {
             });
         }
 
-        if settings.ai_quota.enabled {
+        if crate::app::plugins::plugin_enabled_in_settings(settings, "ai-quota") {
             let err_acc = settings.ai_quota.enabled_accounts().into_iter().find_map(|acc| {
                 match self.ai_quota_snap.statuses.get(&acc.id) {
                     Some(AiAccountStatus::Error(msg)) => Some((acc.display_name(), msg.clone())),
@@ -1886,7 +1886,12 @@ impl SettingsBookUi {
                 rect
             }
             Ai => {
-                let was_on = data.settings.ai_quota.enabled;
+                let ai_quota_active =
+                    crate::app::plugins::plugin_enabled_in_settings(data.settings, "ai-quota");
+                let ai_sessions_active =
+                    crate::app::plugins::plugin_enabled_in_settings(data.settings, "ai-sessions");
+                let was_on = ai_quota_active || ai_sessions_active;
+                let mut any_ai_on = was_on;
                 let expanded = self.is_group_expanded(group);
                 let (t, toggle_exp, rect) = v3_expand_switch_row(
                     ui,
@@ -1895,15 +1900,40 @@ impl SettingsBookUi {
                     badge,
                     title,
                     &summary,
-                    &mut data.settings.ai_quota.enabled,
+                    &mut any_ai_on,
                     expanded,
                 );
                 if t {
-                    data.flags.settings_changed = true;
-                    data.flags.ai_quota_changed = true;
-                    if !was_on && data.settings.ai_quota.enabled {
-                        self.expand_group(group);
+                    if any_ai_on {
+                        crate::app::plugins::set_plugin_enabled_in_settings(
+                            data.settings,
+                            "ai-quota",
+                            true,
+                        );
+                        data.flags.ai_quota_changed = true;
+                        if !was_on {
+                            self.expand_group(group);
+                        }
+                    } else {
+                        if ai_quota_active {
+                            crate::app::plugins::set_plugin_enabled_in_settings(
+                                data.settings,
+                                "ai-quota",
+                                false,
+                            );
+                            data.flags.ai_quota_changed = true;
+                        }
+                        if ai_sessions_active {
+                            crate::app::plugins::set_plugin_enabled_in_settings(
+                                data.settings,
+                                "ai-sessions",
+                                false,
+                            );
+                            data.flags.ai_sessions_changed = true;
+                        }
                     }
+                    data.flags.plugins_changed = true;
+                    data.flags.settings_changed = true;
                 } else if toggle_exp {
                     self.toggle_group_expanded(group);
                 }
@@ -2904,13 +2934,19 @@ pub(super) fn live_topic_summary(group: SettingGroup, data: &SettingsContent<'_>
             }
         }
         Ai => {
+            let ai_quota_active = crate::app::plugins::plugin_enabled_in_settings(s, "ai-quota");
+            let ai_sessions_active =
+                crate::app::plugins::plugin_enabled_in_settings(s, "ai-sessions");
             let cnt = s.ai_quota.enabled_accounts().len();
-            if cnt == 0 {
-                "尚未连接 AI 账号 · 支持 Codex / Claude / DeepSeek 等".into()
-            } else if s.ai_quota.enabled {
-                format!("已连接 {cnt} 个账号 · 自动更新用量")
-            } else {
-                format!("已保存 {cnt} 个账号 · 自动更新已暂停")
+            match (ai_quota_active, ai_sessions_active) {
+                (true, true) if cnt > 0 => format!("已连接 {cnt} 个账号 · AI 会话监听中"),
+                (true, true) => "AI 会话监听中 · 额度待连接账号".into(),
+                (false, true) if cnt > 0 => format!("AI 会话监听中 · 已保存 {cnt} 个额度账号"),
+                (false, true) => "AI 会话监听中 · 支持完成与审批提醒".into(),
+                (true, false) if cnt > 0 => format!("已连接 {cnt} 个账号 · 自动更新用量"),
+                (true, false) => "尚未连接 AI 账号 · 支持 Codex / Claude / DeepSeek 等".into(),
+                (false, false) if cnt > 0 => format!("已保存 {cnt} 个账号 · 自动更新已暂停"),
+                (false, false) => "已关闭".into(),
             }
         }
         StockWatch => {

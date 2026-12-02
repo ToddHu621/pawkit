@@ -18,18 +18,31 @@ pub struct HitSnapshot {
     pub visual_extra_rects_px: Vec<(i32, i32, i32, i32)>,
     pub cat_rect_px: (i32, i32, i32, i32),
     pub cat_mask: AlphaMask128,
+    /// Foreground caption controls remain accessible through the pet and its props.
+    pub caption_buttons_px: Option<(i32, i32, i32, i32)>,
     pub props: Vec<PropHitBox>,
     pub glass_blur_pieces: Vec<crate::shell::backdrop::GlassBlurPiece>,
 }
 
 impl HitSnapshot {
+    fn over_caption_buttons(&self, x: i32, y: i32) -> bool {
+        self.caption_buttons_px
+            .is_some_and(|(l, t, r, b)| x >= l && x < r && y >= t && y < b)
+    }
+
     pub fn contains_window_px(&self, x: i32, y: i32) -> bool {
         self.contains_cat_px(x, y, 1) || self.contains_ui_or_prop_px(x, y)
     }
 
     pub fn contains_cat_px(&self, x: i32, y: i32, margin_cells: i32) -> bool {
         let (left, top, right, bottom) = self.cat_rect_px;
-        if self.hidden || x < left || x >= right || y < top || y >= bottom {
+        if self.hidden
+            || x < left
+            || x >= right
+            || y < top
+            || y >= bottom
+            || self.over_caption_buttons(x, y)
+        {
             return false;
         }
         let u = (x - left) as f32 / (right - left) as f32;
@@ -52,6 +65,9 @@ impl HitSnapshot {
             .any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b)
         {
             return true;
+        }
+        if self.over_caption_buttons(x, y) {
+            return false;
         }
         for p in &self.props {
             let (pl, pt, pr, pb) = p.rect_px;
@@ -110,6 +126,7 @@ impl HitSnapshot {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.hidden.hash(&mut h);
         self.cat_rect_px.hash(&mut h);
+        self.caption_buttons_px.hash(&mut h);
         self.ui_rects_px.hash(&mut h);
         self.visual_extra_rects_px.hash(&mut h);
         self.cat_mask.bits.hash(&mut h);
