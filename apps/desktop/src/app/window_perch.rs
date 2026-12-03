@@ -1,18 +1,21 @@
 use super::{
     resolved_cat_screen_anchor, Activity, CompanionApp, Phase, StageCommand, COMPACT_X_OFFSET,
 };
-use crate::shell::env_sense::perch::{self, LedgeWindow, WindowId};
+use crate::shell::env_sense::perch::{self, LedgeWindow, SupportChange, WindowId};
 use pawkit_pet::window_perch::{Approach, Rail, WindowPerch, CLIP, FOREPAW_FROM_CENTER, MAX_DIRECT_RISE, MAX_WALL_GAP, STANCE};
 use std::time::{Duration, Instant};
 
+use crate::ui::stage_view::LedgeAction;
+use pawkit_pet::window_perch::PerchRest;
+
 const SETTLE: Duration = Duration::from_millis(600);
 const OPEN_SETTLE: Duration = Duration::from_millis(280);
-const COOLDOWN: Duration = Duration::from_secs(600);
+const MOVE_INVITATION_LIFETIME: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy)]
 struct Anchor {
     window: WindowId,
-    fraction: f64,
+    far_clearance: f64,
     left: bool,
     via_edge: bool,
 }
@@ -73,20 +76,17 @@ fn landing(
     };
     let dir = if left { -1.0 } else { 1.0 };
     let edge = if left { right } else { x };
-    let run = (width - 2.0 * margin).clamp(0.0, 188.0);
-    // Both feet fit first, then the cat strolls further along the top.
-    let inset = margin.min(width * 0.5);
-    let midpoint = (x + right) * 0.5;
-    let entry = if width <= 2.0 * margin { midpoint } else { edge + dir * inset * scale };
-    let resting_x = match anchor {
-        Some(_) if width <= 2.0 * margin => midpoint,
-        Some(a) => (x + a.fraction * (right - x)).clamp(x + inset * scale, right - inset * scale),
-        None => {
-            let limit = if left { visible[0] + inset * scale } else { visible[1] - inset * scale };
-            let length = ((limit - entry) * dir / scale).clamp(0.0, run);
-            entry + dir * length * scale
-        }
-    };
+    // Keep both paws on the window at either end. An attached cat follows its
+    // current window as it is resized or moved partially outside the monitor.
+    let inset = (margin * scale).min((right - x) * 0.5);
+    let entry = edge + dir * inset;
+    let far_clearance = anchor.map_or_else(|| {
+        let clipped = if left { visible[0] - x } else { right - visible[1] };
+        margin + clipped / scale
+    }, |a| a.far_clearance);
+    let far = if left { x } else { right } - dir * far_clearance * scale;
+    let length = ((far - entry) * dir).clamp(0.0, (right - x - 2.0 * inset).max(0.0));
+    let resting_x = entry + dir * length;
     let via_edge = anchor.map_or(rise > MAX_DIRECT_RISE, |a| a.via_edge);
     let edge_x = (edge - gx) / scale;
     let approach = if via_edge {
@@ -102,7 +102,7 @@ fn landing(
         0.0
     };
     Some(Landing {
-        anchor: Anchor { window: w.id, fraction: (resting_x - x) / (right - x), left, via_edge },
+        anchor: Anchor { window: w.id, far_clearance, left, via_edge },
         rail: Rail { entry_x: (entry - gx) / scale, rest: [(resting_x - gx) / scale, -rise], base_gap },
         approach,
         contact: [entry.round() as i32, w.bounds[1]],
@@ -135,70 +135,94 @@ fn perch_desktop_span(
 #[derive(Default)]
 struct Invitation {
     previous: Option<LedgeWindow>,
+    origin: Option<LedgeWindow>,
     settled_since: Option<Instant>,
-    start_distance: Option<f64>,
-    moved_closer: bool,
-    user_moved: bool,
+    ready_until: Option<Instant>,
 }
 impl Invitation {
     fn from_native_move(now: Instant, window: LedgeWindow) -> Self {
         Self {
             previous: Some(window),
+            origin: Some(window),
             settled_since: Some(now),
-            user_moved: true,
             ..Default::default()
+        }
+    }
+
+    fn window(&self) -> Option<WindowId> {
+        if self.origin.is_some() || self.ready_until.is_some() {
+            self.previous.map(|window| window.id)
+        } else {
+            None
         }
     }
 
     fn sample(&mut self, now: Instant, window: LedgeWindow, ground: [i32; 2], scale: f64) -> bool {
         let previous = self.previous.replace(window);
         let Some(previous) = previous.filter(|p| p.id == window.id) else {
-            self.start_distance = None;
-            self.settled_since = None;
-            self.moved_closer = false;
-            self.user_moved = window.moving;
+            *self = if window.moving {
+                Self::from_native_move(now, window)
+            } else {
+                Self { previous: Some(window), ..Default::default() }
+            };
             return false;
         };
-        let distance = |r: [i32; 4]| {
-            let x = (ground[0] as f64).clamp(r[0] as f64, r[2] as f64);
-            (x - ground[0] as f64).hypot((r[1] - ground[1]) as f64)
-        };
-        self.user_moved |= window.moving || previous.moving;
-        let moved = previous.bounds != window.bounds;
-        if moved {
-            let start = *self
-                .start_distance
-                .get_or_insert_with(|| distance(previous.bounds));
-            // Width-only changes and switching to an already nearby window are not invitations.
-            let translated =
-                previous.bounds[0] != window.bounds[0] || previous.bounds[1] != window.bounds[1];
-            let size = |r: [i32; 4]| (r[2] - r[0], r[3] - r[1]);
-            if translated && size(previous.bounds) == size(window.bounds) {
-                self.moved_closer = distance(window.bounds) + 10.0 * scale < start;
-            }
-            self.settled_since = Some(now);
+        if window.moving && self.origin.is_none() {
+            self.origin = Some(previous);
         }
-        if window.moving {
-            self.settled_since = Some(now);
+        if window.moving || window.bounds != previous.bounds {
+            self.settled_since = self.origin.map(|_| now);
+            self.ready_until = None;
             return false;
         }
         if self
             .settled_since
-            .is_some_and(|t| now.duration_since(t) >= SETTLE)
+            .is_some_and(|t| now.saturating_duration_since(t) >= SETTLE)
         {
             self.settled_since = None;
-            self.start_distance = None;
-            let moved = std::mem::take(&mut self.user_moved);
-            return std::mem::take(&mut self.moved_closer) && moved;
+            self.ready_until = self.origin.take()
+                .filter(|start| moved_toward_pet(*start, window, ground, scale))
+                .map(|_| now + MOVE_INVITATION_LIFETIME);
         }
-        false
+        self.ready_until = self.ready_until.filter(|until| now < *until);
+        self.ready_until.is_some()
     }
+}
+
+fn moved_toward_pet(start: LedgeWindow, end: LedgeWindow, feet: [i32; 2], scale: f64) -> bool {
+    let [left, top, right, bottom] = start.bounds;
+    let [new_left, new_top, new_right, new_bottom] = end.bounds;
+    if left == new_left && top == new_top {
+        return false;
+    }
+    // Cross-monitor DPI changes can resize a dragged window. Resizing in place is not a move.
+    let same_size = ((right - left) - (new_right - new_left)).abs() <= 2
+        && ((bottom - top) - (new_bottom - new_top)).abs() <= 2;
+    if !same_size && start.work == end.work {
+        return false;
+    }
+    let distances = |[left, top, right, _]: [i32; 4]| {
+        let along_top = feet[0] - feet[0].clamp(left, right);
+        // A horizontal move can also bring the takeoff side closer to a cat already under the rail.
+        let side = (left - feet[0]).abs().min((right - feet[0]).abs());
+        let rise = f64::from(top - feet[1]);
+        [f64::from(along_top).hypot(rise), f64::from(side).hypot(rise)]
+    };
+    distances(end.bounds).into_iter().zip(distances(start.bounds))
+        .any(|(after, before)| after + 10.0 * scale < before)
+}
+
+#[derive(Clone, Copy)]
+enum PerchTrigger {
+    Open,
+    Move,
 }
 
 #[derive(Clone, Copy)]
 struct PendingPerch {
     window: WindowId,
     until: Instant,
+    trigger: PerchTrigger,
 }
 
 fn idle_for_invitation(phase: Phase, activity: Activity) -> bool {
@@ -226,9 +250,41 @@ pub(super) struct PerchController {
     waiting: Option<PendingPerch>,
     last_sample: Option<Instant>,
     last_window: Option<LedgeWindow>,
-    last_auto: Option<Instant>,
+    support_moved: Option<(WindowId, Instant)>,
     deferred: Option<StageCommand>,
     dragging: bool,
+}
+
+/// After takeoff, covering the active window does not remove the surface under the paws.
+fn committed_to_support(pet: WindowPerch) -> bool {
+    use pawkit_pet::window_perch::PerchPhase::*;
+    pet.on_rail() || matches!(pet.phase(), Spring | Mount | Climb | Crest)
+}
+
+fn rail_contact_rect(window: LedgeWindow, ground_x: i32, scale: f64, offset_x: f64) -> [i32; 4] {
+    let [left, top, right, _] = window.bounds;
+    let foot_x = (f64::from(ground_x) + offset_x * scale).round() as i32;
+    let x = foot_x.clamp(left, right - 1);
+    [x, top, x + 1, top + 1]
+}
+
+/// A new invitation can redirect a grounded stride immediately. Otherwise finish the current
+/// ascent and rail walk, turn from the resting pose, and redirect at the next ground contact.
+fn transfer_when_grounded(pet: &mut WindowPerch, target: Landing) -> bool {
+    if pet.redirect_on_ground(target.rail, target.anchor.left, target.approach) {
+        return true;
+    }
+    if pet.resting() {
+        pet.leave();
+    }
+    false
+}
+
+impl PerchController {
+    pub(super) fn trail_support(&self) -> Option<LedgeWindow> {
+        let anchor = self.anchor?;
+        self.last_window.filter(|w| w.id == anchor.window)
+    }
 }
 
 impl CompanionApp {
@@ -244,6 +300,15 @@ impl CompanionApp {
             && !self.main_fullscreen_hidden
             && !self.pure_capsule_mode
             && !self.health.pomo.focus_session_active()
+    }
+
+    /// Keep one backing surface through both title-bar drags and custom window moves.
+    pub fn carrying_window_perch(&self) -> bool {
+        let Some(support) = self.window_perch.trail_support() else { return false };
+        self.stage.window_perch.is_some_and(|pet| pet.tracking())
+            && (support.moving || self.window_perch.support_moved.is_some_and(|(id, at)| {
+                id == support.id && at.elapsed() < Duration::from_millis(140)
+            }))
     }
 
     pub(super) fn perch_world(&self) -> Option<([i32; 2], [i32; 4], f64)> {
@@ -283,7 +348,7 @@ impl CompanionApp {
         let (ground, work, scale) = self.perch_world()?;
         let walking_x = self.stage.window_perch.map_or(0.0, |p| p.offset()[0]);
         let spot = landing(window, ground, work, scale, anchor, walking_x)?;
-        if anchor.is_some() && self.stage.window_perch.is_some_and(|p| p.on_rail()) {
+        if anchor.is_some() && self.stage.window_perch.is_some_and(committed_to_support) {
             return Some(spot);
         }
         let [x, y] = spot.contact;
@@ -304,7 +369,8 @@ impl CompanionApp {
     }
 
     fn start_perch(&mut self, target: Landing) {
-        self.stage.window_perch = Some(WindowPerch::on_window(target.rail, target.anchor.left, target.approach));
+        let rest = self.stage.next_perch_rest();
+        self.stage.window_perch = Some(WindowPerch::on_window(target.rail, target.anchor.left, target.approach).with_arrival(rest));
         self.bind_perch(target);
     }
 
@@ -313,7 +379,6 @@ impl CompanionApp {
         self.window_perch.anchor = Some(target.anchor);
         self.window_perch.support_work = Some(target.work);
         self.window_perch.waiting = None;
-        self.window_perch.last_auto = Some(Instant::now());
         perch::watch_support(Some(target.anchor.window));
         self.egui_ctx.request_repaint();
     }
@@ -354,13 +419,26 @@ impl CompanionApp {
         self.egui_ctx.request_repaint();
     }
 
+    fn lose_perch_support(&mut self) {
+        let Some(pet) = &mut self.stage.window_perch else { return };
+        if !pet.tracking() {
+            return;
+        }
+        if pet.landed {
+            pet.lost_support();
+        } else {
+            self.stop_approach_here();
+        }
+    }
+
     fn ready_for_perch(&self) -> bool {
         self.stage.behavior.phase == Phase::Rest
             && self.stage.behavior.current == Activity::FrontSit
             && self.stage.behavior.active_sitting_action.is_none()
+            && self.renderer.ground_props_stowed()
     }
 
-    fn approach_perch(&mut self, target: Landing, now: Instant) {
+    fn approach_perch(&mut self, target: Landing, now: Instant, trigger: PerchTrigger) {
         if self.ready_for_perch() {
             self.start_perch(target);
         } else {
@@ -368,11 +446,35 @@ impl CompanionApp {
             self.window_perch.waiting = Some(PendingPerch {
                 window: target.anchor.window,
                 until: now + Duration::from_secs(28),
+                trigger,
             });
             if !already_preparing {
                 self.stage.behavior.prepare_for_window_perch();
             }
         }
+    }
+
+    /// Requests made in mid-climb wait for the paws to be planted. Only actions
+    /// involving ground props (including the bed) start the return trip.
+    fn route_perch_action(&mut self, cmd: StageCommand) {
+        let Some(pet) = &mut self.stage.window_perch else { return };
+        if pet.resting() {
+            match cmd.ledge_action() {
+                Some(LedgeAction::Rest(action)) => {
+                    let pose = if self.stage.atlas.has_clip(action.clip()) { action } else { PerchRest::Sit };
+                    if pet.request_rest(pose) { return; }
+                }
+                Some(LedgeAction::Walk) => {
+                    // A rail that has shrunk to a single foothold has nowhere to walk.
+                    pet.request_rail_walk();
+                    return;
+                }
+                None => pet.leave(),
+            }
+        } else if !committed_to_support(*pet) {
+            pet.leave();
+        }
+        self.window_perch.deferred = Some(cmd);
     }
 
     pub(super) fn intercept_perch_command(&mut self, cmd: &StageCommand) -> bool {
@@ -385,9 +487,9 @@ impl CompanionApp {
             | RequestGroom => {
                 self.window_perch.waiting = None;
                 self.window_perch.opening = None;
-                if let Some(p) = &mut self.stage.window_perch {
-                    self.window_perch.deferred = Some(cmd.clone());
-                    p.leave();
+                if self.stage.window_perch.is_some() {
+                    self.window_perch.deferred = None;
+                    self.route_perch_action(cmd.clone());
                     self.egui_ctx.request_repaint();
                     return true;
                 }
@@ -411,12 +513,8 @@ impl CompanionApp {
 
     fn clear_window_perch(&mut self) {
         perch::watch_support(None);
-        let last_auto = self.window_perch.last_auto;
         self.stage.window_perch = None;
-        self.window_perch = PerchController {
-            last_auto,
-            ..Default::default()
-        };
+        self.window_perch = PerchController::default();
     }
 
     pub fn take_perch_drag_offset(&mut self) -> [f32; 2] {
@@ -430,11 +528,12 @@ impl CompanionApp {
         carried.unwrap_or(offset)
     }
 
-    /// A newly shown application window can invite the cat even when a different window
-    /// was just visited. Replace the destination as soon as the feet can change course.
-    fn sync_new_window(&mut self, now: Instant) {
+    /// Returns true while an eligible new window is waiting for the cat to leave its current rail.
+    fn sync_new_window(&mut self, now: Instant) -> bool {
         if let Some(id) = perch::take_new_window() {
-            if !self.window_perch.anchor.is_some_and(|a| a.window == id)
+            let still_attached = self.stage.window_perch.is_some_and(|p| p.tracking())
+                && self.window_perch.anchor.is_some_and(|a| a.window == id);
+            if !still_attached
                 && !self.window_perch.waiting.is_some_and(|w| w.window == id)
                 && !self.window_perch.opening.is_some_and(|w| w.id == id)
             {
@@ -447,68 +546,65 @@ impl CompanionApp {
             }
         }
         let Some(mut opening) = self.window_perch.opening else {
-            return;
+            return false;
         };
         // Remember a new window during an explicitly invited game; finish the paw stroke first.
         if self.bag_play.busy() {
             opening.expires = now + Duration::from_secs(24);
             self.window_perch.opening = Some(opening);
-            return;
+            return false;
         }
         self.egui_ctx
             .request_repaint_after(Duration::from_millis(80));
         if now >= opening.expires {
             self.window_perch.opening = None;
-            return;
+            return false;
         }
         // SHOW can precede the application's final styles and DWM frame bounds.
         let Some(w) = perch::observe(Some(opening.id), None) else {
             if now.saturating_duration_since(opening.stable) > Duration::from_secs(2) {
                 self.window_perch.opening = None;
             }
-            return;
+            return false;
         };
         if opening.bounds != Some(w.bounds) || w.moving {
             opening.bounds = Some(w.bounds);
             opening.stable = now;
             self.window_perch.opening = Some(opening);
-            return;
+            return false;
         }
         if now.duration_since(opening.stable) < OPEN_SETTLE
             || self.active_drawer.is_some()
             || self.settings_ui.open
         {
-            return;
+            return false;
         }
         // Native observation already excludes maximized, fullscreen and tool windows.
         let Some(t) = self.visible_landing(w, None) else {
             // The owner may still be restoring its size or z-order.
-            return;
+            return false;
         };
         // Let the previous landing's deferred user action take priority.
         if self.window_perch.deferred.is_some() {
             self.window_perch.opening = None;
-            return;
+            return false;
         }
         if let Some(p) = &mut self.stage.window_perch {
-            if p.redirect_on_ground(t.rail, t.anchor.left, t.approach) {
+            if transfer_when_grounded(p, t) {
+                let rest = self.stage.next_perch_rest();
+                self.stage.window_perch = self.stage.window_perch.map(|pet| pet.with_arrival(rest));
                 self.bind_perch(t);
             } else {
-                // A jump or a descent must finish before the feet can take a new route.
                 opening.expires = now + Duration::from_secs(24);
                 self.window_perch.opening = Some(opening);
-                if p.landed {
-                    p.leave();
-                } else if p.tracking() {
-                    self.stop_approach_here();
-                }
-                return;
+                return true;
             }
         } else {
-            self.approach_perch(t, now);
+            self.approach_perch(t, now, PerchTrigger::Open);
         }
         self.window_perch.opening = None;
         self.window_perch.last_window = Some(w);
+        false
     }
 
     pub(super) fn sync_window_perch(&mut self, now: Instant, locked: bool, dragging: bool) {
@@ -525,6 +621,9 @@ impl CompanionApp {
             && self.stage.window_perch.is_none()
             && self.window_perch.waiting.is_none();
         let native_moves = perch::watch_window_moves(watch_moves);
+        if !watch_moves {
+            self.window_perch.invitation = Invitation::default();
+        }
         if !available {
             self.clear_window_perch();
             return;
@@ -538,6 +637,15 @@ impl CompanionApp {
         if std::mem::take(&mut self.window_perch.dragging) {
             self.clear_window_perch();
         }
+        let support_change = perch::take_support_change();
+        if support_change == SupportChange::Withdrawn {
+            if let Some(anchor) = self.window_perch.anchor {
+                self.discard_window_trails(anchor.window);
+                self.window_perch.last_window = None;
+                self.window_perch.support_moved = None;
+                self.lose_perch_support();
+            }
+        }
         if self.stage.window_perch.is_none() && self.window_perch.anchor.take().is_some() {
             perch::watch_support(None);
             self.window_perch.invitation = Invitation::default();
@@ -545,10 +653,16 @@ impl CompanionApp {
                 self.execute_command(chrono::Local::now(), cmd);
             }
         }
-        if on_open {
-            self.sync_new_window(now);
+        if self.stage.window_perch.is_some_and(|pet| pet.resting()) {
+            if let Some(cmd) = self.window_perch.deferred.take() {
+                self.route_perch_action(cmd);
+            }
         }
-        if !automatic && !on_open {
+        let transferring = on_open && self.sync_new_window(now);
+        if self.window_perch.waiting.is_some_and(|pending| match pending.trigger {
+            PerchTrigger::Open => !on_open,
+            PerchTrigger::Move => !automatic,
+        }) {
             self.window_perch.waiting = None;
         }
         let active = self.stage.window_perch.is_some();
@@ -557,21 +671,23 @@ impl CompanionApp {
             self.window_perch.invitation = Invitation::default();
             return;
         }
-        if !active && !pending && native_moves {
+        if watch_moves {
             if let Some(origin) = perch::take_move_start() {
                 self.window_perch.invitation = Invitation::from_native_move(now, origin);
                 self.window_perch.last_sample = None;
-            } else if self.window_perch.invitation.settled_since.is_none() {
+            } else if native_moves && self.window_perch.invitation.window().is_none() {
                 // A stationary window needs no geometry probes and no extra redraws.
                 return;
             }
         }
-        let stable = self.stage.window_perch.is_some_and(|p| p.resting())
+        let stable = self.stage.window_perch.is_some_and(|p| p.resting() || p.paused_on_rail())
             && self.window_perch.last_window.is_none_or(|w| !w.moving);
         let interval = Duration::from_millis(if stable {
             80
         } else if active || pending {
             16
+        } else if self.window_perch.invitation.window().is_some() {
+            100
         } else {
             220
         });
@@ -580,7 +696,7 @@ impl CompanionApp {
             .window_perch
             .last_sample
             .map_or(interval, |t| now.saturating_duration_since(t));
-        if !perch::take_support_change() && elapsed < interval {
+        if support_change == SupportChange::None && elapsed < interval {
             return;
         }
         self.window_perch.last_sample = Some(now);
@@ -593,9 +709,15 @@ impl CompanionApp {
             .map(|a| a.window)
             .or(self.window_perch.waiting.map(|p| p.window));
         let previous = self.window_perch.last_window;
-        let observed = perch::observe(pinned, previous.map(|w| w.id));
+        let move_window = self.window_perch.invitation.window();
+        let observed = perch::observe(pinned.or(move_window), previous.map(|w| w.id));
+        if let (Some(old), Some(new)) = (previous, observed) {
+            if pinned == Some(new.id) && new.id == old.id && new.bounds != old.bounds {
+                self.window_perch.support_moved = Some((new.id, now));
+            }
+        }
         self.window_perch.last_window = observed;
-        if pinned.is_some() {
+        if let Some(window_id) = pinned {
             let target = observed.and_then(|w| self.visible_landing(w, self.window_perch.anchor));
             // A new window can briefly cover the old edge before its own frame stabilizes.
             if target.is_none() && observed.is_some() && self.window_perch.opening.is_some_and(|next|
@@ -603,14 +725,25 @@ impl CompanionApp {
             ) {
                 return;
             }
+            let ground = self.perch_world();
             if let Some(p) = &mut self.stage.window_perch {
                 if let Some(t) = target {
                     self.window_perch.support_work = Some(t.work);
                     p.follow_route(t.rail, t.approach);
-                } else if p.landed {
-                    p.lost_support();
+                    let obscured = p.on_rail()
+                        && observed.zip(ground).is_some_and(|(window, (feet, _, scale))| {
+                            let contact = rail_contact_rect(window, feet[0], scale, p.offset()[0]);
+                            !perch::exposed(window.id, contact)
+                        });
+                    let leaving = transferring
+                        || self.bag_play.busy()
+                        || self.window_perch.deferred.is_some();
+                    p.set_rail_obscured(obscured, leaving);
                 } else {
-                    self.stop_approach_here();
+                    if observed.is_none() && perch::withdrawn(window_id) {
+                        self.discard_window_trails(window_id);
+                    }
+                    self.lose_perch_support();
                 }
             } else if let Some(pending) = self.window_perch.waiting {
                 if let Some(t) = target.filter(|_| now < pending.until) {
@@ -623,26 +756,30 @@ impl CompanionApp {
             }
             return;
         }
-        let Some(w) = observed else {
+        let Some(mut w) = observed else {
             self.window_perch.invitation = Invitation::default();
+            perch::release_window_move();
             return;
         };
         let Some((ground, _, scale)) = self.perch_world() else {
             return;
         };
-        if self.window_perch.invitation.sample(now, w, ground, scale)
+        w.moving |= self.window_perch.invitation.origin.is_some()
+            && crate::shell::native_stage::is_primary_mouse_down();
+        let confirmed = self.window_perch.invitation.sample(now, w, ground, scale);
+        if confirmed
             && idle_for_invitation(self.stage.behavior.phase, self.stage.behavior.current)
             && self.stage.behavior.active_sitting_action.is_none()
             && self.active_drawer.is_none()
             && !self.settings_ui.open
-            && self
-                .window_perch
-                .last_auto
-                .is_none_or(|last| now.duration_since(last) >= COOLDOWN)
         {
             if let Some(s) = self.visible_landing(w, None) {
-                self.approach_perch(s, now);
+                self.window_perch.invitation = Invitation::default();
+                self.approach_perch(s, now, PerchTrigger::Move);
             }
+        }
+        if self.window_perch.invitation.window().is_none() {
+            perch::release_window_move();
         }
     }
 }
@@ -665,6 +802,45 @@ mod tests {
             [left + p(420.0), p(550.0)],
         )
     }
+    #[test]
+    fn opening_another_window_finishes_the_ascent_and_walk_before_leaving() {
+        use pawkit_pet::window_perch::PerchPhase::*;
+        for phase in [Spring, Mount, Climb, Crest, Catch, StepIn, Settle] {
+            let approach = if phase == Spring {
+                Approach::direct(220.0)
+            } else {
+                Approach::Wall { edge_x: 170.0 }
+            };
+            let rail = Rail { entry_x: 220.0, rest: [620.0, -250.0], base_gap: 0.0 };
+            let mut pet = WindowPerch::on_window(rail, false, approach);
+            let (window, feet) = fixture(1.0, 0);
+            let target = landing(window, feet, window.work, 1.0, None, 0.0).unwrap();
+            for _ in 0..2000 {
+                if pet.phase() == phase { break; }
+                assert!(pet.advance(1.0 / 60.0));
+            }
+            assert_eq!(pet.phase(), phase);
+            assert!(committed_to_support(pet));
+            assert!(!transfer_when_grounded(&mut pet, target));
+            assert_eq!(pet.phase(), phase);
+            let mut reached_end = false;
+            let mut redirected = false;
+            for _ in 0..3000 {
+                if pet.resting() {
+                    assert_eq!(pet.offset(), rail.rest);
+                    reached_end = true;
+                }
+                if transfer_when_grounded(&mut pet, target) {
+                    assert!(reached_end && pet.offset()[1].abs() < 0.01);
+                    redirected = true;
+                    break;
+                }
+                assert!(pet.advance(1.0 / 60.0));
+            }
+            assert!(redirected, "failed to transfer after {phase:?}");
+        }
+    }
+
     #[test]
     fn replacement_window_chooses_its_nearest_edge_from_the_walking_cat() {
         for scale in [0.4, 1.0, 1.5] {
@@ -709,7 +885,31 @@ mod tests {
                 let entry = f64::from(g[0]) + next.rail.entry_x * dpi;
                 assert!((entry - f64::from(next.contact[0])).abs() <= 1.0);
                 assert_eq!((f64::from(g[1]) + next.rail.rest[1] * dpi).round() as i32, w.bounds[1]);
-                assert!((l.anchor.fraction - next.anchor.fraction).abs() < 0.004);
+                let far = if next.anchor.left { w.bounds[0] } else { w.bounds[2] };
+                let rest_x = f64::from(g[0]) + next.rail.rest[0] * dpi;
+                assert!(((rest_x - f64::from(far)).abs() / dpi - (STANCE + 8.)).abs() < 0.01);
+            }
+        }
+    }
+    #[test]
+    fn rail_reaches_the_far_visible_end_even_on_wide_windows() {
+        for scale in [0.4, 1., 1.75] {
+            for left in [false, true] {
+                let mut w = fixture(1., 0).0;
+                w.work = [-2400, 0, 0, 1600];
+                w.bounds = [-2100, 280, -300, 910];
+                let ground = [if left { -180 } else { -2220 }, 530];
+                let full = landing(w, ground, w.work, scale, None, 0.).unwrap();
+                assert_eq!(full.anchor.left, left);
+                assert!(((full.rail.entry_x - full.rail.rest[0]).abs() - (1800. / scale - 2. * (STANCE + 8.))).abs() < 0.01);
+                if left { w.bounds[0] -= 800; } else { w.bounds[2] += 800; }
+                let clipped = landing(w, ground, w.work, scale, None, 0.).unwrap();
+                let expected = if left { -2400. + (STANCE + 8.) * scale } else { -(STANCE + 8.) * scale };
+                assert!((f64::from(ground[0]) + clipped.rail.rest[0] * scale - expected).abs() < 0.01);
+                w.bounds[0] += 35;
+                w.bounds[2] += 35;
+                let carried = landing(w, ground, w.work, scale, Some(clipped.anchor), 0.).unwrap();
+                assert!(((carried.rail.rest[0] - clipped.rail.rest[0]) * scale - 35.).abs() < 0.01);
             }
         }
     }
@@ -796,6 +996,31 @@ mod tests {
     }
 
     #[test]
+    fn prop_free_menu_commands_can_be_performed_on_the_window() {
+        use crate::config::SittingAction;
+        use StageCommand::*;
+        for (activity, pose) in [
+            (Activity::Crouch, PerchRest::Crouch), (Activity::GroundSleep, PerchRest::Sleep),
+            (Activity::FrontSit, PerchRest::Sit), (Activity::Roll, PerchRest::Roll),
+        ] {
+            assert_eq!(RequestActivity(activity).ledge_action(), Some(LedgeAction::Rest(pose)));
+        }
+        for action in SittingAction::ALL {
+            let Some(LedgeAction::Rest(pose)) = RequestSittingAction(action).ledge_action() else { panic!("missing gesture") };
+            assert_eq!(pose.clip(), action.clip_name());
+        }
+        assert_eq!(RequestGroom.ledge_action(), Some(LedgeAction::Rest(PerchRest::Groom)));
+        assert_eq!(TriggerCatStretchOnly.ledge_action(), Some(LedgeAction::Rest(PerchRest::Stretch)));
+        assert_eq!(RequestWakeStrollShowcase.ledge_action(), Some(LedgeAction::Walk));
+        assert_eq!(RequestActivity(Activity::Stroll).ledge_action(), Some(LedgeAction::Walk));
+        for action in [Activity::Drink, Activity::Eat, Activity::Play, Activity::BedSleep] {
+            assert!(RequestActivity(action).ledge_action().is_none());
+        }
+        assert!(DrinkWater.ledge_action().is_none());
+        assert!(RequestStretch.ledge_action().is_none());
+    }
+
+    #[test]
     fn short_native_drag_still_invites_and_a_click_without_travel_stays_idle() {
         let now = Instant::now();
         let (origin, g) = fixture(1.0, 0);
@@ -806,6 +1031,10 @@ mod tests {
         assert!(!drag.sample(now + Duration::from_millis(120), end, g, 1.0));
         assert!(drag.sample(now + Duration::from_millis(721), end, g, 1.0));
         assert!(drag.settled_since.is_none());
+        assert_eq!(drag.window(), Some(origin.id));
+        assert!(drag.sample(now + Duration::from_secs(3), end, g, 1.0));
+        assert!(!drag.sample(now + Duration::from_secs(13), end, g, 1.0));
+        assert_eq!(drag.window(), None);
 
         let mut click = Invitation::from_native_move(now, origin);
         assert!(!click.sample(now + SETTLE, origin, g, 1.0));
@@ -826,12 +1055,36 @@ mod tests {
         w.moving = false;
         assert!(!i.sample(now + Duration::from_millis(3500), w, g, 1.0));
         assert!(i.sample(now + Duration::from_millis(3601), w, g, 1.0));
-        assert!(!i.sample(now + Duration::from_secs(5), w, g, 1.0));
+        assert!(i.sample(now + Duration::from_secs(5), w, g, 1.0));
         w.id.handle = 2;
         assert!(!i.sample(now + Duration::from_secs(8), w, g, 1.0));
         w.bounds[1] += 18;
         w.bounds[3] += 18;
         assert!(!i.sample(now + Duration::from_secs(9), w, g, 1.0));
         assert!(!i.sample(now + Duration::from_secs(10), w, g, 1.0));
+    }
+
+    #[test]
+    fn horizontal_drag_can_invite_a_cat_that_is_already_below_the_window() {
+        let now = Instant::now();
+        let (origin, g) = fixture(1.0, 0);
+        let mut end = origin;
+        end.bounds[0] += 150;
+        end.bounds[2] += 150;
+        assert!((origin.bounds[0]..origin.bounds[2]).contains(&g[0]));
+        assert!((end.bounds[0]..end.bounds[2]).contains(&g[0]));
+        assert!(moved_toward_pet(origin, end, g, 1.0));
+        assert!(!moved_toward_pet(end, origin, g, 1.0));
+
+        let key_up = now + Duration::from_millis(700);
+        let mut drag = Invitation::from_native_move(now, origin);
+        end.moving = true;
+        assert!(!drag.sample(now + Duration::from_millis(100), end, g, 1.0));
+        assert!(!drag.sample(key_up, end, g, 1.0));
+        end.moving = false;
+        assert!(!drag.sample(key_up + Duration::from_millis(50), end, g, 1.0));
+        assert!(drag.sample(key_up + SETTLE, end, g, 1.0));
+        end.bounds[2] += 100;
+        assert!(!moved_toward_pet(origin, end, g, 1.0));
     }
 }

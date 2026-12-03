@@ -134,6 +134,7 @@ pub(super) struct StageCanvasInput<'a> {
 pub(super) struct StageCanvasOutput {
     pub(super) hit_cat_rect: Rect,
     pub(super) hit_cat_mask: AlphaMask128,
+    pub(super) visual_extra_rects_px: Vec<(i32, i32, i32, i32)>,
     pub(super) paw_cat_mask_rect: Rect,
     pub(super) dock_paw_anchor: Option<Pos2>,
     pub(super) visible_cat_rect: Rect,
@@ -146,6 +147,27 @@ pub(super) struct StageCanvasOutput {
 }
 
 impl StageRenderer {
+    pub(crate) fn ground_props_stowed(&self) -> bool {
+        self.bed_alpha == 0.0 && self.bowl_alpha == 0.0
+            && self.water_alpha == 0.0 && self.yarn_alpha == 0.0
+    }
+
+    /// Fold up visible ground props at their stations while the cat finishes its action.
+    pub(super) fn stow_ground_props(&mut self, dt: f32) -> bool {
+        self.bowl_linger = 0.0;
+        self.yarn_linger = 0.0;
+        self.water_show_secs = 0.0;
+        self.prop_action_feedback = None;
+        let mut animating = false;
+        for alpha in [&mut self.bed_alpha, &mut self.bowl_alpha, &mut self.water_alpha, &mut self.yarn_alpha] {
+            animating |= step_prop_alpha(alpha, false, dt);
+        }
+        if self.water_alpha == 0.0 {
+            self.water_bowl_world = None;
+        }
+        animating
+    }
+
     pub(super) fn update_prop_rects_and_alphas(
         &mut self,
         input: PropAlphaInput<'_>,
@@ -193,6 +215,11 @@ impl StageRenderer {
             self.yarn_alpha = 0.0;
             self.bowl_linger = 0.0;
             self.yarn_linger = 0.0;
+        } else if self.stowing_ground_props {
+            if let Some(placement) = self.water_bowl_world.filter(|b| b.compact == compact) {
+                water_bowl_rect = placement.world.translate(-cam_shift);
+            }
+            *peek_animating |= self.stow_ground_props(dt_anim);
         } else {
             // Contact-calibrated bowls fade in once the cat faces the opening.
             // A fixed bowl may be on the far side of the station during a leftward approach.
@@ -370,6 +397,7 @@ impl StageRenderer {
         let mut double_clicked_cat = false;
         let mut hit_cat_rect = cat_rect;
         let mut hit_cat_mask = stage.current_mask.clone();
+        let mut visual_extra_rects_px = Vec::new();
         let mut paw_cat_mask_rect = cat_rect;
         let mut dock_paw_anchor = None;
         let mut visible_cat_rect = cat_rect;
@@ -386,7 +414,10 @@ impl StageRenderer {
             .show(ctx, |ui| {
                 let painter = ui.painter();
 
-                if let Some(carry) = edge_carry {
+                if stage.window_perch.is_some_and(|perch| perch.rail_obscured()) {
+                    hit_cat_mask = Default::default();
+                    visible_cat_rect = Rect::from_min_max(cat_rect.center(), cat_rect.center());
+                } else if let Some(carry) = edge_carry {
                     if let Some(tex) = &self.cat_tex {
                         paint_subpixel_quad_alpha(painter, tex.id(), carry.sprite, 1.0);
                     }
@@ -1181,6 +1212,7 @@ impl StageRenderer {
                             (ear_top_y - 10.0 * ui_s - half_h).max(half_h + 6.0),
                         );
                         let cap_rect = Rect::from_center_size(cap_center, pill_size);
+                        visual_extra_rects_px.push(rect_to_px(cap_rect.expand(10.0), ppp));
                         soft_card_shadow(painter, cap_rect, r_rad);
                         painter.rect_filled(cap_rect, r_rad, skin.bubble_surface);
                         painter.rect_stroke(
@@ -1255,6 +1287,10 @@ impl StageRenderer {
                             stage.hand_point[0] as f32 + ox,
                             stage.hand_point[1] as f32 + oy,
                         );
+                        visual_extra_rects_px.push(rect_to_px(
+                            Rect::from_center_size(hp, Vec2::splat(34.0)),
+                            ppp,
+                        ));
                         painter.circle_filled(
                             hp,
                             15.0,
@@ -1269,6 +1305,7 @@ impl StageRenderer {
         StageCanvasOutput {
             hit_cat_rect,
             hit_cat_mask,
+            visual_extra_rects_px,
             paw_cat_mask_rect,
             dock_paw_anchor,
             visible_cat_rect,

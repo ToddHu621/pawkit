@@ -12,7 +12,7 @@ pub(crate) struct LedgeWindow {
     pub work: [i32; 4],
     pub moving: bool,
 }
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 static MOVE_HOOK_READY: AtomicBool = AtomicBool::new(false);
@@ -26,27 +26,59 @@ pub(crate) fn watch_new_windows(enabled: bool) {
 }
 
 static SUPPORT_HWND: AtomicIsize = AtomicIsize::new(0);
-static SUPPORT_CHANGED: AtomicBool = AtomicBool::new(false);
+static SUPPORT_CHANGE: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SupportChange {
+    None,
+    Moved,
+    Withdrawn,
+}
 
 pub(crate) fn watch_support(window: Option<WindowId>) {
     SUPPORT_HWND.store(window.map_or(0, |w| w.handle), Ordering::Relaxed);
-    SUPPORT_CHANGED.store(false, Ordering::Release);
+    SUPPORT_CHANGE.store(SupportChange::None as u8, Ordering::Release);
 }
 
 #[cfg(windows)]
-pub(crate) fn record_support_change(handle: isize) -> bool {
+pub(crate) fn record_support_change(handle: isize, change: SupportChange) -> bool {
     if handle != 0 && SUPPORT_HWND.load(Ordering::Relaxed) == handle {
-        SUPPORT_CHANGED.store(true, Ordering::Release);
+        // A move after a hide must not erase the end of the previous visit.
+        SUPPORT_CHANGE.fetch_max(change as u8, Ordering::Release);
         true
-    } else { false }
+    } else {
+        false
+    }
 }
 
-pub(crate) fn take_support_change() -> bool {
-    SUPPORT_CHANGED.swap(false, Ordering::AcqRel)
+pub(crate) fn take_support_change() -> SupportChange {
+    match SUPPORT_CHANGE.swap(SupportChange::None as u8, Ordering::AcqRel) {
+        v if v == SupportChange::Withdrawn as u8 => SupportChange::Withdrawn,
+        v if v == SupportChange::Moved as u8 => SupportChange::Moved,
+        _ => SupportChange::None,
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn withdrawing_the_active_rail_takes_priority_over_a_location_change() {
+    let active = WindowId { handle: 42, process: 23 };
+    watch_support(Some(active));
+    assert!(!record_support_change(active.handle + 1, SupportChange::Withdrawn));
+    assert!(record_support_change(active.handle, SupportChange::Withdrawn));
+    assert!(record_support_change(active.handle, SupportChange::Moved));
+    assert!(take_support_change() == SupportChange::Withdrawn);
+    assert!(take_support_change() == SupportChange::None);
+    watch_support(None);
 }
 
 static WATCH_MOVES: AtomicBool = AtomicBool::new(false);
-static MOVE_START: Mutex<Option<LedgeWindow>> = Mutex::new(None);
+#[derive(Default)]
+struct MoveWatch {
+    window: Option<WindowId>,
+    start: Option<LedgeWindow>,
+}
+static MOVE_WATCH: Mutex<MoveWatch> = Mutex::new(MoveWatch { window: None, start: None });
 
 #[cfg(windows)]
 pub(crate) fn set_move_hook_ready(ready: bool) {
@@ -54,22 +86,41 @@ pub(crate) fn set_move_hook_ready(ready: bool) {
 }
 
 pub(crate) fn watch_window_moves(enabled: bool) -> bool {
-    if WATCH_MOVES.load(Ordering::Relaxed) != enabled {
-        WATCH_MOVES.store(enabled, Ordering::Relaxed);
-        if !enabled {
-            take_move_start();
-        }
+    if WATCH_MOVES.swap(enabled, Ordering::Relaxed) && !enabled {
+        *MOVE_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = MoveWatch::default();
     }
     MOVE_HOOK_READY.load(Ordering::Relaxed)
 }
 
 pub(crate) fn take_move_start() -> Option<LedgeWindow> {
-    MOVE_START.lock().unwrap_or_else(|e| e.into_inner()).take()
+    MOVE_WATCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .start
+        .take()
+}
+
+pub(crate) fn release_window_move() {
+    let mut watch = MOVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if watch.start.is_none() {
+        watch.window = None;
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_watching_window_move(handle: isize) -> bool {
+    WATCH_MOVES.load(Ordering::Relaxed)
+        && MOVE_WATCH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .window
+            .is_some_and(|window| window.handle == handle)
 }
 
 #[cfg(windows)]
 pub(crate) use win::{
-    exposed, observe, record_move_start, record_window_open, take_new_window,
+    exposed, observe, record_move_start, record_pointer_move, record_window_open,
+    take_new_window, withdrawn,
 };
 #[cfg(not(windows))]
 pub(crate) fn take_new_window() -> Option<WindowId> {
@@ -81,6 +132,10 @@ pub(crate) fn observe(_: Option<WindowId>, _: Option<WindowId>) -> Option<LedgeW
 }
 #[cfg(not(windows))]
 pub(crate) fn exposed(_: WindowId, _: [i32; 4]) -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub(crate) fn withdrawn(_: WindowId) -> bool {
     false
 }
 
@@ -108,6 +163,21 @@ mod win {
             process,
         })
     }
+
+    pub(crate) fn withdrawn(window: WindowId) -> bool {
+        let hwnd = HWND(window.handle as _);
+        unsafe {
+            if id(hwnd) != Some(window)
+                || !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+            {
+                return true;
+            }
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4)
+                .is_ok() && cloaked != 0
+        }
+    }
     fn has_app_frame(hwnd: HWND) -> bool {
         unsafe {
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
@@ -123,11 +193,29 @@ mod win {
 
     /// Keep only the latest starting geometry. Windows issues this event for both mouse
     /// and keyboard moves. The app later verifies the same window translated and settled.
-    pub(crate) fn record_move_start(hwnd: HWND) {
-        if WATCH_MOVES.load(Ordering::Relaxed) {
-            let window = id(hwnd).and_then(|id| observe(Some(id), None));
-            *MOVE_START.lock().unwrap_or_else(|e| e.into_inner()) = window;
+    pub(crate) fn record_move_start(hwnd: HWND) -> bool {
+        if !WATCH_MOVES.load(Ordering::Relaxed) {
+            return false;
         }
+        let Some(window) = id(hwnd).and_then(|id| observe(Some(id), None)) else {
+            return false;
+        };
+        let mut watch = MOVE_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        watch.window = Some(window.id);
+        watch.start = Some(window);
+        true
+    }
+
+    /// A custom title bar may only publish location changes while the user drags.
+    pub(crate) fn record_pointer_move(hwnd: HWND) -> bool {
+        if !WATCH_MOVES.load(Ordering::Relaxed)
+            || is_watching_window_move(hwnd.0 as isize)
+            || !crate::shell::native_stage::is_primary_mouse_down()
+            || unsafe { GetForegroundWindow() } != hwnd
+        {
+            return false;
+        }
+        record_move_start(hwnd)
     }
 
     // A SHOW event identifies a newly visible top-level window. Foreground changes alone

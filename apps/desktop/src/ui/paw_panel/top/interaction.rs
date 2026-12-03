@@ -11,6 +11,7 @@ use super::super::bag_events::CompactHudVisual;
 use super::super::*;
 use super::{CapsuleExtras, TopCapsuleZones};
 use crate::assist::stock_watch::SecurityId;
+use crate::shell::paw_physics::FLOATING_PAW_RADIUS_PT;
 
 struct TopCapsuleGeometry {
     collapsed_notch_flare: f32,
@@ -457,7 +458,8 @@ impl PawPanelState {
                 Vec2::new(capsule_w, effective_capsule_h),
             )
         } else {
-            Rect::from_center_size(paw_center, Vec2::splat(paw_size + 4.0))
+            // Keep the smaller ball easy to catch across flight, dragging, and free placement.
+            Rect::from_center_size(paw_center, Vec2::splat(2.0 * FLOATING_PAW_RADIUS_PT))
         };
         let bridge_rect = if p.panel_opens_upward && show_collapsed_capsule && morph_t > 0.80 {
             Some(Rect::from_min_max(

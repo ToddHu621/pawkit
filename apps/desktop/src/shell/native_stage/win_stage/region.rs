@@ -399,8 +399,18 @@ unsafe fn build_outline_hrgn(snap: &HitSnapshot, w: i32, h: i32) -> Option<HRGN>
             union_rect(hit.rect_px);
         }
     }
-    // Remove system controls from the actual cross-process window region. An
-    // explicitly opened Pawkit menu is added last and still owns its own buttons.
+    for &(l, t, r, b) in &snap.visual_extra_rects_px {
+        if r > l && b > t {
+            union_rect((
+                l - ui_shadow_pad,
+                t - ui_shadow_pad,
+                r + ui_shadow_pad,
+                b + ui_shadow_pad,
+            ));
+        }
+    }
+    // Caption controls cut through the pet, props and hover art. An explicitly
+    // opened Pawkit menu is added last and still owns its own buttons.
     if let Some((l, t, r, b)) = snap.caption_buttons_px {
         let cut = CreateRectRgn(l, t, r, b);
         if !cut.0.is_null() {
@@ -408,11 +418,7 @@ unsafe fn build_outline_hrgn(snap: &HitSnapshot, w: i32, h: i32) -> Option<HRGN>
             let _ = DeleteObject(cut);
         }
     }
-    for &(l, t, r, b) in snap
-        .ui_rects_px
-        .iter()
-        .chain(snap.visual_extra_rects_px.iter())
-    {
+    for &(l, t, r, b) in &snap.ui_rects_px {
         if r > l && b > t {
             union_rect((
                 l - ui_shadow_pad,
@@ -578,6 +584,7 @@ fn system_caption_buttons_pass_through_pet_and_props_but_open_menu_stays_usable(
         }],
         caption_buttons_px: Some((50, 20, 110, 45)),
         ui_rects_px: vec![(70, 23, 77, 33)],
+        visual_extra_rects_px: vec![(81, 15, 101, 35)],
         ..Default::default()
     };
     snap.cat_mask.bits.fill(u64::MAX);

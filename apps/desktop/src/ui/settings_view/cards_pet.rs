@@ -46,6 +46,19 @@ fn is_active_petpack_dir(current_dir: &str, candidate_dir: &std::path::Path) -> 
     }
 }
 
+pub(super) fn current_petpack_breed(settings: &Settings) -> &str {
+    let dir = settings.active_petpack_dir.trim();
+    let id = if dir.is_empty() {
+        "jinbao-ragdoll"
+    } else {
+        std::path::Path::new(dir)
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+    };
+    pawkit_pet::petpack::petpack_breed_label(id, &settings.profile)
+}
+
 fn render_official_petpack_info(
     ui: &mut egui::Ui,
     pal: &SettingsPalette,
@@ -449,7 +462,7 @@ impl SettingsBookUi {
             if pack_opts.is_empty() {
                 pack_opts.push((
                     current_dir.clone(),
-                    format!("{} · {}", settings.profile.name, settings.profile.breed),
+                    current_petpack_breed(settings).to_owned(),
                 ));
             } else if !pack_opts.iter().any(|(v, _)| *v == current_dir) {
                 let current_dir_name = std::path::Path::new(&current_dir)
@@ -469,7 +482,7 @@ impl SettingsBookUi {
                         0,
                         (
                             current_dir.clone(),
-                            format!("{} · {}", settings.profile.name, settings.profile.breed),
+                            current_petpack_breed(settings).to_owned(),
                         ),
                     );
                 }
@@ -782,19 +795,29 @@ impl SettingsBookUi {
 
         if current <= 1 {
             flags.settings_changed |= setting_switch_row(
-                ui, "window_perch_enabled", "允许上窗沿", "日常模式下，低窗从框外跳上，高窗沿侧边爬上。猫会在窗顶走一会儿再趴下，拖动窗口也会跟着走。",
+                ui, "window_perch_enabled", "允许上窗沿", "日常模式下，小猫可跳上或爬上窗口顶部停留，并随窗口移动。",
                 &mut settings.window_perch_enabled, pal,
             );
             if settings.window_perch_enabled {
-                flags.settings_changed |= setting_switch_row(
-                    ui, "window_perch_on_open", "打开窗口时自动上窗沿", "新开的普通窗口停稳、窗顶留有空间时，猫会自己过去。最大化、全屏或番茄专注期间会暂停上窗。",
-                    &mut settings.window_perch_on_open, pal,
-                );
-                flags.settings_changed |= setting_switch_row(
-                    ui, "window_perch_auto", "窗口移近时自动上窗沿", "把已有窗口拖近小猫并停稳约半秒，空闲的猫会过去。两次上窗至少间隔 10 分钟才会再次响应拖近。",
-                    &mut settings.window_perch_auto, pal,
-                );
+                ui.indent("window_perch_options", |ui| {
+                    flags.settings_changed |= setting_switch_row(
+                        ui, "window_perch_on_open", "打开窗口时自动上窗沿", "",
+                        &mut settings.window_perch_on_open, pal,
+                    );
+                    flags.settings_changed |= setting_switch_row(
+                        ui, "window_perch_auto", "窗口移近时自动上窗沿", "",
+                        &mut settings.window_perch_auto, pal,
+                    );
+                    flags.settings_changed |= setting_switch_row(
+                        ui, "window_ledge_garden", "窗沿草地花园", "",
+                        &mut settings.window_ledge_garden, pal,
+                    );
+                });
             }
+            flags.settings_changed |= setting_switch_row(
+                ui, "cat_pawprints", "猫爪脚印", "小猫走过时留下脚印，沿原路折返时逐步收起，停步 8 秒后消失。",
+                &mut settings.cat_pawprints, pal,
+            );
         }
         // 按当前陪伴方式条件展示相关子选项，避免无效开关误导用户
         match current {

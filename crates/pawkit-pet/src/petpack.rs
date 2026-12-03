@@ -63,17 +63,21 @@ pub struct InstalledPetPack {
 
 impl InstalledPetPack {
     pub fn display_title(&self) -> String {
-        if self.is_builtin {
-            format!(
-                "{} · {}（内置默认）",
-                self.manifest.profile.name, self.manifest.profile.breed
-            )
-        } else {
-            format!(
-                "{} · {}",
-                self.manifest.profile.name, self.manifest.profile.breed
-            )
-        }
+        petpack_breed_label(&self.manifest.id, &self.manifest.profile).to_owned()
+    }
+}
+
+/// Labels for the role selector. Keep old asset IDs and profile data usable.
+pub fn petpack_breed_label<'a>(id: &str, profile: &'a PetProfile) -> &'a str {
+    match id {
+        "jinbao-ragdoll" => "布偶猫",
+        "orange-tabby-real-walk" => "橘虎斑",
+        "peek-gray-cat" => "蓝猫",
+        "shiba-light-tan" => "柴犬",
+        "siamese-seal-point" => "暹罗猫",
+        _ if !profile.breed.trim().is_empty() => profile.breed.trim(),
+        _ if !profile.name.trim().is_empty() => profile.name.trim(),
+        _ => "自定义角色",
     }
 }
 
@@ -472,6 +476,26 @@ pub fn export_manifest_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selector_shows_short_breeds_for_official_and_legacy_roles() {
+        let mut profile = PetProfile {
+            name: "探头灰猫".into(),
+            breed: "灰色短毛猫".into(),
+            ..Default::default()
+        };
+        for (id, expected) in [
+            ("jinbao-ragdoll", "布偶猫"),
+            ("orange-tabby-real-walk", "橘虎斑"),
+            ("peek-gray-cat", "蓝猫"),
+            ("shiba-light-tan", "柴犬"),
+            ("siamese-seal-point", "暹罗猫"),
+        ] {
+            assert_eq!(petpack_breed_label(id, &profile), expected);
+        }
+        profile.breed = " 三花猫 ".into();
+        assert_eq!(petpack_breed_label("my-pet", &profile), "三花猫");
+    }
 
     #[test]
     fn petpack_manifest_round_trip_and_validation() {

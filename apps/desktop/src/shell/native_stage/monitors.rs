@@ -27,6 +27,33 @@ pub struct MonitorWorkArea {
     pub primary: bool,
 }
 
+impl MonitorWorkArea {
+    /// A saved monitor hint must be inside the half-open Windows work rectangle,
+    /// even when the pointer has slipped a few pixels across a shared edge.
+    pub fn interior_point(self, cursor: (i32, i32)) -> (i32, i32) {
+        let (left, top, right, bottom) = self.work_area;
+        (cursor.0.clamp(left, right - 1), cursor.1.clamp(top, bottom - 1))
+    }
+
+    pub fn display_scale(self) -> f32 {
+        self.scale_factor_x100 as f32 / 100.0
+    }
+
+    fn owns_shared_edge_release(self, neighbor: Self, cursor: (i32, i32)) -> bool {
+        let (left, top, right, bottom) = self.work_area;
+        let (other_left, other_top, other_right, other_bottom) = neighbor.work_area;
+        let (x, y) = cursor;
+        let slip = (16.0 * self.display_scale()).round() as i32;
+        // Keep the side we approached until the pointer deliberately enters the next display.
+        let shared_side = y >= top.max(other_top) && y < bottom.min(other_bottom)
+            && ((right == other_left && x >= right && x - right <= slip)
+                || (left == other_right && x < left && left - x <= slip));
+        let shared_bottom = bottom == other_top && y >= bottom && y - bottom <= slip
+            && x >= left.max(other_left) && x < right.min(other_right);
+        shared_side || shared_bottom
+    }
+}
+
 static MONITOR_LAYOUT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct MonitorWorkAreaCache {
@@ -64,6 +91,19 @@ impl MonitorWorkAreaCache {
         }
         self.areas = areas.into();
         true
+    }
+
+    pub(crate) fn pet_drag_monitor(
+        &self,
+        cursor: (i32, i32),
+        cursor_area: Option<(i32, i32, i32, i32)>,
+        previous: Option<MonitorWorkArea>,
+    ) -> MonitorWorkArea {
+        // Windows also identifies the cursor's display when it is over a reserved taskbar strip.
+        let current = self.areas.iter().copied().find(|m| Some(m.work_area) == cursor_area)
+            .unwrap_or_else(|| crate::shell::paw_physics::monitor_for_screen_px(&self.areas, cursor.0, cursor.1));
+        previous.filter(|m| self.areas.contains(m) && m.owns_shared_edge_release(current, cursor))
+            .unwrap_or(current)
     }
 
     pub(crate) fn snapshot(&self) -> Arc<[MonitorWorkArea]> {
@@ -151,6 +191,52 @@ pub fn enumerate_monitor_work_areas() -> Vec<MonitorWorkArea> {
 mod tests {
     use super::super::paw_layout::resolve_free_stay_placement;
     use super::*;
+
+    #[test]
+    fn shared_edges_on_three_displays_use_the_side_approached() {
+        use crate::config::EdgeDock;
+        use super::super::geometry::{classify_drag_edge_preview, DragEdgePreview};
+
+        let primary = MonitorWorkArea { index: 0, work_area: (0, 0, 1920, 1080), scale_factor_x100: 100, primary: true };
+        let middle = MonitorWorkArea { index: 1, work_area: (-1920, 0, 0, 1080), ..primary };
+        let far = MonitorWorkArea { index: 2, work_area: (-4480, -232, -1920, 1368), scale_factor_x100: 150, ..middle };
+        let cache = MonitorWorkAreaCache { generation: 0, areas: vec![primary, middle, far].into() };
+        for (from, under_cursor, cursor, side) in [
+            (middle, primary, (4, 400), EdgeDock::Right),
+            (primary, middle, (-3, 400), EdgeDock::Left),
+            (far, middle, (-1901, 650), EdgeDock::Right),
+            (middle, far, (-1926, 650), EdgeDock::Left),
+            (far, far, (-4478, -100), EdgeDock::Left),
+            (primary, primary, (1918, 750), EdgeDock::Right),
+        ] {
+            let target = cache.pet_drag_monitor(cursor, Some(under_cursor.work_area), Some(from));
+            assert_eq!(target, from);
+            let anchor = target.interior_point(cursor);
+            assert_eq!(cache.pet_drag_monitor(anchor, None, None), from);
+            assert_eq!(classify_drag_edge_preview(anchor, target.work_area, target.display_scale(), None, true),
+                Some(DragEdgePreview::Dock(side)));
+            assert_eq!(classify_drag_edge_preview(anchor, target.work_area, target.display_scale(), None, false), None);
+        }
+        let crossed = cache.pet_drag_monitor((-1850, 650), Some(middle.work_area), Some(far));
+        assert_eq!(crossed, middle);
+        assert_eq!(classify_drag_edge_preview((-1800, 650), middle.work_area, 1.0, Some(EdgeDock::Left), true),
+            Some(DragEdgePreview::UndockToDesktop));
+        assert_eq!(cache.pet_drag_monitor((-1924, 650), Some(far.work_area), Some(crossed)), middle);
+        assert_eq!(cache.pet_drag_monitor((-1924, -100), Some(far.work_area), Some(middle)), far);
+    }
+
+    #[test]
+    fn stacked_monitors_keep_bottom_docks_only_along_the_shared_span() {
+        let upper = MonitorWorkArea { index: 1, work_area: (-600, -1080, 1320, 0), scale_factor_x100: 125, primary: false };
+        let lower = MonitorWorkArea { index: 0, work_area: (0, 0, 1920, 1040), scale_factor_x100: 100, primary: true };
+        let cache = MonitorWorkAreaCache { generation: 0, areas: vec![lower, upper].into() };
+        assert_eq!(cache.pet_drag_monitor((450, 3), Some(lower.work_area), Some(upper)), upper);
+        assert_eq!(upper.interior_point((450, 3)), (450, -1));
+        assert_eq!(cache.pet_drag_monitor((1500, 3), Some(lower.work_area), Some(upper)), lower);
+        assert_eq!(cache.pet_drag_monitor((450, 60), Some(lower.work_area), Some(upper)), lower);
+        let disconnected = MonitorWorkAreaCache { generation: 1, areas: vec![lower].into() };
+        assert_eq!(disconnected.pet_drag_monitor((450, 3), Some(lower.work_area), Some(upper)), lower);
+    }
 
     #[test]
     fn cached_monitor_layout_handles_crossing_dpi_and_disconnects() {

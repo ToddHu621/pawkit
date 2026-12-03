@@ -1461,18 +1461,18 @@ impl PawPanelState {
         }
         let quick = selected.is_some_and(is_quick_health_notice);
         let target_width = if quick { 260.0 } else { 300.0 };
-        let card_w = (target_width * s).min(stage_bounds.width() - 8.0);
+        let card_w = (target_width * s).min(stage_bounds.width() - 8.0 * s);
         if card_w < 170.0 * s {
             return None;
         }
-        let min_cx = stage_bounds.left() + card_w * 0.5 + 4.0;
-        let max_cx = (stage_bounds.max.x - card_w * 0.5 - 4.0).max(min_cx);
+        let min_cx = stage_bounds.left() + card_w * 0.5 + 4.0 * s;
+        let max_cx = (stage_bounds.max.x - card_w * 0.5 - 4.0 * s).max(min_cx);
         let anchor_x = paw_rect.center().x.clamp(min_cx, max_cx);
         let gap = 4.0 * s;
         let above = paw_rect.top() - gap;
         let below = paw_rect.bottom() + gap;
-        let room_above = above - stage_bounds.top() - 2.0;
-        let room_below = stage_bounds.bottom() - below - 2.0;
+        let room_above = above - stage_bounds.top() - 2.0 * s;
+        let room_below = stage_bounds.bottom() - below - 2.0 * s;
         let min_height = if quick { 45.0 } else { 64.0 };
         let preferred_height = if quick { 49.0 } else { 78.0 };
         let opens_upward = room_below < preferred_height * s && room_above > room_below;
@@ -1491,10 +1491,11 @@ impl PawPanelState {
             .pivot(pivot)
             .fixed_pos(Pos2::new(anchor_x, anchor_y))
             .default_size(Vec2::new(card_w, (preferred_height * s).min(card_height)))
-            .constrain_to(stage_bounds.shrink(2.0))
+            .constrain_to(stage_bounds.shrink(2.0 * s))
             .fade_in(false)
             .show(ctx, |ui| {
                 apply_base_text_styles(ui.style_mut(), s);
+                ui.spacing_mut().interact_size *= s;
                 let bg = ui.painter().clone();
                 let shadow_slot = reserve_card_shadow(&bg);
                 let rad = if quick { 10.0 * s } else { 12.0 * s };

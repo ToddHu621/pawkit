@@ -1,4 +1,9 @@
 //! Window motion is expressed at the supporting surface, in stage points from the desktop feet.
+mod rest;
+pub use rest::PerchRest;
+pub(crate) use rest::RestFrame;
+use rest::PerchIdle;
+
 pub const CLIP: &str = "window-perch";
 pub const FRAME_COUNT: usize = 12;
 pub const CLIMB_CLIP: &str = "window-climb";
@@ -12,6 +17,9 @@ const DIRECT_REACH: f64 = 92.0;
 const LIP_CLEARANCE: f64 = 14.0;
 const CREST_SECS: f64 = 0.78;
 const SETTLE_SECS: f64 = 0.82;
+// Launch from the safe foot inset, clear the frame with the trailing paw, then fall.
+const EXIT_TRAVEL: f64 = 2.0 * STANCE + 16.0;
+const EXIT_RISE_TIME: f64 = 0.22;
 
 /// Geometry of the first supported landing and the resting place on the same real rail.
 #[derive(Clone, Copy, Debug)]
@@ -126,6 +134,7 @@ pub enum PerchPhase {
     Climb,
     Crest,
     StepIn,
+    RailRise,
     Catch,
     Settle,
     Rest,
@@ -141,6 +150,10 @@ pub struct WindowPerch {
     time: f64,
     rail: Rail,
     along_rail: f64,
+    rail_back: bool,
+    rail_walk_requested: bool,
+    idle: PerchIdle,
+    arrival: PerchRest,
     approach: Approach,
     origin: [f64; 2],
     offset: [f64; 2],
@@ -148,7 +161,10 @@ pub struct WindowPerch {
     travel_left: bool,
     left: bool,
     returning: bool,
+    rail_obscured: bool,
+    pause_on_rail: bool,
     fall_angle: Option<WallAngle>,
+    outward_hop: bool,
     pub landed: bool,
 }
 
@@ -186,6 +202,10 @@ impl WindowPerch {
             time: 0.0,
             rail,
             along_rail: 0.0,
+            rail_back: false,
+            rail_walk_requested: false,
+            idle: PerchIdle::default(),
+            arrival: PerchRest::Sit,
             approach,
             origin: [0.0; 2],
             offset: [0.0; 2],
@@ -193,7 +213,10 @@ impl WindowPerch {
             travel_left: approach.takeoff_x(sign) < 0.0,
             left,
             returning: false,
+            rail_obscured: false,
+            pause_on_rail: false,
             fall_angle: None,
+            outward_hop: false,
             landed: false,
         }
     }
@@ -204,11 +227,61 @@ impl WindowPerch {
             1.0
         }
     }
+    pub fn phase(&self) -> PerchPhase {
+        self.phase
+    }
     pub fn resting(&self) -> bool {
         self.phase == PerchPhase::Rest
     }
+    pub fn with_arrival(mut self, action: PerchRest) -> Self {
+        self.arrival = action;
+        self
+    }
+
+    pub fn request_rest(&mut self, action: PerchRest) -> bool {
+        if !self.resting() || self.returning { return false; }
+        self.rail_walk_requested = false;
+        self.idle.request(action);
+        true
+    }
+
+    pub fn request_rail_walk(&mut self) -> bool {
+        if !self.resting() || self.returning || (self.rail.rest[0] - self.rail.entry_x).abs() < 1.0 {
+            return false;
+        }
+        self.rail_walk_requested = true;
+        self.idle.request(PerchRest::Sit);
+        true
+    }
+
+    pub fn sleeping(&self) -> bool {
+        self.resting() && self.idle.holding(PerchRest::Sleep)
+    }
+
+    pub fn current_rest(&self) -> Option<PerchRest> {
+        match self.rest_frame()? {
+            RestFrame::Playing(action, _) => Some(action),
+            RestFrame::Bridge { .. } => None,
+        }
+    }
+
+    pub(crate) fn accepts_touch(&self) -> bool {
+        self.resting() && !self.rail_obscured() && self.idle.accepts_touch()
+    }
+
+    pub(crate) fn animating(&self) -> bool {
+        !self.paused_on_rail() && (!self.resting() || self.idle.animating())
+    }
+
+    pub(crate) fn rest_frame(&self) -> Option<RestFrame> {
+        self.resting().then(|| self.idle.frame())
+    }
+
     pub fn left(&self) -> bool {
-        self.left
+        if self.phase == PerchPhase::StepIn { self.travel_left } else { self.left }
+    }
+    pub fn retracing_steps(&self) -> bool {
+        self.phase == PerchPhase::Home || (self.phase == PerchPhase::StepIn && self.rail_back)
     }
     pub fn target(&self) -> [f64; 2] {
         self.rail.rest
@@ -242,6 +315,10 @@ impl WindowPerch {
         self.approach = approach;
         self.left = left;
         self.along_rail = 0.0;
+        self.outward_hop = false;
+        self.rail_back = false;
+        self.rail_walk_requested = false;
+        self.idle = PerchIdle::default();
         self.returning = false;
         self.landed = false;
         if self.phase == Look {
@@ -255,6 +332,7 @@ impl WindowPerch {
     /// The desktop owner adopts this horizontal displacement as the new resting spot.
     /// A cat already off the ground finishes a vertical landing at the same spot.
     pub fn stop_at_current_x(&mut self) -> f64 {
+        self.outward_hop = false;
         let displacement = self.offset[0];
         self.offset[0] = 0.0;
         self.returning = true;
@@ -267,7 +345,20 @@ impl WindowPerch {
     }
 
     pub fn on_rail(&self) -> bool {
-        matches!(self.phase, PerchPhase::Catch | PerchPhase::StepIn | PerchPhase::Settle | PerchPhase::Rest | PerchPhase::Turn)
+        matches!(self.phase, PerchPhase::Catch | PerchPhase::StepIn | PerchPhase::RailRise | PerchPhase::Settle | PerchPhase::Rest | PerchPhase::Turn)
+    }
+
+    pub fn set_rail_obscured(&mut self, obscured: bool, keep_moving: bool) {
+        self.rail_obscured = obscured;
+        self.pause_on_rail = obscured && !keep_moving;
+    }
+
+    pub fn rail_obscured(&self) -> bool {
+        self.on_rail() && self.rail_obscured
+    }
+
+    pub fn paused_on_rail(&self) -> bool {
+        self.on_rail() && self.pause_on_rail
     }
 
     fn place_on_rail(&mut self) {
@@ -287,17 +378,27 @@ impl WindowPerch {
                 self.offset[1] += dy;
             }
         }
+        if self.phase == PerchPhase::StepIn {
+            let old_length = (self.rail.rest[0] - self.rail.entry_x).abs();
+            let new_length = (rail.rest[0] - rail.entry_x).abs();
+            if (old_length - new_length).abs() > 0.001 {
+                // Preserve the distance already travelled from the end we started at.
+                let travelled = if self.rail_back { 1.0 - self.along_rail } else { self.along_rail };
+                let fraction = if new_length > 0.0 { (travelled * old_length / new_length).min(1.0) } else { 1.0 };
+                self.along_rail = if self.rail_back { 1.0 - fraction } else { fraction };
+            }
+        }
         self.rail = rail;
         self.approach = approach;
         if self.on_rail() {
             self.place_on_rail();
-            // Settle at the current point when the user carries the window away.
-            if moved && matches!(self.phase, PerchPhase::Catch | PerchPhase::StepIn) {
-                self.enter(PerchPhase::Settle);
-            }
         }
     }
     fn enter(&mut self, phase: PerchPhase) {
+        if phase == PerchPhase::Turn {
+            // Face the outside of the end just reached, including a return stroll.
+            self.travel_left = self.left != self.rail_back;
+        }
         if phase == PerchPhase::Drop {
             self.fall_angle = self.bank();
         }
@@ -314,16 +415,23 @@ impl WindowPerch {
             return;
         }
         self.returning = true;
-        if self.on_rail() {
-            self.enter(PerchPhase::Turn)
-        } else if self.tracking() {
-            self.lost_support()
+        self.rail_walk_requested = false;
+        if self.resting() {
+            self.idle.request(PerchRest::Sit);
+            if self.idle.holding(PerchRest::Sit) { self.enter(PerchPhase::Turn); }
+        } else if !self.on_rail() && matches!(self.phase,
+            PerchPhase::Look | PerchPhase::Stand | PerchPhase::Walk | PerchPhase::Face | PerchPhase::Coil)
+        {
+            self.lost_support();
         }
+        // A cat with its paws on the wall or the rail finishes the current ascent
+        // and walks to an end. Settle then turns it outward for a supported jump.
     }
     pub fn lost_support(&mut self) {
         if !self.tracking() {
             return;
         }
+        self.outward_hop = false;
         self.returning = true;
         self.enter(if self.offset[1].abs() > 0.5 {
             PerchPhase::Drop
@@ -338,9 +446,9 @@ impl WindowPerch {
         match self.phase {
             Stand => Some(("sit-to-stand", self.time / 0.38, true)),
             Face => Some(("turn-right-to-left", self.time / 0.34, true)),
-            Settle => Some(("wake-to-stand", 0.95 * (1.0 - (self.time / SETTLE_SECS).min(1.0)), true)),
-            Rest => Some(("sleep", 0.0, true)),
-            Turn => Some(("wake-to-stand", 0.95 * (self.time / 0.48).min(1.0), true)),
+            Settle => Some(("stop-to-sit", 0.95 * (self.time / SETTLE_SECS).min(1.0), true)),
+            Rest => Some(("frontsit", 0.0, false)), // Ground registration; the renderer samples rest_frame().
+            Turn | RailRise => Some(("sit-to-stand", 0.95 * (self.time / 0.48).min(1.0), true)),
             Walk | Mount | Climb | Crest | StepIn | Catch | Home => {
                 Some(("walk", self.gait_distance / stride.max(1.0) * cycle, false))
             }
@@ -379,9 +487,17 @@ impl WindowPerch {
     }
 
     pub fn airborne_hop(&self) -> bool {
-        self.phase == PerchPhase::Spring
+        self.phase == PerchPhase::Spring || (self.phase == PerchPhase::Drop && self.outward_hop && self.time < EXIT_RISE_TIME)
     }
     pub fn travel_extents(&self) -> ([f64; 2], [f64; 2]) {
+        if self.phase == PerchPhase::Turn || (self.phase == PerchPhase::Drop && self.outward_hop) {
+            let launch = if self.phase == PerchPhase::Turn { self.offset } else { self.origin };
+            let end = launch[0] + if self.travel_left { -EXIT_TRAVEL } else { EXIT_TRAVEL };
+            return (
+                [0.0_f64.min(launch[0]).min(end), launch[1].min(0.) - LIP_CLEARANCE],
+                [0.0_f64.max(launch[0]).max(end), launch[1].max(0.)],
+            );
+        }
         if !self.tracking() {
             return (
                 [0.0_f64.min(self.offset[0]).min(self.origin[0]), 0.0_f64.min(self.offset[1]).min(self.origin[1])],
@@ -409,7 +525,7 @@ impl WindowPerch {
         use PerchPhase::*;
         let frame = match self.phase {
             Look => 0,
-            Stand | Walk | Face | Coil | Mount | Climb | Crest | StepIn | Settle | Home => 1,
+            Stand | Walk | Face | Coil | Mount | Climb | Crest | StepIn | RailRise | Settle | Home => 1,
             Spring if self.time < 0.10 => 2,
             Spring => 3,
             Catch => 1,
@@ -417,11 +533,15 @@ impl WindowPerch {
             Rest => 6,
             Turn if self.time < 0.16 => 6,
             Turn => 1,
+            Drop if self.outward_hop && self.time < 0.10 => 2,
+            Drop if self.outward_hop && self.time < EXIT_RISE_TIME => 3,
             Drop => 9,
             Land => 10,
             Sit => 11,
         };
-        let mirror = if matches!(self.phase, Drop | Land) {
+        let mirror = if self.outward_hop && matches!(self.phase, Drop | Land) {
+            self.travel_left
+        } else if matches!(self.phase, Drop | Land) {
             !self.left
         } else {
             self.left
@@ -460,7 +580,7 @@ impl WindowPerch {
         });
     }
     pub fn advance(&mut self, dt: f64) -> bool {
-        if !dt.is_finite() || dt <= 0.0 {
+        if self.paused_on_rail() || !dt.is_finite() || dt <= 0.0 {
             return true;
         }
         self.time += dt;
@@ -552,18 +672,56 @@ impl WindowPerch {
             }
             StepIn => {
                 let length = (self.rail.rest[0] - self.rail.entry_x).abs();
-                let remaining = length * (1.0 - self.along_rail);
+                let end = if self.rail_back { 0.0 } else { 1.0 };
+                let remaining = length * (end - self.along_rail).abs();
                 let speed = (38.0 + 104.0 * self.time).min(82.0).min(26.0 + 1.8 * remaining);
                 let step = remaining.min(dt * speed);
                 self.gait_distance += step;
-                self.along_rail = if remaining <= step { 1.0 } else { self.along_rail + step / length };
+                self.along_rail = if remaining <= step { end } else { self.along_rail + (end - self.along_rail).signum() * step / length };
                 self.place_on_rail();
-                if self.along_rail >= 1.0 {
+                if remaining <= step {
                     self.enter(Settle);
                 }
             }
-            Settle if self.time >= SETTLE_SECS => self.enter(Rest),
-            Turn if self.time >= 0.48 => self.enter(Drop),
+            Settle if self.time >= SETTLE_SECS => {
+                if self.returning {
+                    self.enter(Turn);
+                } else {
+                    self.enter(Rest);
+                    self.idle.request(self.arrival);
+                }
+            }
+            Rest => {
+                self.idle.advance(dt);
+                if self.idle.holding(PerchRest::Sit) {
+                    if self.returning {
+                        self.enter(Turn);
+                    } else if self.rail_walk_requested {
+                        self.rail_walk_requested = false;
+                        self.rail_back = !self.rail_back;
+                        self.travel_left = self.left != self.rail_back;
+                        self.enter(RailRise);
+                    }
+                }
+            }
+            RailRise if self.time >= 0.48 => self.enter(StepIn),
+            Turn if self.time >= 0.48 => {
+                self.outward_hop = true;
+                self.enter(Drop);
+            }
+            Drop if self.outward_hop => {
+                // The feet clear the outside edge before crossing below title-bar height.
+                // The lateral push eases out as gravity takes over.
+                let duration = EXIT_RISE_TIME * (1. + ((self.origin[1].abs() + LIP_CLEARANCE) / LIP_CLEARANCE).sqrt());
+                let t = (self.time / duration).min(1.);
+                let across = (self.time / (2. * EXIT_RISE_TIME)).min(1.);
+                let sign = if self.travel_left { -1. } else { 1. };
+                self.offset = [
+                    self.origin[0] + sign * EXIT_TRAVEL * across * (2. - across),
+                    bound(self.origin[1], 0., t, LIP_CLEARANCE),
+                ];
+                if t >= 1. { self.enter(Land); }
+            }
             Drop => {
                 let t =
                     (self.time / (0.30 + self.origin[1].abs() / 740.0).clamp(0.34, 1.2)).min(1.0);
@@ -599,6 +757,48 @@ impl WindowPerch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obscured_rail_holds_a_stride_and_still_follows_the_window() {
+        let rail = Rail { entry_x: 164.0, rest: [610.0, -126.0], base_gap: 0.0 };
+        let mut pet = WindowPerch::on_window(rail, false, Approach::direct(38.0));
+        for _ in 0..1000 {
+            assert!(pet.advance(1.0 / 60.0));
+            if pet.phase() == PerchPhase::StepIn {
+                break;
+            }
+        }
+        assert_eq!(pet.phase(), PerchPhase::StepIn);
+        pet.advance(0.1);
+        let at = pet.offset();
+        let stride = pet.gait_distance;
+        pet.set_rail_obscured(true, false);
+        pet.follow([rail.rest[0] + 80.0, rail.rest[1] + 17.0]);
+        for _ in 0..600 {
+            assert!(pet.advance(1.0 / 60.0));
+        }
+        assert_eq!(pet.phase(), PerchPhase::StepIn);
+        assert!((pet.offset()[0] - (at[0] + 80.0)).abs() < 0.001);
+        assert_eq!(pet.offset()[1], at[1] + 17.0);
+        assert_eq!(pet.gait_distance, stride);
+        assert!(pet.rail_obscured());
+
+        // The same hidden rail can be traversed to leave for a new window.
+        pet.set_rail_obscured(true, true);
+        pet.advance(0.1);
+        assert!(pet.rail_obscured());
+        assert!(pet.gait_distance > stride);
+
+        let stride = pet.gait_distance;
+        pet.set_rail_obscured(true, false);
+        pet.lost_support();
+        assert_eq!(pet.phase(), PerchPhase::Drop);
+        assert!(!pet.rail_obscured());
+        let y = pet.offset()[1];
+        pet.advance(0.1);
+        assert!(pet.offset()[1] > y);
+        assert_eq!(pet.gait_distance, stride);
+    }
     use PerchPhase::*;
     fn until(p: &mut WindowPerch, phase: PerchPhase) {
         for _ in 0..2000 {
@@ -724,7 +924,7 @@ mod tests {
                     p.follow([dx + 2., -rise - 3.]);
                     p.advance(1. / hz);
                     assert_eq!(p.offset(), [last[0] + 2., last[1] - 3.]);
-                    assert_eq!(p.ground_pose(70., 1.), Some(("sleep", 0.0, true)));
+                    assert_eq!(p.ground_pose(70., 1.), Some(("frontsit", 0.0, false)));
                     p.leave();
                     while p.advance(1. / hz) {}
                     assert_eq!(p.offset(), [0., 0.]);
@@ -798,33 +998,121 @@ mod tests {
     }
 
     #[test]
-    fn walks_on_the_rail_then_lies_down_and_is_carried_during_a_drag() {
+    fn walks_to_the_far_end_even_if_the_window_is_dragged_and_resized() {
         for dir in [-1.0, 1.0] {
-            for move_while_walking in [false, true] {
-                let rail = Rail { entry_x: dir * 64., rest: [dir * 252., -110.], base_gap: 0. };
-                let approach = Approach::Jump { from_x: -dir * 96. };
-                let mut p = WindowPerch::on_window(rail, dir < 0., approach);
-                until(&mut p, StepIn);
-                assert_eq!(p.offset(), [rail.entry_x, rail.rest[1]]);
-                for _ in 0..100 { p.advance(1. / 120.); }
-                let walked = (p.offset()[0] - rail.entry_x) * dir;
-                assert!((30.0..100.0).contains(&walked));
-                assert_eq!(p.offset()[1], rail.rest[1]);
-                assert_eq!(p.ground_pose(75., 1.).unwrap().0, "walk");
-                if !move_while_walking {
+            let rail = Rail { entry_x: dir * 64., rest: [dir * 1650., -110.], base_gap: 0. };
+            let approach = Approach::Jump { from_x: -dir * 96. };
+            let mut p = WindowPerch::on_window(rail, dir < 0., approach);
+            until(&mut p, StepIn);
+            for _ in 0..100 { p.advance(1. / 120.); }
+            let start = p.offset();
+            let gait = p.gait_distance;
+            let moved = Rail { entry_x: rail.entry_x + 141., rest: [rail.rest[0] + 141. + dir * 100., -150.], ..rail };
+            p.follow_route(moved, approach);
+            assert_eq!(p.phase, StepIn);
+            assert_eq!(p.gait_distance, gait);
+            assert!((p.offset()[0] - start[0] - 141.).abs() < 0.001);
+            for _ in 0..4000 {
+                if p.resting() { break; }
+                p.advance(1. / 120.);
+            }
+            assert!(p.resting());
+            assert_eq!(p.offset(), moved.rest);
+            assert!(p.request_rail_walk());
+            until(&mut p, StepIn);
+            assert_eq!(p.left(), dir > 0.);
+            for _ in 0..4000 {
+                if p.resting() { break; }
+                p.advance(1. / 120.);
+            }
+            assert!(p.resting());
+            assert_eq!(p.offset(), [moved.entry_x, moved.rest[1]]);
+        }
+    }
+
+    #[test]
+    fn quiet_rail_poses_use_the_same_feet_and_return_through_sitting() {
+        let mut p = WindowPerch::new([104., -90.], false).with_arrival(PerchRest::Crouch);
+        assert!(!p.request_rest(PerchRest::Sleep));
+        until(&mut p, Rest);
+        for action in [PerchRest::Crouch, PerchRest::Sleep, PerchRest::Groom, PerchRest::Stretch, PerchRest::Roll,
+                       PerchRest::Blink, PerchRest::RaisePaw, PerchRest::HeadTilt, PerchRest::PetHead, PerchRest::Sit] {
+            assert!(p.request_rest(action));
+            let mut saw = false;
+            for _ in 0..600 {
+                p.advance(1. / 60.);
+                saw |= p.idle.holding(action);
+                assert_eq!(p.offset(), [104., -90.]);
+                assert_eq!(p.sleeping(), p.idle.holding(PerchRest::Sleep));
+            }
+            assert!(saw, "{action:?}");
+            if !matches!(action, PerchRest::Crouch | PerchRest::Sleep) { assert!(p.idle.holding(PerchRest::Sit)); }
+        }
+        p.request_rest(PerchRest::Sleep);
+        for _ in 0..120 { p.advance(1. / 60.); }
+        assert!(p.sleeping());
+        p.leave();
+        assert_eq!(p.phase, Rest);
+        assert!(!p.request_rest(PerchRest::Crouch));
+        until(&mut p, Turn);
+        assert!(p.idle.holding(PerchRest::Sit));
+    }
+
+    #[test]
+    fn deliberate_departure_clears_the_end_reached_in_either_direction() {
+        for sign in [-1., 1.] {
+            for back in [false, true] {
+                for height in [55., 280., 800.] {
+                    let rail = Rail { entry_x: sign * 160., rest: [sign * 620., -height], base_gap: 0. };
+                    let mut p = WindowPerch::on_window(rail, sign < 0., Approach::Wall { edge_x: sign * 96. });
                     until(&mut p, Rest);
-                    assert_eq!(p.offset(), rail.rest);
-                }
-                let local = p.offset();
-                for (dx, dy) in [(160., -62.), (-90., 45.), (330., -110.)] {
-                    let carried = Rail { entry_x: rail.entry_x + dx, rest: [rail.rest[0] + dx, rail.rest[1] + dy], ..rail };
-                    p.follow_route(carried, approach);
-                    assert_eq!(p.offset(), [local[0] + dx, local[1] + dy]);
-                    until(&mut p, Rest);
-                    assert_eq!(p.ground_pose(75., 1.), Some(("sleep", 0., true)));
-                    assert_eq!(p.offset(), [local[0] + dx, local[1] + dy]);
+                    if back {
+                        assert!(p.request_rail_walk());
+                        until(&mut p, StepIn);
+                        until(&mut p, Rest);
+                    }
+                    let start = p.offset();
+                    p.leave();
+                    until(&mut p, Turn);
+                    let (lo, hi) = p.travel_extents();
+                    until(&mut p, Drop);
+                    let outward = if back { -sign } else { sign };
+                    let mut previous = start;
+                    let mut lifted = false;
+                    while p.phase == Drop {
+                        p.advance(1. / 120.);
+                        let at = p.offset();
+                        assert!((at[0] - previous[0]) * outward >= -0.001);
+                        assert!(lo[0] - 0.01 <= at[0] && at[0] <= hi[0] + 0.01);
+                        assert!(lo[1] - 0.01 <= at[1] && at[1] <= hi[1] + 0.01);
+                        lifted |= at[1] < start[1] - 5.;
+                        if at[1] > start[1] { assert!((at[0] - start[0]) * outward >= 2. * STANCE + 8.); }
+                        assert_eq!(p.pose(false).1, outward < 0.);
+                        previous = at;
+                    }
+                    assert!(lifted);
+                    assert_eq!(p.phase, Land);
+                    assert!((p.offset()[0] - start[0] - outward * EXIT_TRAVEL).abs() < 0.001);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn leaving_while_walking_finishes_the_rail_and_removed_support_cancels_the_push() {
+        let rail = Rail { entry_x: 112., rest: [699., -180.], base_gap: 0. };
+        let mut p = WindowPerch::on_window(rail, false, Approach::Wall { edge_x: 48. });
+        until(&mut p, StepIn);
+        p.leave();
+        until(&mut p, Turn);
+        assert_eq!(p.offset(), rail.rest);
+        p.lost_support();
+        assert_eq!(p.phase, Drop);
+        let mut y = p.offset()[1];
+        while p.phase == Drop {
+            p.advance(1. / 60.);
+            assert!(p.offset()[1] >= y);
+            y = p.offset()[1];
         }
     }
 

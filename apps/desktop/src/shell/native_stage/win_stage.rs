@@ -10,7 +10,7 @@ pub use top_paw::TopPawStage;
 
 use self::region::{empty_region, set_stage_region, CaptionButtons, StageRegion};
 use super::geometry::{
-    clamp_stage_rect_to_work_area, resolve_desktop_placement_with_extra, StageViewport,
+    clamp_stage_rect_to_work_area, resolve_desktop_placement_with_surface, StageViewport,
     COMPACT_STAGE_W, COMPACT_X_OFFSET, PEEK_DEFAULT_ALONG_SIDE, WORLD_GROUND_Y,
 };
 use super::hit_test::{hit_state, top_paw_hit_state, HitSnapshot};
@@ -203,23 +203,42 @@ unsafe extern "system" fn on_foreground_event(
     _thread: u32,
     _time: u32,
 ) {
-    if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_LOCATIONCHANGE) {
+    use crate::shell::env_sense::perch::{self, SupportChange};
+
+    let wake_perch = || {
+        if let Some(ctx) = PERCH_REPAINT.get() {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    };
+    if matches!(
+        event,
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART
+    ) {
         if _obj == OBJID_WINDOW.0 && _child == 0 && !hwnd.0.is_null() {
-            let wake = if event == EVENT_OBJECT_LOCATIONCHANGE {
-                crate::shell::env_sense::perch::record_support_change(hwnd.0 as isize)
-            } else {
-                crate::shell::env_sense::perch::record_window_open(hwnd)
+            let wake = match event {
+                EVENT_OBJECT_SHOW => perch::record_window_open(hwnd),
+                EVENT_OBJECT_LOCATIONCHANGE => {
+                    perch::record_support_change(hwnd.0 as isize, SupportChange::Moved)
+                        || perch::record_pointer_move(hwnd)
+                }
+                _ => perch::record_support_change(hwnd.0 as isize, SupportChange::Withdrawn),
             };
             if wake {
-                if let Some(ctx) = PERCH_REPAINT.get() {
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                }
+                wake_perch();
             }
         }
         return;
     }
-    if event == EVENT_SYSTEM_MOVESIZESTART && !hwnd.0.is_null() {
-        crate::shell::env_sense::perch::record_move_start(hwnd);
+    if matches!(event, EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND) && !hwnd.0.is_null() {
+        let wake = if event == EVENT_SYSTEM_MOVESIZESTART {
+            perch::record_move_start(hwnd)
+        } else {
+            perch::is_watching_window_move(hwnd.0 as isize)
+        };
+        if wake {
+            wake_perch();
+        }
         return;
     }
     if event != EVENT_SYSTEM_FOREGROUND || hwnd.0.is_null() {
@@ -538,7 +557,8 @@ fn spawn_proximity_watcher(hwnd: HWND, ctx: eframe::egui::Context) {
 pub struct NativeStage {
     hwnd: HWND,
     hook: HWINEVENTHOOK,
-    show_hook: HWINEVENTHOOK,
+    lifetime_hook: HWINEVENTHOOK,
+    minimize_hook: HWINEVENTHOOK,
     location_hook: HWINEVENTHOOK,
     region: StageRegion,
     caption_buttons: CaptionButtons,
@@ -564,7 +584,7 @@ impl NativeStage {
             let _ = SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0);
             SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_MOVESIZESTART,
+                EVENT_SYSTEM_MOVESIZEEND,
                 None,
                 Some(on_foreground_event),
                 0,
@@ -576,7 +596,9 @@ impl NativeStage {
         let _ = PERCH_REPAINT.set(cc.egui_ctx.clone());
         let location_hook = unsafe { SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None,
             Some(on_foreground_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
-        let show_hook = unsafe { SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None,
+        let lifetime_hook = unsafe { SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, None,
+            Some(on_foreground_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
+        let minimize_hook = unsafe { SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, None,
             Some(on_foreground_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
         crate::shell::env_sense::perch::set_move_hook_ready(!hook.is_invalid());
         MAIN_STAGE_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -585,7 +607,8 @@ impl NativeStage {
         Some(Self {
             hwnd,
             hook,
-            show_hook,
+            lifetime_hook,
+            minimize_hook,
             location_hook,
             region: StageRegion::default(),
             caption_buttons: CaptionButtons::default(),
@@ -780,6 +803,7 @@ impl NativeStage {
             ppp,
             saved_origin,
             None,
+            false,
         )
     }
 
@@ -795,6 +819,7 @@ impl NativeStage {
         ppp: f32,
         saved_origin: Option<[f32; 2]>,
         current_work_area: Option<(i32, i32, i32, i32)>,
+        carry_surface: bool,
     ) -> Option<([f32; 2], StageViewport, (i32, i32, i32, i32), bool)> {
         unsafe {
             let wa = current_work_area.unwrap_or_else(|| {
@@ -827,8 +852,12 @@ impl NativeStage {
                 }
             });
 
+            let mut cur = RECT::default();
+            let known_rect = GetWindowRect(self.hwnd, &mut cur).is_ok();
+            let retained_size = (carry_surface && known_rect)
+                .then_some([cur.right - cur.left, cur.bottom - cur.top]);
             let (resolved_origin, vp, (hwnd_x, hwnd_y, w_px, h_px)) =
-                resolve_desktop_placement_with_extra(
+                resolve_desktop_placement_with_surface(
                     saved_origin,
                     cat_stage_x,
                     compact,
@@ -837,10 +866,10 @@ impl NativeStage {
                     extra_world_rect,
                     ppp,
                     wa,
+                    retained_size,
                 );
 
-            let mut cur = RECT::default();
-            let (pos_changed, size_changed) = if GetWindowRect(self.hwnd, &mut cur).is_ok() {
+            let (pos_changed, size_changed) = if known_rect {
                 (
                     cur.left != hwnd_x || cur.top != hwnd_y,
                     (cur.right - cur.left) != w_px || (cur.bottom - cur.top) != h_px,
@@ -1073,8 +1102,11 @@ impl Drop for NativeStage {
         crate::shell::env_sense::perch::watch_window_moves(false);
         crate::shell::env_sense::perch::watch_new_windows(false);
         crate::shell::env_sense::perch::watch_support(None);
-        if !self.location_hook.is_invalid() { unsafe { let _ = UnhookWinEvent(self.location_hook); } }
-        if !self.show_hook.is_invalid() { unsafe { let _ = UnhookWinEvent(self.show_hook); } }
+        for hook in [self.location_hook, self.lifetime_hook, self.minimize_hook] {
+            if !hook.is_invalid() {
+                unsafe { let _ = UnhookWinEvent(hook); }
+            }
+        }
         MAIN_STAGE_HWND.store(0, Ordering::Relaxed);
         unsafe {
             let _ = RemoveWindowSubclass(self.hwnd, Some(subclass_proc), SUBCLASS_ID);

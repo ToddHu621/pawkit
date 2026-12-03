@@ -14,6 +14,7 @@ use crate::jb6_book::{
     ROLL_END_SECS, ROLL_START_SECS,
 };
 use crate::petting::Petting;
+use crate::window_perch::{PerchRest, RestFrame};
 use crate::touch_deform::{surface_hit_256, AlphaMask128, TouchRenderer};
 use pawkit_core::{Activity, SittingAction};
 use std::sync::Arc;
@@ -179,7 +180,7 @@ impl StageEvaluator {
     #[inline]
     fn accepts_hover_interaction(&self) -> bool {
         if self.bag_chase.is_some() { return false; }
-        if let Some(perch) = &self.window_perch { return perch.resting(); }
+        if let Some(perch) = &self.window_perch { return perch.accepts_touch(); }
         self.behavior.phase == Phase::Rest
             && match self.behavior.rest_clip() {
                 "frontsit" | "crouch" | "sleep" => true,
@@ -210,9 +211,38 @@ impl StageEvaluator {
         self.atlas.has_clip(clip).then_some((clip, elapsed))
     }
 
+    pub fn next_perch_rest(&mut self) -> PerchRest {
+        let options = PerchRest::ARRIVALS;
+        let from = self.behavior.rng.range_i32(0, options.len() as i32) as usize;
+        options.iter().cycle().skip(from).take(options.len()).copied()
+            .find(|action| self.atlas.has_clip(action.clip())).unwrap_or(PerchRest::Sit)
+    }
+
+    fn sample_perch_rest(&mut self, frame: RestFrame) -> Arc<PoseFrame> {
+        let (action, to_sit, elapsed) = match frame {
+            RestFrame::Playing(action, t) => (action, None, t),
+            RestFrame::Bridge { action, to_sit, progress } => (action, Some(to_sit), progress),
+        };
+        if !self.atlas.has_clip(action.clip()) {
+            return self.atlas.key_frame("frontsit", 0, false);
+        }
+        if let Some(to_sit) = to_sit {
+            if action == PerchRest::Stretch {
+                let bridge = if to_sit { "stop-to-sit" } else { "sit-to-stand" };
+                if self.atlas.has_clip(bridge) {
+                    return self.atlas.sample_clip(bridge, elapsed * 0.95, true, false, false);
+                }
+            }
+            self.sample_sit_bridge(action.clip(), to_sit, elapsed)
+        } else {
+            let flip = action == PerchRest::Roll && self.behavior.roll_right;
+            self.atlas.sample_clip(action.clip(), elapsed, false, false, flip)
+        }
+    }
+
     pub fn rest_clip_animating(&self) -> bool {
         if self.bag_chase.is_some() { return true; }
-        if let Some(perch) = &self.window_perch { return !perch.resting(); }
+        if let Some(perch) = &self.window_perch { return perch.animating(); }
         if self.behavior.phase != Phase::Rest || self.play_ball_clock.is_some() {
             return true;
         }
@@ -1116,7 +1146,7 @@ impl StageEvaluator {
             0
         };
         let active_pet = self.petting.engaged;
-        let sleeping = self.window_perch.map_or_else(|| self.behavior.phase == Phase::Rest && self.behavior.rest_clip() == "sleep", |perch| perch.resting());
+        let sleeping = self.window_perch.map_or_else(|| self.behavior.phase == Phase::Rest && self.behavior.rest_clip() == "sleep", |perch| perch.sleeping());
         if sleeping && active_pet {
             self.drowsy_head_lift = (self.drowsy_head_lift + dt * 2.1).min(1.0);
         } else {
@@ -1170,13 +1200,23 @@ impl StageEvaluator {
                 self.atlas.key_frame("frontsit", 0, false)
             }
         } else if let Some(perch) = self.window_perch {
-            if let Some((clip, t, bridge)) = perch.ground_pose(self.behavior.walk_stride_stage_px, self.behavior.walk_cycle_secs) {
+            if let Some(frame) = perch.rest_frame() {
+                self.sample_perch_rest(frame)
+            } else if let Some((clip, t, bridge)) = perch.ground_pose(self.behavior.walk_stride_stage_px, self.behavior.walk_cycle_secs) {
                 if let Some(angle) = perch.bank() {
                     self.atlas.window_stride(t, angle, perch.ground_left(), perch.corner_position())
+                } else if let Some(authored) = match (clip, perch.ground_left()) {
+                    ("stop-to-sit", true) => Some("stop-left-to-sit"),
+                    ("sit-to-stand", true) => Some("sit-to-stand-leftward"),
+                    _ => None,
+                }.filter(|name| self.atlas.has_clip(name)) {
+                    // Authored left transitions end on the same unmirrored sitting portrait.
+                    self.atlas.sample_clip(authored, t, bridge, false, false)
                 } else if self.atlas.has_clip(clip) {
                     self.atlas.sample_clip(clip, t, bridge, false, perch.ground_left())
-                } else if clip == "wake-to-stand" {
-                    self.atlas.sample_clip("settle", 0.95 - t, true, false, perch.ground_left())
+                } else if clip == "stop-to-sit" || clip == "sit-to-stand" {
+                    let settling = clip == "stop-to-sit";
+                    self.atlas.sample_clip("settle", t, true, !settling, perch.ground_left())
                 } else {
                     self.atlas.key_frame("walk", 0, perch.ground_left())
                 }
@@ -1268,7 +1308,7 @@ impl StageEvaluator {
     pub fn caption_text(&self, music_title: Option<&str>) -> String {
         if self.petting.engaged {
             let sleeping =
-                self.window_perch.map_or_else(|| self.behavior.rest_clip() == "sleep" && self.behavior.phase == Phase::Rest, |perch| perch.resting());
+                self.window_perch.map_or_else(|| self.behavior.rest_clip() == "sleep" && self.behavior.phase == Phase::Rest, |perch| perch.sleeping());
             if sleeping {
                 "唔，梦里蹭蹭".into()
             } else if self.petting.head {

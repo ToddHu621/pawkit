@@ -2,7 +2,107 @@ mod prop_alignment_tests {
     use super::super::*;
     use crate::config::AssetPaths;
     use crate::pet::behavior::{play_ball_home_x, PLAY_STATION_X};
+
+    #[test]
+    fn stow_ground_props_before_window_walk() {
+        let mut renderer = StageRenderer::default();
+        assert!(renderer.ground_props_stowed());
+        renderer.bowl_alpha = 1.0;
+        renderer.water_alpha = 0.7;
+        renderer.yarn_alpha = 0.5;
+        renderer.bowl_linger = 1.2;
+        renderer.yarn_linger = 1.0;
+        renderer.water_show_secs = 5.0;
+        renderer.prop_action_feedback = Some((Activity::Drink, 0.1));
+
+        assert!(renderer.stow_ground_props(1.0 / 60.0));
+        assert!(!renderer.ground_props_stowed());
+        assert!(renderer.bowl_alpha < 1.0 && renderer.water_alpha < 0.7 && renderer.yarn_alpha < 0.5);
+        assert_eq!((renderer.bowl_linger, renderer.yarn_linger, renderer.water_show_secs), (0.0, 0.0, 0.0));
+        assert!(renderer.prop_action_feedback.is_none());
+        for _ in 0..40 { renderer.stow_ground_props(1.0 / 60.0); }
+        assert!(renderer.ground_props_stowed());
+        assert!(!renderer.stow_ground_props(1.0 / 60.0));
+    }
     use crate::pet::jb6_book::{Jb6Atlas, PLAY_CONTACT_FRAME};
+
+    #[test]
+    fn meals_drinks_and_ball_play_stow_before_the_first_window_step() {
+        use crate::config::Personality;
+        use crate::pet::behavior::Behavior;
+        use pawkit_pet::window_perch::WindowPerch;
+
+        const DT: f64 = 1.0 / 60.0;
+        let settings = Settings::default();
+        let paths = AssetPaths::discover().unwrap();
+        for (activity, clip, frame) in [
+            (Activity::Eat, "eat", 3),
+            (Activity::Drink, "drink", 4),
+            (Activity::Play, "play", 4),
+        ] {
+            let mut behavior = Behavior::new(17, Personality::Gentle);
+            behavior.automatic = false;
+            let mut stage = StageEvaluator::new(Jb6Atlas::load(&paths).unwrap(), behavior);
+            let mut renderer = StageRenderer::default();
+            let render_props = |renderer: &mut StageRenderer, stage: &StageEvaluator| {
+                renderer.update_prop_rects_and_alphas(
+                    PropAlphaInput {
+                        stage, settings: &settings, docked: None, compact: false,
+                        stage_w: FULL_STAGE_W, oy: STAGE_Y_OFFSET, cam_shift: Vec2::ZERO,
+                        cat_win_x: stage.display_position()[0] as f32, dt_anim: DT as f32,
+                        active_drawer: None, is_water_bubble: false,
+                    },
+                    &mut false,
+                );
+            };
+
+            if activity == Activity::Drink {
+                stage.trigger_drink();
+            } else {
+                stage.behavior.request(activity);
+            }
+            for _ in 0..4800 {
+                stage.step_frame(DT, None, false);
+                render_props(&mut renderer, &stage);
+                if stage.displayed_clip() == Some((clip, frame)) { break; }
+            }
+            assert_eq!(stage.displayed_clip(), Some((clip, frame)));
+            let alpha = |view: &StageRenderer| match activity {
+                Activity::Eat => view.bowl_alpha,
+                Activity::Drink => view.water_alpha,
+                Activity::Play => view.yarn_alpha,
+                _ => unreachable!(),
+            };
+            assert!(alpha(&renderer) > 0.0, "{activity:?} needs a visible prop");
+
+            let feet = stage.display_position();
+            stage.behavior.prepare_for_window_perch();
+            renderer.stowing_ground_props = true;
+            for _ in 0..900 {
+                let prev_alpha = alpha(&renderer);
+                stage.step_frame(DT, None, false);
+                render_props(&mut renderer, &stage);
+                assert_eq!(stage.display_position(), feet, "{activity:?} moved before stowing");
+                assert!(alpha(&renderer) <= prev_alpha);
+                if stage.behavior.phase == Phase::Rest && stage.behavior.current == Activity::FrontSit
+                    && renderer.ground_props_stowed() { break; }
+            }
+            assert!(renderer.ground_props_stowed());
+            assert_eq!(stage.behavior.phase, Phase::Rest);
+            assert_eq!(stage.behavior.current, Activity::FrontSit);
+            assert_eq!(stage.displayed_clip(), Some(("frontsit", 0)));
+
+            stage.window_perch = Some(WindowPerch::new([230.0, -85.0], false));
+            for _ in 0..180 {
+                stage.step_frame(DT, None, false);
+                render_props(&mut renderer, &stage);
+                assert!(renderer.ground_props_stowed(), "{activity:?} prop followed the cat");
+                if (stage.display_position()[0] - feet[0]).abs() > 2.0 { break; }
+            }
+            assert!((stage.display_position()[0] - feet[0]).abs() > 2.0);
+        }
+    }
+
 
     #[test]
     fn props_match_the_cat_contact_points_in_both_stage_sizes() {
@@ -151,7 +251,12 @@ mod pet_reminder_tests {
             };
 
             let mut daily = DailyState::default();
-            assert!(render(&mut daily, Some(pointer)).0, "普通悬停仍应绘制状态文字");
+            let (caption_drawn, hover) = render(&mut daily, Some(pointer));
+            assert!(caption_drawn, "普通悬停仍应绘制状态文字");
+            let &(_, top, right, bottom) = hover.visual_extra_rects_px.first()
+                .expect("状态文字和背景应完整纳入原生可视范围");
+            assert!(!hover.contains_window_px(right - 2, (top + bottom) / 2));
+            assert!(render(&mut daily, None).1.visual_extra_rects_px.is_empty());
             for (id, kind) in [
                 ("sedentary-due", PersistedReminderKind::Sedentary),
                 ("water-due", PersistedReminderKind::Water),

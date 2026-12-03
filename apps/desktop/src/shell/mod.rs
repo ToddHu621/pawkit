@@ -13,6 +13,8 @@ pub mod paw_physics;
 pub use pawkit_core::runtime as resources;
 pub mod system_clock;
 pub(crate) mod system_status;
+pub(crate) mod trail_scene;
+pub(crate) mod trail_overlay;
 pub mod tray;
 #[cfg(windows)]
 pub(crate) use pawkit_core::runtime as winrt;

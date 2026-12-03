@@ -397,6 +397,10 @@ pub enum StageCommand {
     RegenerateNoticeApiToken,
     ExportConfigBackup,
     ImportConfigBackup,
+    CheckForUpdates,
+    StartUpdateDownload,
+    CancelUpdateDownload,
+    InstallDownloadedUpdate,
     ToggleFocusPause,
     SetFocusDuration {
         is_break: bool,
@@ -464,6 +468,37 @@ pub enum StageCommand {
     AudioMixer(crate::assist::audio_mixer::AudioMixerCommand),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LedgeAction {
+    Rest(pawkit_pet::window_perch::PerchRest),
+    Walk,
+}
+
+impl StageCommand {
+    pub(crate) fn ledge_action(&self) -> Option<LedgeAction> {
+        use pawkit_pet::window_perch::PerchRest;
+        let rest = match self {
+            Self::RequestActivity(Activity::FrontSit) => PerchRest::Sit,
+            Self::RequestActivity(Activity::Crouch) => PerchRest::Crouch,
+            Self::RequestActivity(Activity::GroundSleep) => PerchRest::Sleep,
+            Self::RequestActivity(Activity::Roll) => PerchRest::Roll,
+            Self::RequestGroom => PerchRest::Groom,
+            Self::TriggerCatStretchOnly => PerchRest::Stretch,
+            Self::RequestSittingAction(action) => match action {
+                SittingAction::PetHead => PerchRest::PetHead,
+                SittingAction::Blink => PerchRest::Blink,
+                SittingAction::HeadTilt => PerchRest::HeadTilt,
+                SittingAction::RaisePaw => PerchRest::RaisePaw,
+            },
+            Self::RequestActivity(Activity::Stroll) | Self::RequestWakeStrollShowcase => {
+                return Some(LedgeAction::Walk);
+            }
+            _ => return None,
+        };
+        Some(LedgeAction::Rest(rest))
+    }
+}
+
 pub struct StageRenderer {
     pub(crate) pet_reminder_key: Option<String>,
     pub(crate) pet_reminder_surfaces: Option<(bool, bool)>,
@@ -484,6 +519,7 @@ pub struct StageRenderer {
     pub peek_along_pt: Option<f32>,
     pub peek_lean: f32,
     peek_hover_grace: f32,
+    pub(crate) stowing_ground_props: bool,
     pub bed_alpha: f32,
     pub bowl_alpha: f32,
     pub water_alpha: f32,
@@ -541,6 +577,7 @@ impl Default for StageRenderer {
             peek_along_pt: None,
             peek_lean: 0.0,
             peek_hover_grace: 0.0,
+            stowing_ground_props: false,
             bed_alpha: 0.0,
             bowl_alpha: 0.0,
             water_alpha: 0.0,
@@ -783,7 +820,9 @@ impl StageRenderer {
         compact: bool,
     ) -> Option<StageViewport> {
         let viewport = self.viewport?;
-        if self.dragging_window {
+        // The rail supplies a physical anchor. Framing an ear that leaves the display
+        // would move the whole cat away from the supporting window, including its hit mask.
+        if self.dragging_window || stage.window_perch.is_some_and(|pet| pet.on_rail()) {
             return Some(viewport);
         }
         let Some((left, top, right, bottom)) = stage.current_mask.opaque_bounds_uv() else {
@@ -808,6 +847,9 @@ impl StageRenderer {
         compact: bool,
         horizontal: Option<(f32, f32)>,
     ) -> [bool; 3] {
+        if self.stowing_ground_props && self.ground_props_stowed() {
+            return [false; 3];
+        }
         let (_, food, _, yarn) = placed_prop_world_rects(stage, compact);
         let on_screen = |rect: Rect| {
             horizontal.is_none_or(|(left, right)| rect.min.x < right && rect.max.x > left)
@@ -827,6 +869,9 @@ impl StageRenderer {
         stage: &StageEvaluator,
         compact: bool,
     ) -> Option<Rect> {
+        if self.stowing_ground_props && self.ground_props_stowed() {
+            return None;
+        }
         let (bed, food, water_station, yarn) = placed_prop_world_rects(stage, compact);
         let behavior = &stage.behavior;
         let uses = |activity| behavior.current == activity || behavior.desired == activity;
@@ -1004,13 +1049,17 @@ impl StageRenderer {
         };
 
         let [display_x, display_y] = stage.display_position();
-        let cat_rect = Rect::from_min_size(
-            Pos2::new(
-                display_x as f32 - 160.0 + ox,
-                display_y as f32 - 300.0 + oy,
-            ),
-            Vec2::new(320.0, 320.0),
+        let mut sprite_origin = Pos2::new(
+            display_x as f32 - 160.0 + ox,
+            display_y as f32 - 300.0 + oy,
         );
+        if stage.window_perch.is_some_and(|pet| pet.resting()) {
+            // Translation of a resting sprite should keep fur on the same sampling grid.
+            // Leave gait interpolation, the physical size and the texture filter intact.
+            sprite_origin.x = (sprite_origin.x * ppp).round() / ppp;
+            sprite_origin.y = (sprite_origin.y * ppp).round() / ppp;
+        }
+        let cat_rect = Rect::from_min_size(sprite_origin, Vec2::new(320.0, 320.0));
         let cat_win_x = display_x as f32 + ox;
         let is_water_bubble = bubble
             .as_ref()
@@ -1077,6 +1126,7 @@ impl StageRenderer {
         let StageCanvasOutput {
             hit_cat_rect,
             hit_cat_mask,
+            visual_extra_rects_px,
             paw_cat_mask_rect,
             dock_paw_anchor,
             visible_cat_rect,
@@ -1403,7 +1453,7 @@ impl StageRenderer {
         let hit_snapshot = HitSnapshot {
             hidden: false,
             ui_rects_px,
-            visual_extra_rects_px: Vec::new(),
+            visual_extra_rects_px,
             cat_rect_px: rect_to_px(hit_cat_rect, ppp),
             cat_mask: hit_cat_mask,
             caption_buttons_px: None,

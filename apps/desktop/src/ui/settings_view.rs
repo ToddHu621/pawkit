@@ -25,8 +25,10 @@ use eframe::egui::{
 
 mod ai_quota_settings;
 mod avoidance_picker;
+mod cards_calendar_account;
 mod cards_health;
 mod cards_notify;
+mod cards_paw;
 mod cards_pet;
 mod cards_system;
 mod cards_tools;
@@ -141,6 +143,7 @@ pub struct SettingsBookUi {
     pub ai_quota_snap: crate::assist::ai_quota::AiQuotaStateSnapshot,
     pub ai_sessions_snap: std::sync::Arc<crate::assist::ai_sessions::AgentSessionSnapshot>,
     pub stock_snap: std::sync::Arc<crate::assist::stock_watch::StockStateSnapshot>,
+    pub update_snap: crate::app::updater::UpdateUiSnapshot,
     pub plugins_snap: pawkit_core::PluginRegistrySnapshot,
     pub plugin_load_errors: Vec<(String, String)>,
     pub theme_packs: Vec<pawkit_core::PawThemePack>,
@@ -212,6 +215,7 @@ impl Default for SettingsBookUi {
             ai_quota_snap: crate::assist::ai_quota::AiQuotaStateSnapshot::default(),
             ai_sessions_snap: std::sync::Arc::default(),
             stock_snap: std::sync::Arc::new(crate::assist::stock_watch::StockStateSnapshot::default()),
+            update_snap: crate::app::updater::UpdateUiSnapshot::default(),
             plugins_snap: pawkit_core::PluginRegistrySnapshot::default(),
             plugin_load_errors: Vec::new(),
             theme_packs: Vec::new(),

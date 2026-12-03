@@ -65,6 +65,13 @@ impl BagChase {
         }
     }
 
+    pub fn walking(self) -> bool {
+        matches!(self.phase, Phase::Out | Phase::Back)
+    }
+
+    pub fn retracing_steps(self) -> bool {
+        self.phase == Phase::Back
+    }
     pub fn offset(self) -> [f64; 2] {
         self.offset
     }

@@ -115,6 +115,7 @@ impl NativeStage {
             ppp,
             saved_origin,
             None,
+            false,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -128,6 +129,7 @@ impl NativeStage {
         ppp: f32,
         saved_origin: Option<[f32; 2]>,
         current_work_area: Option<(i32, i32, i32, i32)>,
+        _carry_surface: bool,
     ) -> Option<([f32; 2], StageViewport, (i32, i32, i32, i32), bool)> {
         let wa = current_work_area.unwrap_or((0, 0, 1920, 1040));
         let (orig, vp, _) = resolve_desktop_placement_with_extra(

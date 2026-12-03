@@ -322,7 +322,7 @@ impl SettingsBookUi {
             ui,
             "ai_low_quota_remind_sw",
             "用量快用完时提醒",
-            "剩余用量低于设定值，或余额用完时提醒",
+            "每个额度周期剩余 15% 和 3% 时各提醒一次；仅显示余额的账号在用完时提醒",
             &mut settings.ai_quota.low_quota_remind,
             pal,
         ) {
@@ -331,7 +331,7 @@ impl SettingsBookUi {
 
         if settings.ai_quota.low_quota_remind {
             let mut thresh = settings.ai_quota.low_quota_threshold_pct as i32;
-            setting_control_row(ui, "低额度预警阈值", "", pal, |ui| {
+            setting_control_row(ui, "胶囊红点出现时", "只调整胶囊上的红点。弹窗固定在 15% 和 3%。", pal, |ui| {
                 if number_stepper(
                     ui,
                     "ai_low_thresh",

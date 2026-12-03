@@ -189,7 +189,7 @@ pub(crate) fn family_for_weight(weight: Weight) -> FontFamily {
 #[inline]
 pub fn tfont(surface: Surface, role: TypeRole, scale: f32) -> FontId {
     let spec = type_spec(surface, role);
-    let scaled = spec.size * scale.max(0.5);
+    let scaled = spec.size * scale.max(0.35);
     if spec.is_code {
         FontId::monospace(scaled)
     } else {
@@ -202,7 +202,7 @@ pub fn tfont(surface: Surface, role: TypeRole, scale: f32) -> FontId {
 #[inline]
 pub fn tfont_w(surface: Surface, role: TypeRole, weight: Weight, scale: f32) -> FontId {
     let spec = type_spec(surface, role);
-    let scaled = spec.size * scale.max(0.5);
+    let scaled = spec.size * scale.max(0.35);
     if spec.is_code {
         return FontId::monospace(scaled);
     }
@@ -217,7 +217,7 @@ pub fn tfont_w(surface: Surface, role: TypeRole, weight: Weight, scale: f32) -> 
 #[inline]
 pub fn tformat(surface: Surface, role: TypeRole, scale: f32, color: Color32) -> TextFormat {
     let spec = type_spec(surface, role);
-    let s = scale.max(0.5);
+    let s = scale.max(0.35);
     let mut fmt = TextFormat::simple(tfont(surface, role, s), color);
     fmt.line_height = Some((spec.size * s * spec.line_height).round());
     if spec.tracking_em.abs() > f32::EPSILON {
@@ -236,7 +236,7 @@ pub fn tformat_w(
     color: Color32,
 ) -> TextFormat {
     let spec = type_spec(surface, role);
-    let s = scale.max(0.5);
+    let s = scale.max(0.35);
     let mut fmt = TextFormat::simple(tfont_w(surface, role, weight, s), color);
     fmt.line_height = Some((spec.size * s * spec.line_height).round());
     if spec.tracking_em.abs() > f32::EPSILON {

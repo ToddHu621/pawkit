@@ -204,6 +204,35 @@ pub fn resolve_desktop_placement_with_extra(
     ppp: f32,
     work_area: (i32, i32, i32, i32),
 ) -> ([f32; 2], StageViewport, (i32, i32, i32, i32)) {
+    resolve_desktop_placement_with_surface(
+        saved_origin, cat_stage_x, compact, stage_scale, has_drawer, extra_world_rect,
+        ppp, work_area, None,
+    )
+}
+
+/// While a host moves, reuse the previous physical surface. Only grow an axis when the
+/// visible content really needs more space; reserve less than one 128-pixel strip per growth.
+fn surface_extent(required: i32, previous: Option<i32>, limit: i32) -> i32 {
+    const STRIP: i32 = 128;
+    match previous {
+        Some(old) if old >= required => old.min(limit),
+        Some(_) => (required.saturating_add(STRIP - 1) / STRIP * STRIP).min(limit),
+        None => required.min(limit),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_desktop_placement_with_surface(
+    saved_origin: Option<[f32; 2]>,
+    cat_stage_x: f32,
+    compact: bool,
+    stage_scale: f32,
+    has_drawer: bool,
+    extra_world_rect: Option<Rect>,
+    ppp: f32,
+    work_area: (i32, i32, i32, i32),
+    previous_size_px: Option<[i32; 2]>,
+) -> ([f32; 2], StageViewport, (i32, i32, i32, i32)) {
     let ppp = ppp.clamp(0.25, 4.0);
     let (wa_left, wa_top, wa_right, wa_bottom) = work_area;
     let mut vp = StageViewport::for_desktop_with_extra(
@@ -215,8 +244,12 @@ pub fn resolve_desktop_placement_with_extra(
     );
     let wa_w_px = (wa_right - wa_left).max(1);
     let wa_h_px = (wa_bottom - wa_top).max(1);
-    let w_px = ((vp.width * ppp).round().max(1.0) as i32).min(wa_w_px);
-    let h_px = ((vp.height * ppp).round().max(1.0) as i32).min(wa_h_px);
+    let w_px = surface_extent(
+        (vp.width * ppp).round().max(1.0) as i32, previous_size_px.map(|s| s[0]), wa_w_px,
+    );
+    let h_px = surface_extent(
+        (vp.height * ppp).round().max(1.0) as i32, previous_size_px.map(|s| s[1]), wa_h_px,
+    );
     vp.width = w_px as f32 / ppp;
     vp.height = h_px as f32 / ppp;
 
@@ -368,7 +401,7 @@ impl EdgeCarryPose {
     }
 }
 
-/// 纯函数判定拖拽时是否触发贴边探头吸附（收紧至 `5..9px` 极窄贴边阈值，确保靠近屏幕边端坐时绝不误吸成歪头探头）。
+/// Use the target display's DPI so the release zone is independent of the pet's zoom.
 pub fn classify_drag_edge_preview(
     cursor_px: (i32, i32),
     work_area: (i32, i32, i32, i32),
@@ -378,8 +411,8 @@ pub fn classify_drag_edge_preview(
 ) -> Option<DragEdgePreview> {
     let ppp = ppp.clamp(0.25, 4.0);
     let (wa_left, _wa_top, wa_right, wa_bottom) = work_area;
-    let side_snap = (7.0 * ppp).round().clamp(5.0, 9.0) as i32;
-    let bottom_snap = (6.0 * ppp).round().clamp(4.0, 8.0) as i32;
+    let side_snap = (14.0 * ppp).round() as i32;
+    let bottom_snap = (8.0 * ppp).round() as i32;
 
     let d_left = (cursor_px.0 - wa_left).max(0);
     let d_right = (wa_right - cursor_px.0).max(0);
@@ -621,5 +654,39 @@ impl PeekTransform {
         }
         let stage_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(stage_w, stage_h));
         Rect::from_min_max(Pos2::new(min_x, min_y), Pos2::new(max_x, max_y)).intersect(stage_rect)
+    }
+}
+
+#[cfg(test)]
+mod carried_surface_tests {
+    use super::*;
+
+    #[test]
+    fn sustained_drag_reuses_the_surface_and_release_shrinks_it() {
+        let area = (-3840, -540, 1920, 1080);
+        for ppp in [0.6, 1.0, 1.25, 1.5] {
+            let place = |distance: f32, size| resolve_desktop_placement_with_surface(
+                Some([-1420.0, -365.0]), 180.0, true, 1.0, false,
+                Some(Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(distance, 445.0))),
+                ppp, area, size,
+            );
+            let (_, _, (_, _, width, height)) = place(500.0, None);
+            let mut actual = [width, height];
+            let mut changes = 0;
+            for offset in 1..=300 {
+                let (origin, vp, (x, y, w, h)) = place(500.0 + offset as f32 / ppp, Some(actual));
+                changes += usize::from(actual != [w, h]);
+                let event_x = origin[0] + (500.0 * ppp) + offset as f32;
+                assert!(x as f32 <= event_x && event_x <= (x + w) as f32);
+                assert!((x as f32 - origin[0] - vp.cam_x * ppp).abs() < 0.01);
+                assert!((y as f32 - origin[1] - vp.cam_y * ppp).abs() < 0.01);
+                assert!(w < 1800 && h < 900);
+                actual = [w, h];
+            }
+            assert!(changes <= 4, "surface resized {changes} times");
+            let (_, _, (_, _, held, _)) = place(500.0, Some(actual));
+            assert_eq!(held, actual[0]);
+            assert_eq!(place(500.0, None).2.2, width);
+        }
     }
 }

@@ -5,13 +5,14 @@ use super::{
     card_divider, setting_control_row, setting_switch_row, settings_card, SettingsBookUi,
     SettingsSyncFlags,
 };
+use crate::app::updater::{InstallKind, UpdateUiPhase, REPO_RELEASES_URL};
 use crate::assist::open_file_or_reveal;
 use crate::config::{config_dir, Settings, SettingsTheme};
 use crate::shell::notice_server;
 use crate::ui::stage_view::StageCommand;
 use crate::ui::theme::{
-    segmented_control, sfont, sfont_w, status_pill, themed_chip_button, SettingsPalette, TypeRole,
-    Weight,
+    segmented_control, settings_primary_button, sfont, sfont_w, status_pill, themed_chip_button,
+    SettingsPalette, TypeRole, Weight,
 };
 use eframe::egui;
 
@@ -29,6 +30,10 @@ fn mask_token(token: &str) -> String {
     let prefix: String = chars[..4].iter().collect();
     let suffix: String = chars[chars.len() - 4..].iter().collect();
     format!("{prefix}••••{suffix}")
+}
+
+fn format_update_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 impl SettingsBookUi {
@@ -195,6 +200,241 @@ impl SettingsBookUi {
         ));
     }
 
+    fn render_update_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        let phase = self.update_snap.phase.clone();
+        let install_kind = self.update_snap.install_kind;
+        let is_busy = self.update_snap.is_busy();
+
+        if setting_switch_row(
+            ui,
+            "auto_check_updates_sw",
+            "自动检查更新",
+            "启动后自动检测 GitHub 新版本，仅在设置页通过版本红点安静提示",
+            &mut settings.auto_check_updates,
+            pal,
+        ) {
+            flags.settings_changed = true;
+        }
+
+        let status_summary = match &phase {
+            UpdateUiPhase::Idle => match install_kind {
+                InstallKind::Installed => "当前为安装版，发现新版本后支持应用内校验并一键覆盖升级".to_owned(),
+                InstallKind::Portable => "当前为便携版，发现新版本后可应用内下载并校验压缩包".to_owned(),
+            },
+            UpdateUiPhase::Checking => "正在向 GitHub 查询最新版本…".to_owned(),
+            UpdateUiPhase::UpToDate { checked_at_hhmm } => {
+                format!("当前已是最新版本（{checked_at_hhmm} 检查）")
+            }
+            UpdateUiPhase::Available(info) => {
+                let size_hint = info
+                    .asset_size_bytes
+                    .map(|b| format!(" · {}", format_update_mb(b)))
+                    .unwrap_or_default();
+                let mode_hint = match info.install_kind {
+                    InstallKind::Installed => "下载并通过 SHA-256 校验后自动拉起安装向导",
+                    InstallKind::Portable => "下载并通过 SHA-256 校验后打开更新包目录",
+                };
+                format!("发现新版本 v{}{size_hint} · {mode_hint}", info.version)
+            }
+            UpdateUiPhase::Downloading {
+                info,
+                received,
+                total,
+                verifying,
+            } => {
+                if *verifying {
+                    format!("正在校验 v{} 安装包 SHA-256 完整性…", info.version)
+                } else if *total > 0 {
+                    let pct = ((*received as f64 / *total as f64) * 100.0).clamp(0.0, 100.0);
+                    format!(
+                        "正在下载 v{} · {} / {} ({pct:.0}%)",
+                        info.version,
+                        format_update_mb(*received),
+                        format_update_mb(*total),
+                    )
+                } else {
+                    format!("正在下载 v{} · {}", info.version, format_update_mb(*received))
+                }
+            }
+            UpdateUiPhase::ReadyToInstall(ready) => match ready.install_kind {
+                InstallKind::Installed => {
+                    format!("v{} 已下载并通过 SHA-256 校验，可立即覆盖升级", ready.version)
+                }
+                InstallKind::Portable => {
+                    format!("v{} 便携版已校验就绪，可打开目录解压覆盖", ready.version)
+                }
+            },
+            UpdateUiPhase::Failed { message, .. } => message.clone(),
+        };
+
+        setting_control_row(ui, "软件更新", &status_summary, pal, |ui| {
+            if let UpdateUiPhase::Downloading { .. } = &phase {
+                if themed_chip_button(ui, "取消下载", false, pal).clicked() {
+                    flags.extra_commands.push(StageCommand::CancelUpdateDownload);
+                }
+            } else {
+                ui.add_enabled_ui(!is_busy, |ui| {
+                    let label = if matches!(phase, UpdateUiPhase::Checking) {
+                        "检查中…"
+                    } else {
+                        "检查更新"
+                    };
+                    if themed_chip_button(ui, label, false, pal).clicked() {
+                        flags.extra_commands.push(StageCommand::CheckForUpdates);
+                    }
+                });
+            }
+        });
+
+        match &phase {
+            UpdateUiPhase::Available(info) => {
+                let is_ignored = settings
+                    .ignored_update_version
+                    .trim()
+                    .trim_start_matches(['v', 'V'])
+                    == info.version;
+                egui::Frame::NONE
+                    .fill(pal.subtle_bg)
+                    .corner_radius(9.0)
+                    .stroke(egui::Stroke::new(0.85_f32, pal.divider))
+                    .inner_margin(egui::Margin::symmetric(11, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::Vec2::new(6.0, 4.0);
+                            status_pill(
+                                ui,
+                                &format!("v{}", info.version),
+                                pal.coral,
+                                pal.coral_soft,
+                            );
+                            if info.expected_sha256.is_some() {
+                                status_pill(ui, "含 SHA-256 校验", pal.sage, pal.sage_soft);
+                            }
+                            if is_ignored {
+                                status_pill(ui, "已忽略红点", pal.muted, pal.control_bg);
+                            }
+                        });
+                        if !info.notes.is_empty() {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("update_release_notes", &info.tag))
+                                .max_height(108.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&info.notes)
+                                                .font(sfont(TypeRole::Footnote))
+                                                .color(pal.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::Vec2::new(6.0, 4.0);
+                            let dl_label = match info.install_kind {
+                                InstallKind::Installed => "立即下载更新",
+                                InstallKind::Portable => "下载校验便携包",
+                            };
+                            if settings_primary_button(ui, dl_label, None, pal).clicked() {
+                                flags.extra_commands.push(StageCommand::StartUpdateDownload);
+                            }
+                            if themed_chip_button(ui, "浏览器打开", false, pal).clicked() {
+                                open_file_or_reveal(std::path::Path::new(&info.release_url), false);
+                            }
+                            if is_ignored {
+                                if themed_chip_button(ui, "恢复提醒", false, pal).clicked() {
+                                    settings.ignored_update_version.clear();
+                                    flags.settings_changed = true;
+                                }
+                            } else if themed_chip_button(ui, "忽略此版本", false, pal).clicked() {
+                                settings.ignored_update_version = info.version.clone();
+                                flags.settings_changed = true;
+                            }
+                        });
+                    });
+            }
+            UpdateUiPhase::Downloading {
+                received,
+                total,
+                verifying,
+                ..
+            } => {
+                let frac = if *verifying {
+                    1.0
+                } else if *total > 0 {
+                    (*received as f32 / *total as f32).clamp(0.02, 1.0)
+                } else {
+                    0.25
+                };
+                let bar_w = ui.available_width().max(120.0);
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::new(bar_w, 7.0), egui::Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(bar_rect, 3.5, pal.control_bg);
+                let fill_rect = egui::Rect::from_min_size(
+                    bar_rect.min,
+                    egui::Vec2::new(bar_rect.width() * frac, bar_rect.height()),
+                );
+                painter.rect_filled(
+                    fill_rect,
+                    3.5,
+                    if *verifying { pal.sage } else { pal.caramel },
+                );
+            }
+            UpdateUiPhase::ReadyToInstall(ready) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::Vec2::new(6.0, 4.0);
+                    status_pill(ui, "SHA-256 校验通过", pal.sage, pal.sage_soft);
+                    let launch_label = match ready.install_kind {
+                        InstallKind::Installed => "立即启动安装程序",
+                        InstallKind::Portable => "打开更新包位置",
+                    };
+                    if settings_primary_button(ui, launch_label, None, pal).clicked() {
+                        flags
+                            .extra_commands
+                            .push(StageCommand::InstallDownloadedUpdate);
+                    }
+                    if themed_chip_button(ui, "查看发布页", false, pal).clicked() {
+                        open_file_or_reveal(std::path::Path::new(&ready.release_url), false);
+                    }
+                });
+            }
+            UpdateUiPhase::Failed {
+                release_url,
+                retry_info,
+                ..
+            } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::Vec2::new(6.0, 4.0);
+                    if retry_info.is_some() {
+                        if themed_chip_button(ui, "重试下载", false, pal).clicked() {
+                            flags.extra_commands.push(StageCommand::StartUpdateDownload);
+                        }
+                    } else if themed_chip_button(ui, "重试检查", false, pal).clicked() {
+                        flags.extra_commands.push(StageCommand::CheckForUpdates);
+                    }
+                    let url = if release_url.is_empty() {
+                        REPO_RELEASES_URL
+                    } else {
+                        release_url.as_str()
+                    };
+                    if themed_chip_button(ui, "前往发布页下载", false, pal).clicked() {
+                        open_file_or_reveal(std::path::Path::new(url), false);
+                    }
+                });
+            }
+            UpdateUiPhase::Idle | UpdateUiPhase::Checking | UpdateUiPhase::UpToDate { .. } => {}
+        }
+    }
+
     pub(super) fn body_about_and_reset(
         &mut self,
         ui: &mut egui::Ui,
@@ -214,6 +454,8 @@ impl SettingsBookUi {
                 );
                 status_pill(ui, &ver, pal.caramel, pal.caramel_soft);
             });
+            self.render_update_section(ui, pal, settings, flags);
+            card_divider(ui, pal);
             ui.add(
                 egui::Label::new(
                     egui::RichText::new("快捷操作：在桌宠上滚动滚轮可缩放大小 · 拖动百宝袋到屏幕顶边可吸顶，下拉可脱离 · 在设置里按 Ctrl+F 可快速搜索。")

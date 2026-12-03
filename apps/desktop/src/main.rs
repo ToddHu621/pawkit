@@ -9,7 +9,7 @@ use pawkit::config::{
 };
 use pawkit::shell::native_stage::{
     classify_drag_edge_preview, ideal_motion_hz, is_primary_mouse_down,
-    reanchor_after_desktop_drag, DragEdgePreview, NativeStage, StageViewport, COMPACT_STAGE_H,
+    reanchor_after_desktop_drag, DragEdgePreview, MonitorWorkArea, NativeStage, StageViewport, COMPACT_STAGE_H,
     COMPACT_STAGE_W, COMPACT_X_OFFSET, WORLD_GROUND_Y,
 };
 use pawkit::shell::resources::ResourceMonitor;
@@ -26,6 +26,7 @@ struct DesktopPawGeometry {
     avoid_bubble: bool,
     office_desk: bool,
     perch_target: Option<(i32,i32)>,
+    carrying_perch: bool,
     bag_destination: Option<(i32, i32)>,
 }
 
@@ -43,6 +44,7 @@ impl DesktopPawGeometry {
             avoid_bubble: panel_size_pt.is_some() && app.bubble.is_some(),
             office_desk: app.settings.office_mode && app.settings.edge_dock.is_none(),
             bag_destination: app.stage.bag_chase.map(|c| { let [x, y] = c.destination(); (x.round() as i32, y.round() as i32) }),
+            carrying_perch: app.carrying_window_perch(),
             perch_target: app.stage.window_perch.map(|p| { let [x,y]=p.target(); (x.round() as i32,y.round() as i32) }),
         }
     }
@@ -110,6 +112,7 @@ struct StageDrag {
     cursor_start_px: (i32, i32),
     window_start_px: (i32, i32),
     tracks_native_button: bool,
+    monitor: MonitorWorkArea,
 }
 
 struct Shell {
@@ -475,9 +478,7 @@ impl eframe::App for Shell {
                         self.app.settings.edge_dock_anchor_px,
                     ) {
                         self.app.renderer.peek_along_pt = Some(along_pt);
-                        if self.app.settings.edge_dock_anchor_px.is_none() {
-                            self.app.settings.edge_dock_anchor_px = Some(resolved);
-                        }
+                        self.app.settings.edge_dock_anchor_px = Some(resolved);
                     }
                     force_immediate_repaint = true;
                 } else {
@@ -498,6 +499,7 @@ impl eframe::App for Shell {
                             ppp,
                             span.map(|(origin, _)| origin).or(saved),
                             span.map(|(_, area)| area).or(self.app.last_work_area_px),
+                            cur_paw_sig.carrying_perch,
                         )
                     {
                         self.app.renderer.viewport = Some(vp);
@@ -584,7 +586,11 @@ impl eframe::App for Shell {
             if stage_out.drag_started_this_frame {
                 if let (Some(c_px), Some(w_px)) = (native.cursor_screen_px(), native.window_pos_px())
                 {
+                    let start = docked_after.and(self.app.settings.edge_dock_anchor_px)
+                        .map_or(c_px, |[x, y]| (x.round() as i32, y.round() as i32));
+                    let area = native.work_area_for_point_or_window(Some(start));
                     self.drag_anchor = Some(StageDrag {
+                        monitor: self.app.pet_drag_monitor(start, area, None),
                         cursor_start_px: c_px,
                         window_start_px: w_px,
                         tracks_native_button: is_primary_mouse_down(),
@@ -596,6 +602,10 @@ impl eframe::App for Shell {
                 .flatten();
             let mut carry_drop = None;
             if let Some(cursor) = cursor_now {
+                if let Some(drag) = &mut self.drag_anchor {
+                    let area = native.work_area_for_point_or_window(Some(cursor));
+                    drag.monitor = self.app.pet_drag_monitor(cursor, area, Some(drag.monitor));
+                }
                 if let Some(pose) = stage_out.edge_carry {
                     let origin = pose.window_origin(cursor, ppp);
                     native.move_to_px(origin.0, origin.1);
@@ -607,15 +617,19 @@ impl eframe::App for Shell {
                 }
             }
             if stage_out.drag_ended_this_frame {
-                self.drag_anchor = None;
-                let work_area = native.work_area_for_point_or_window(cursor_now)
-                    .or(self.app.last_work_area_px)
+                let drag = self.drag_anchor.take();
+                let monitor = drag.map(|d| d.monitor).or_else(|| cursor_now.map(|cursor| {
+                    let area = native.work_area_for_point_or_window(Some(cursor));
+                    self.app.pet_drag_monitor(cursor, area, None)
+                }));
+                let work_area = monitor.map(|m| m.work_area).or(self.app.last_work_area_px)
                     .unwrap_or((0, 0, 1920, 1040));
-                let preview = cursor_now.and_then(|cursor| {
+                let dock_point = cursor_now.zip(monitor).map(|(cursor, m)| m.interior_point(cursor));
+                let preview = dock_point.zip(monitor).and_then(|(cursor, m)| {
                     classify_drag_edge_preview(
                         cursor,
                         work_area,
-                        ppp,
+                        m.display_scale(),
                         self.app.settings.edge_dock,
                         self.app.settings.auto_edge_dock_on_drag,
                     )
@@ -627,7 +641,7 @@ impl eframe::App for Shell {
                         self.app.settings.edge_dock = Some(edge);
                         self.app.settings.last_edge_dock = edge;
                         self.app.settings.edge_dock_anchor_px =
-                            cursor_now.map(|(cx, cy)| [cx as f32, cy as f32]);
+                            dock_point.map(|(cx, cy)| [cx as f32, cy as f32]);
                         self.app.stage.behavior.set_edge_peek(true);
                         let vp = StageViewport::for_peek_at_scale(has_drawer_after, self.app.settings.stage_scale);
                         self.app.renderer.viewport = Some(vp);
@@ -677,7 +691,7 @@ impl eframe::App for Shell {
                     }
                     (Some(cur_edge), None) => {
                         // 沿当前停靠边缘上下/左右滑动微调位置，松手后自动贴齐边框
-                        if let Some((cx, cy)) = cursor_now {
+                        if let Some((cx, cy)) = dock_point {
                             self.app.settings.edge_dock_anchor_px = Some([cx as f32, cy as f32]);
                         }
                         let vp = StageViewport::for_peek_at_scale(has_drawer_after, self.app.settings.stage_scale);
@@ -747,6 +761,7 @@ impl eframe::App for Shell {
                                 ppp,
                                 Some(new_origin),
                                 Some(wa),
+                                false,
                             ) {
                                 self.app.renderer.viewport = Some(vp);
                                 self.app.viewport_expanded = desktop_expanded_after;

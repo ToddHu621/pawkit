@@ -10,11 +10,27 @@ use crate::shell::native_stage::rect_to_px;
 use crate::ui::motion::{step_spring_1d, typewriter_companion_job, SpringPreset};
 use crate::ui::theme::{
     build_live_liquid_glass_shell_shapes, commit_card_shadow, ensure_contrast_over,
-    paint_crisp_galley, reserve_card_shadow, tfont, tformat, DesktopSkinPalette, Surface, TypeRole,
+    paint_crisp_galley, reserve_card_shadow, set_active_drawer_scale, tfont, tformat,
+    DesktopSkinPalette, Surface, TypeRole,
 };
 use eframe::egui::{
     self, epaint, Color32, CursorIcon, Id, Order, Pos2, Rect, Sense, Stroke, Vec2,
 };
+
+/// 50% 缩放参考物理比例：桌面消息气泡（原 50% 下 `1.24 * 0.50 = 0.62`）与贴边气泡（`1.12 * 0.50 = 0.56`），
+/// 令消息提醒在任意桌宠缩放（40%~125%）下保持恒定屏幕物理尺寸。
+const BUBBLE_DISPLAY_SCALE: f32 = 0.62;
+const DOCKED_BUBBLE_DISPLAY_SCALE: f32 = 0.56;
+const REMINDER_STRIP_DISPLAY_SCALE: f32 = 0.59;
+
+#[inline]
+fn stage_zoom_factor(stage_scale: f32) -> f32 {
+    if cfg!(windows) && stage_scale.is_finite() {
+        stage_scale.max(0.25)
+    } else {
+        1.0
+    }
+}
 
 #[inline]
 fn safe_clamp_centered(val: f32, lo: f32, hi: f32, fallback_mid: f32) -> f32 {
@@ -56,7 +72,7 @@ pub(super) struct BubbleRenderInput<'a> {
 pub(super) struct PetReminderStripInput<'a> {
     pub(super) stage_w: f32,
     pub(super) stage_h: f32,
-    pub(super) ui_s: f32,
+    pub(super) stage_scale: f32,
     pub(super) ppp: f32,
     pub(super) reminder_cat_rect: Rect,
     pub(super) speech_rect: Option<Rect>,
@@ -113,12 +129,12 @@ impl StageRenderer {
                 b_soft_bg
             };
             let tag_ink = ensure_contrast_over(b_accent, tag_bg, 4.5);
+            let _ = ui_s;
+            let stage_zoom = stage_zoom_factor(settings.stage_scale);
             let b_s = if docked.is_some() {
-                ui_s.min(1.12)
-            } else if stage_w <= 345.0 {
-                ui_s.min(1.14)
+                DOCKED_BUBBLE_DISPLAY_SCALE / stage_zoom
             } else {
-                ui_s.min(1.24)
+                BUBBLE_DISPLAY_SCALE / stage_zoom
             };
 
             #[derive(Clone, Copy)]
@@ -130,19 +146,26 @@ impl StageRenderer {
             }
 
             let gap = 8.0 * b_s;
+            let edge_x = 7.0 * b_s;
+            let edge_y = 6.0 * b_s;
             let (pivot, fixed_pos, max_bubble_w, tail_side, constrain_r, below_cat_mode) =
                 match docked {
                     Some(EdgeDock::Right) => {
-                        let pos_x = (reminder_cat_rect.min.x - gap).max(128.0);
+                        let min_anchor = (128.0 * b_s).min((reminder_cat_rect.min.x - gap).max(40.0 * b_s));
+                        let pos_x = (reminder_cat_rect.min.x - gap).max(min_anchor);
                         let pos_y = safe_clamp_f32(
                             reminder_cat_rect.center().y,
                             44.0 * b_s,
                             stage_h - 44.0 * b_s,
                         );
-                        let max_w = safe_clamp_f32(pos_x - 10.0, 112.0, 214.0 * b_s);
+                        let avail = (pos_x - 10.0 * b_s).max(40.0 * b_s);
+                        let max_w = safe_clamp_f32(avail, (112.0 * b_s).min(avail), 214.0 * b_s);
                         let c_r = Rect::from_min_max(
-                            Pos2::new(7.0, 6.0),
-                            Pos2::new((pos_x + 1.0).max(120.0), (stage_h - 6.0).max(7.0)),
+                            Pos2::new(edge_x, edge_y),
+                            Pos2::new(
+                                (pos_x + 1.0 * b_s).max(edge_x + 1.0),
+                                (stage_h - edge_y).max(edge_y + 1.0),
+                            ),
                         );
                         (
                             egui::Align2::RIGHT_CENTER,
@@ -154,16 +177,22 @@ impl StageRenderer {
                         )
                     }
                     Some(EdgeDock::Left) => {
-                        let pos_x = (reminder_cat_rect.max.x + gap).min(stage_w - 128.0);
+                        let max_anchor = (stage_w - 128.0 * b_s)
+                            .max((reminder_cat_rect.max.x + gap).min(stage_w - 40.0 * b_s));
+                        let pos_x = (reminder_cat_rect.max.x + gap).min(max_anchor);
                         let pos_y = safe_clamp_f32(
                             reminder_cat_rect.center().y,
                             44.0 * b_s,
                             stage_h - 44.0 * b_s,
                         );
-                        let max_w = safe_clamp_f32(stage_w - pos_x - 10.0, 112.0, 214.0 * b_s);
+                        let avail = (stage_w - pos_x - 10.0 * b_s).max(40.0 * b_s);
+                        let max_w = safe_clamp_f32(avail, (112.0 * b_s).min(avail), 214.0 * b_s);
                         let c_r = Rect::from_min_max(
-                            Pos2::new((pos_x - 1.0).min(stage_w - 120.0), 6.0),
-                            Pos2::new(stage_w - 7.0, (stage_h - 6.0).max(7.0)),
+                            Pos2::new(
+                                (pos_x - 1.0 * b_s).min(stage_w - edge_x - 1.0),
+                                edge_y,
+                            ),
+                            Pos2::new(stage_w - edge_x, (stage_h - edge_y).max(edge_y + 1.0)),
                         );
                         (
                             egui::Align2::LEFT_CENTER,
@@ -176,15 +205,21 @@ impl StageRenderer {
                     }
                     Some(EdgeDock::Bottom) => {
                         let raw_head_x = reminder_cat_rect.center().x;
-                        let max_w = safe_clamp_f32(stage_w - 18.0, 140.0, 268.0 * b_s);
-                        let half_lim = (max_w * 0.5).min((stage_w * 0.5 - 10.0).max(0.0)).max(0.0);
-                        let anchor_x =
-                            safe_clamp_f32(raw_head_x, half_lim + 8.0, stage_w - half_lim - 8.0);
-                        let safe_top_limit = (reminder_cat_rect.top() - gap).max(34.0);
+                        let avail = (stage_w - 18.0 * b_s).max(40.0 * b_s);
+                        let max_w = safe_clamp_f32(avail, (140.0 * b_s).min(avail), 268.0 * b_s);
+                        let half_lim = (max_w * 0.5)
+                            .min((stage_w * 0.5 - 10.0 * b_s).max(0.0))
+                            .max(0.0);
+                        let anchor_x = safe_clamp_f32(
+                            raw_head_x,
+                            half_lim + 8.0 * b_s,
+                            stage_w - half_lim - 8.0 * b_s,
+                        );
+                        let safe_top_limit = (reminder_cat_rect.top() - gap).max(34.0 * b_s);
                         let bubble_bottom_y = safe_top_limit;
                         let c_r = Rect::from_min_max(
-                            Pos2::new(7.0, 6.0),
-                            Pos2::new((stage_w - 7.0).max(8.0), safe_top_limit),
+                            Pos2::new(edge_x, edge_y),
+                            Pos2::new((stage_w - edge_x).max(edge_x + 1.0), safe_top_limit),
                         );
                         (
                             egui::Align2::CENTER_BOTTOM,
@@ -217,47 +252,55 @@ impl StageRenderer {
                             None
                         };
 
-                        let mut min_x = 7.0_f32;
-                        let mut max_x = (stage_w - 7.0).max(167.0);
-                        let mut max_y_above = (cat_ear_top_y - gap).max(34.0);
+                        let panel_gap = 8.0 * b_s;
+                        let min_side_w = 150.0 * b_s;
+                        let min_above_h = 62.0 * b_s;
+                        let mut min_x = edge_x;
+                        let mut max_x = (stage_w - edge_x).max(edge_x + 160.0 * b_s);
+                        let mut max_y_above = (cat_ear_top_y - gap).max(34.0 * b_s);
                         let mut force_below = false;
 
                         if let Some(pr) = open_panel_rect {
                             if pr.min.x >= cat_win_x + 20.0 {
-                                if pr.min.x - 8.0 - min_x >= 150.0 {
-                                    max_x = max_x.min(pr.min.x - 8.0);
-                                } else if pr.min.y - 8.0 >= 62.0 {
-                                    max_y_above = max_y_above.min(pr.min.y - 8.0);
+                                if pr.min.x - panel_gap - min_x >= min_side_w {
+                                    max_x = max_x.min(pr.min.x - panel_gap);
+                                } else if pr.min.y - panel_gap >= min_above_h {
+                                    max_y_above = max_y_above.min(pr.min.y - panel_gap);
                                 } else {
                                     force_below = true;
                                 }
                             } else if pr.max.x <= cat_win_x - 20.0 {
-                                if max_x - (pr.max.x + 8.0) >= 150.0 {
-                                    min_x = min_x.max(pr.max.x + 8.0);
-                                } else if pr.min.y - 8.0 >= 62.0 {
-                                    max_y_above = max_y_above.min(pr.min.y - 8.0);
+                                if max_x - (pr.max.x + panel_gap) >= min_side_w {
+                                    min_x = min_x.max(pr.max.x + panel_gap);
+                                } else if pr.min.y - panel_gap >= min_above_h {
+                                    max_y_above = max_y_above.min(pr.min.y - panel_gap);
                                 } else {
                                     force_below = true;
                                 }
-                            } else if pr.min.y - 8.0 >= 62.0 {
-                                max_y_above = max_y_above.min(pr.min.y - 8.0);
+                            } else if pr.min.y - panel_gap >= min_above_h {
+                                max_y_above = max_y_above.min(pr.min.y - panel_gap);
                             } else {
                                 force_below = true;
                             }
                         }
 
-                        let avail_w = (max_x - min_x).max(120.0);
-                        let max_w = avail_w.min(340.0 * b_s).max(120.0_f32.min(avail_w));
-                        let half_lim = (max_w * 0.5).min(avail_w * 0.5 - 2.0).max(0.0);
-                        let anchor_x =
-                            safe_clamp_f32(raw_head_x, min_x + half_lim + 1.0, max_x - half_lim - 1.0);
+                        let avail_w = (max_x - min_x).max(120.0 * b_s);
+                        let max_w = avail_w.min(340.0 * b_s).max((120.0 * b_s).min(avail_w));
+                        let half_lim = (max_w * 0.5).min(avail_w * 0.5 - 2.0 * b_s).max(0.0);
+                        let anchor_x = safe_clamp_f32(
+                            raw_head_x,
+                            min_x + half_lim + 1.0 * b_s,
+                            max_x - half_lim - 1.0 * b_s,
+                        );
 
                         let below = reminder_cat_rect.bottom() + gap;
-                        if (force_below || cat_ear_top_y < 48.0) && stage_h - below >= 68.0 {
+                        if (force_below || cat_ear_top_y < 48.0 * b_s)
+                            && stage_h - below >= 68.0 * b_s
+                        {
                             let top_y = below;
                             let c_r = Rect::from_min_max(
-                                Pos2::new(min_x, (top_y - 2.0).min(stage_h - 66.0)),
-                                Pos2::new(max_x, stage_h - 7.0),
+                                Pos2::new(min_x, (top_y - 2.0 * b_s).min(stage_h - 66.0 * b_s)),
+                                Pos2::new(max_x, stage_h - edge_x),
                             );
                             (
                                 egui::Align2::CENTER_TOP,
@@ -268,10 +311,10 @@ impl StageRenderer {
                                 true,
                             )
                         } else {
-                            let safe_bottom_limit = max_y_above.max(34.0);
+                            let safe_bottom_limit = max_y_above.max(34.0 * b_s);
                             let bubble_bottom_y = safe_bottom_limit;
                             let c_r = Rect::from_min_max(
-                                Pos2::new(min_x, 6.0),
+                                Pos2::new(min_x, edge_y),
                                 Pos2::new(max_x, safe_bottom_limit),
                             );
                             (
@@ -316,7 +359,7 @@ impl StageRenderer {
             } else {
                 (5.0 * b_s).round() as i8
             };
-            let max_inner_w = (max_bubble_w - (pad_x as f32) * 2.0 - 4.0).max(100.0);
+            let max_inner_w = (max_bubble_w - (pad_x as f32) * 2.0 - 4.0 * b_s).max(100.0 * b_s);
 
             // 预测量按钮与文稿尺寸，保证短气泡紧凑贴身、长通知清晰分层且按钮与字形零裁切
             let m_painter = ctx.layer_painter(egui::LayerId::new(
@@ -413,18 +456,18 @@ impl StageRenderer {
             };
             let min_inner_w = (156.0 * b_s).min(max_inner_w);
             let (inner_w, stack_action_row, stacked_sub_rows) = if rich_two_tier {
-                let r1_nat = icon_box + gap_s + tag_pill_w + title_w + gap_s + close_w + 4.0;
+                let r1_nat = icon_box + gap_s + tag_pill_w + title_w + gap_s + close_w + 4.0 * b_s;
                 let r2_single_nat = sub_w
                     + if has_action {
                         actions_total_w + 8.0 * b_s
                     } else {
                         0.0
                     }
-                    + 4.0;
+                    + 4.0 * b_s;
                 if has_action && sub_w + actions_total_w + 8.0 * b_s > max_inner_w {
                     let stacked_nat = r1_nat
-                        .max(sub_w + 4.0)
-                        .max(actions_total_w + 4.0);
+                        .max(sub_w + 4.0 * b_s)
+                        .max(actions_total_w + 4.0 * b_s);
                     let stacked_w = safe_clamp_f32(stacked_nat, min_inner_w, max_inner_w);
                     let measure_sub_h = |max_rows: usize| -> f32 {
                         let mut job = egui::text::LayoutJob::single_section(
@@ -465,9 +508,9 @@ impl StageRenderer {
                     + if btn_w > 0.0 { gap_s + btn_w } else { 0.0 }
                     + gap_s
                     + close_w
-                    + 4.0;
+                    + 4.0 * b_s;
                 (
-                    safe_clamp_f32(nat, 72.0_f32.min(max_inner_w), max_inner_w),
+                    safe_clamp_f32(nat, (72.0 * b_s).min(max_inner_w), max_inner_w),
                     false,
                     1usize,
                 )
@@ -498,6 +541,7 @@ impl StageRenderer {
                         * (1.0 - self.bubble_spring_t),
                 );
 
+            set_active_drawer_scale(ctx, b_s);
             let area_resp = egui::Area::new(Id::new("jinbao_speech_bubble"))
                 .fade_in(false)
                 .order(Order::Foreground)
@@ -506,6 +550,7 @@ impl StageRenderer {
                 .constrain_to(constrain_r)
                 .show(ctx, |ui| {
                     ui.set_max_width(max_bubble_w);
+                    ui.spacing_mut().interact_size *= b_s;
                     ui.spacing_mut().button_padding = Vec2::new(8.0 * b_s, 3.0 * b_s);
                     let bg_painter = ui.painter().clone();
                     let shadow_slot = reserve_card_shadow(&bg_painter);
@@ -892,8 +937,8 @@ impl StageRenderer {
                                 r.center().x,
                             );
                             let tail_fill = vec![
-                                Pos2::new(tail_x - 5.2 * b_s, r.max.y - 1.4),
-                                Pos2::new(tail_x + 5.2 * b_s, r.max.y - 1.4),
+                                Pos2::new(tail_x - 5.2 * b_s, r.max.y - 1.4 * b_s),
+                                Pos2::new(tail_x + 5.2 * b_s, r.max.y - 1.4 * b_s),
                                 Pos2::new(tail_x, r.max.y + 5.2 * b_s),
                             ];
                             ui.painter().add(epaint::Shape::convex_polygon(
@@ -903,7 +948,7 @@ impl StageRenderer {
                             ));
                             ui.painter().line_segment(
                                 [
-                                    Pos2::new(tail_x - 5.0 * b_s, r.max.y - 0.4),
+                                    Pos2::new(tail_x - 5.0 * b_s, r.max.y - 0.4 * b_s),
                                     Pos2::new(tail_x, r.max.y + 5.2 * b_s),
                                 ],
                                 tail_stroke,
@@ -911,7 +956,7 @@ impl StageRenderer {
                             ui.painter().line_segment(
                                 [
                                     Pos2::new(tail_x, r.max.y + 5.2 * b_s),
-                                    Pos2::new(tail_x + 5.0 * b_s, r.max.y - 0.4),
+                                    Pos2::new(tail_x + 5.0 * b_s, r.max.y - 0.4 * b_s),
                                 ],
                                 tail_stroke,
                             );
@@ -924,8 +969,8 @@ impl StageRenderer {
                                 r.center().x,
                             );
                             let tail_fill = vec![
-                                Pos2::new(tail_x - 5.2 * b_s, r.min.y + 1.4),
-                                Pos2::new(tail_x + 5.2 * b_s, r.min.y + 1.4),
+                                Pos2::new(tail_x - 5.2 * b_s, r.min.y + 1.4 * b_s),
+                                Pos2::new(tail_x + 5.2 * b_s, r.min.y + 1.4 * b_s),
                                 Pos2::new(tail_x, r.min.y - 5.2 * b_s),
                             ];
                             ui.painter().add(epaint::Shape::convex_polygon(
@@ -935,7 +980,7 @@ impl StageRenderer {
                             ));
                             ui.painter().line_segment(
                                 [
-                                    Pos2::new(tail_x - 5.0 * b_s, r.min.y + 0.4),
+                                    Pos2::new(tail_x - 5.0 * b_s, r.min.y + 0.4 * b_s),
                                     Pos2::new(tail_x, r.min.y - 5.2 * b_s),
                                 ],
                                 tail_stroke,
@@ -943,7 +988,7 @@ impl StageRenderer {
                             ui.painter().line_segment(
                                 [
                                     Pos2::new(tail_x, r.min.y - 5.2 * b_s),
-                                    Pos2::new(tail_x + 5.0 * b_s, r.min.y + 0.4),
+                                    Pos2::new(tail_x + 5.0 * b_s, r.min.y + 0.4 * b_s),
                                 ],
                                 tail_stroke,
                             );
@@ -956,9 +1001,9 @@ impl StageRenderer {
                                 r.center().y,
                             );
                             let tail_fill = vec![
-                                Pos2::new(r.max.x - 1.4, tail_y - 4.8 * b_s),
+                                Pos2::new(r.max.x - 1.4 * b_s, tail_y - 4.8 * b_s),
                                 Pos2::new(r.max.x + 5.2 * b_s, tail_y),
-                                Pos2::new(r.max.x - 1.4, tail_y + 4.8 * b_s),
+                                Pos2::new(r.max.x - 1.4 * b_s, tail_y + 4.8 * b_s),
                             ];
                             ui.painter().add(epaint::Shape::convex_polygon(
                                 tail_fill,
@@ -967,7 +1012,7 @@ impl StageRenderer {
                             ));
                             ui.painter().line_segment(
                                 [
-                                    Pos2::new(r.max.x - 0.4, tail_y - 4.6 * b_s),
+                                    Pos2::new(r.max.x - 0.4 * b_s, tail_y - 4.6 * b_s),
                                     Pos2::new(r.max.x + 5.2 * b_s, tail_y),
                                 ],
                                 tail_stroke,
@@ -975,7 +1020,7 @@ impl StageRenderer {
                             ui.painter().line_segment(
                                 [
                                     Pos2::new(r.max.x + 5.2 * b_s, tail_y),
-                                    Pos2::new(r.max.x - 0.4, tail_y + 4.6 * b_s),
+                                    Pos2::new(r.max.x - 0.4 * b_s, tail_y + 4.6 * b_s),
                                 ],
                                 tail_stroke,
                             );
@@ -988,9 +1033,9 @@ impl StageRenderer {
                                 r.center().y,
                             );
                             let tail_fill = vec![
-                                Pos2::new(r.min.x + 1.4, tail_y - 4.8 * b_s),
+                                Pos2::new(r.min.x + 1.4 * b_s, tail_y - 4.8 * b_s),
                                 Pos2::new(r.min.x - 5.2 * b_s, tail_y),
-                                Pos2::new(r.min.x + 1.4, tail_y + 4.8 * b_s),
+                                Pos2::new(r.min.x + 1.4 * b_s, tail_y + 4.8 * b_s),
                             ];
                             ui.painter().add(epaint::Shape::convex_polygon(
                                 tail_fill,
@@ -999,7 +1044,7 @@ impl StageRenderer {
                             ));
                             ui.painter().line_segment(
                                 [
-                                    Pos2::new(r.min.x + 0.4, tail_y - 4.6 * b_s),
+                                    Pos2::new(r.min.x + 0.4 * b_s, tail_y - 4.6 * b_s),
                                     Pos2::new(r.min.x - 5.2 * b_s, tail_y),
                                 ],
                                 tail_stroke,
@@ -1007,28 +1052,31 @@ impl StageRenderer {
                             ui.painter().line_segment(
                                 [
                                     Pos2::new(r.min.x - 5.2 * b_s, tail_y),
-                                    Pos2::new(r.min.x + 0.4, tail_y + 4.6 * b_s),
+                                    Pos2::new(r.min.x + 0.4 * b_s, tail_y + 4.6 * b_s),
                                 ],
                                 tail_stroke,
                             );
                         }
                     }
                 });
+            set_active_drawer_scale(ctx, 1.0);
 
             let b_rect = area_resp.response.rect;
             speech_rect = Some(b_rect);
+            let pad_near = 3.0 * b_s;
+            let pad_tail = 6.0 * b_s;
             let hit_rect = match docked {
                 Some(EdgeDock::Right) => Rect::from_min_max(
-                    b_rect.min - Vec2::splat(3.0),
-                    Pos2::new(b_rect.max.x + 6.0, b_rect.max.y + 3.0),
+                    b_rect.min - Vec2::splat(pad_near),
+                    Pos2::new(b_rect.max.x + pad_tail, b_rect.max.y + pad_near),
                 ),
                 Some(EdgeDock::Left) => Rect::from_min_max(
-                    Pos2::new(b_rect.min.x - 6.0, b_rect.min.y - 3.0),
-                    b_rect.max + Vec2::splat(3.0),
+                    Pos2::new(b_rect.min.x - pad_tail, b_rect.min.y - pad_near),
+                    b_rect.max + Vec2::splat(pad_near),
                 ),
                 _ => Rect::from_min_max(
-                    b_rect.min - Vec2::splat(3.0),
-                    Pos2::new(b_rect.max.x + 3.0, b_rect.max.y + 6.0),
+                    b_rect.min - Vec2::splat(pad_near),
+                    Pos2::new(b_rect.max.x + pad_near, b_rect.max.y + pad_tail),
                 ),
             }
             .intersect(area_stage_bounds);
@@ -1119,7 +1167,7 @@ impl StageRenderer {
         let PetReminderStripInput {
             stage_w,
             stage_h,
-            ui_s,
+            stage_scale,
             ppp,
             reminder_cat_rect,
             speech_rect,
@@ -1134,13 +1182,22 @@ impl StageRenderer {
             && !edge_carry_active
         {
             let stage_bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(stage_w, stage_h));
-            let s_strip = ui_s.min(1.18);
+            let s_strip = REMINDER_STRIP_DISPLAY_SCALE / stage_zoom_factor(stage_scale);
             let icon_size = 22.0 * s_strip;
             let icon_gap = 4.0 * s_strip;
-            let scroll_limit = safe_clamp_f32(stage_w - 32.0, 60.0, 148.0);
+            let pad_x = (6.0 * s_strip).round() as i8;
+            let pad_y = (3.0 * s_strip).round() as i8;
+            let scroll_limit = safe_clamp_f32(
+                stage_w - 32.0 * s_strip,
+                60.0 * s_strip,
+                148.0 * s_strip,
+            );
             let content_width = pet_items.len() as f32 * (icon_size + icon_gap) - icon_gap;
-            let size = Vec2::new(content_width.min(scroll_limit) + 12.0, icon_size + 6.0);
-            let safe = stage_bounds.shrink(4.0);
+            let size = Vec2::new(
+                content_width.min(scroll_limit) + f32::from(pad_x) * 2.0,
+                icon_size + f32::from(pad_y) * 2.0,
+            );
+            let safe = stage_bounds.shrink(4.0 * s_strip);
             let pet_rect = reminder_cat_rect;
             let center_x = safe_clamp_f32(
                 pet_rect.center().x,
@@ -1169,7 +1226,7 @@ impl StageRenderer {
             };
             let position = near_pet.into_iter().find(|pos| {
                 let rect = Rect::from_min_size(*pos - Vec2::new(size.x * 0.5, 0.0), size);
-                let (left, top, right, bottom) = rect_to_px(rect.expand(3.0), ppp);
+                let (left, top, right, bottom) = rect_to_px(rect.expand(3.0 * s_strip), ppp);
                 safe.contains_rect(rect)
                     && ui_rects_px.iter().all(|&(l, t, r, b)| {
                         right <= l || left >= r || bottom <= t || top >= b
@@ -1184,13 +1241,14 @@ impl StageRenderer {
                     .constrain_to(safe)
                     .fade_in(false)
                     .show(ctx, |ui| {
+                        ui.spacing_mut().interact_size *= s_strip;
                         let bg_p = ui.painter().clone();
                         let surf_slot = bg_p.add(egui::Shape::Noop);
                         let inner = egui::Frame::NONE
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE)
                             .corner_radius(size.y * 0.5)
-                            .inner_margin(egui::Margin::symmetric(6, 3))
+                            .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.x = icon_gap;
                                 egui::ScrollArea::horizontal()
@@ -1213,7 +1271,7 @@ impl StageRenderer {
                                                 if response.hovered() {
                                                     ui.painter().rect_filled(
                                                         rect,
-                                                        6.0,
+                                                        6.0 * s_strip,
                                                         skin.hover_fill,
                                                     );
                                                 }

@@ -437,9 +437,16 @@ impl PawPanelState {
 
         let ime_active = ctx.viewport(|v| v.ime_owns_keys || v.ime_composing);
         if !self.open && self.notice_popover_open && !bag.items.is_empty() && self.last_paw_rect.is_some() {
+            let stage_zoom = if cfg!(windows) && input.settings.stage_scale.is_finite() {
+                input.settings.stage_scale.max(0.25)
+            } else {
+                1.0
+            };
+            // 锁定为 50% 缩放参考物理尺寸（1.18 * 0.50 = 0.59），随桌宠缩放不变化
+            let popover_s = 0.59 / stage_zoom;
             self.last_popover_rect = self.render_collapsed_notice_popover(
                 ctx, stage_bounds, paw_rect, &bag, input.settings.paw_default_tab,
-                input.ui_s.min(1.18), &mut close_now, &mut out,
+                popover_s, &mut close_now, &mut out,
             );
             if let Some(rect) = self.last_popover_rect {
                 out.interactive_rects.push(rect);
