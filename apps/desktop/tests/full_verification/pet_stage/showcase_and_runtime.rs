@@ -606,7 +606,10 @@ fn installed_petpacks_refresh_and_only_the_latest_load_can_switch_the_cat() {
     switch(&mut app, installed_dir.clone());
     wait_until(&mut app, &|app, _| app.settings.active_petpack_dir == installed_dir);
     assert_eq!(app.settings.profile.name, manifest.profile.name);
-    assert_eq!(app.active_assets.keys_dir, keys_dir);
+    assert_eq!(
+        std::fs::canonicalize(&app.active_assets.keys_dir).unwrap(),
+        std::fs::canonicalize(&keys_dir).unwrap()
+    );
     assert_eq!(Settings::load().active_petpack_dir, installed_dir);
 
     switch(&mut app, String::new());

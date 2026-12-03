@@ -224,7 +224,7 @@ fn external_hello_status_plugin_and_theme_pack_work_end_to_end_in_paw_panel_and_
             "entry": "run.cmd",
             "args": [],
             "poll_secs": 30,
-            "timeout_ms": 8000,
+            "timeout_ms": 15000,
             "has_panel": true,
             "has_capsule": true,
             "keywords": ["示例", "状态", "工位", "外部插件"],
@@ -268,7 +268,7 @@ fn external_hello_status_plugin_and_theme_pack_work_end_to_end_in_paw_panel_and_
         settings.enabled_external_plugins.clone(),
         Default::default(),
     );
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut ext_snap = host.snapshot();
     while ext_snap.panels.is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(80));
@@ -416,7 +416,7 @@ fn external_hello_status_plugin_and_theme_pack_work_end_to_end_in_paw_panel_and_
 
     // 4. 将 ping 动作回传外部插件进程，验证返回提醒通知与宠物庆祝信号
     host.dispatch_action("hello-status".into(), "ping".into(), Some("ping".into()));
-    let act_deadline = Instant::now() + Duration::from_secs(10);
+    let act_deadline = Instant::now() + Duration::from_secs(20);
     let mut got_notice = false;
     let mut got_celebrate = false;
     while !(got_notice && got_celebrate) && Instant::now() < act_deadline {

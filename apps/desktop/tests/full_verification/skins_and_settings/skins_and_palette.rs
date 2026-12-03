@@ -789,10 +789,11 @@ fn classic_black_fluid_cloud_and_all_pages_world_class_verification() {
     let vpages = build_visual_pages(&PawTab::ALL, None, PawTab::Music);
     assert_eq!(vpages.len(), PawTab::ALL.len());
 
-    let now = chrono::Local
+    let now = chrono_tz::Asia::Shanghai
         .with_ymd_and_hms(2026, 11, 24, 12, 52, 0)
         .single()
-        .unwrap();
+        .unwrap()
+        .with_timezone(&chrono::Local);
     let placement = resolve_top_paw_canvas(
         0.5,
         None,
