@@ -16,6 +16,28 @@ use crate::ui::theme::{
 use eframe::egui::{self, Stroke, Vec2};
 
 impl SettingsBookUi {
+    fn offer_main_display(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        if settings.paw_anchor_mode.is_docked() && self.saved_monitor_available == Some(false) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("已暂时移到主屏。常用显示器可用时会自动恢复。")
+                        .color(pal.muted),
+                );
+                if themed_chip_button(ui, "改用主屏", false, pal).clicked() {
+                    settings.paw_top_monitor = None;
+                    settings.paw_top_display_id = None;
+                    flags.settings_changed = true;
+                }
+            });
+        }
+    }
+
     pub(super) fn body_paw_position(
         &mut self,
         ui: &mut egui::Ui,
@@ -25,17 +47,7 @@ impl SettingsBookUi {
     ) {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            if settings.paw_anchor_mode.is_docked() && self.saved_monitor_available == Some(false) {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(
-                            "原来的显示器暂未连接，百宝袋暂时显示在主屏。重新连接后会尝试恢复。",
-                        )
-                        .color(pal.muted),
-                    )
-                    .wrap(),
-                );
-            }
+            self.offer_main_display(ui, pal, settings, flags);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 if settings.paw_anchor_mode != PawAnchorMode::BesideCat
@@ -170,17 +182,7 @@ impl SettingsBookUi {
         flags: &mut SettingsSyncFlags,
     ) {
         settings_card(ui, pal, "位置与展开", None, |ui| {
-            if settings.paw_anchor_mode.is_docked() && self.saved_monitor_available == Some(false) {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(
-                            "原来的显示器暂未连接，百宝袋暂时显示在主屏。重新连接后会尝试恢复。",
-                        )
-                        .color(pal.muted),
-                    )
-                    .wrap(),
-                );
-            }
+            self.offer_main_display(ui, pal, settings, flags);
             setting_control_row(
                 ui,
                 "当前位置",

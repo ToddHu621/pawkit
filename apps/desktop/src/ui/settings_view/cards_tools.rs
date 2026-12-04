@@ -9,13 +9,13 @@ use crate::assist::safe_clipboard::SafeClipboardService;
 use crate::assist::shelf_metadata::{self, ShelfFileInfo};
 use crate::assist::stock_watch::{SecurityId, DEFAULT_INDICES};
 use crate::assist::{open_file_or_reveal, spawn_pick_folder, spawn_pick_single_file};
-use crate::config::{DailyState, PawTab, Settings, TodoEdit, TodoItem, TodoPreset};
+use crate::config::{DailyState, PawTab, Settings, TodoEdit, TodoItem};
 use crate::ui::stage_view::StageCommand;
 use crate::ui::theme::{
     animated_switch, number_stepper, number_stepper_with_decimals, settings_primary_button, sfont,
     sfont_w, status_pill, themed_chip_button, SettingsPalette, TypeRole, Weight,
 };
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Timelike};
 use eframe::egui::{self, Id, Key, Stroke, StrokeKind, Vec2};
 
 impl SettingsBookUi {
@@ -264,9 +264,24 @@ impl SettingsBookUi {
         daily: &mut DailyState,
         flags: &mut SettingsSyncFlags,
     ) {
+        let today_date = now.date_naive();
         let today_str = now.format("%Y-%m-%d").to_string();
-        let done_cnt = daily.todos.iter().filter(|t| t.is_done(&today_str)).count();
-        let badge = format!("已完成 {done_cnt}/{}", daily.todos.len());
+        let today_total = daily
+            .todos
+            .iter()
+            .filter(|t| t.scheduled_on(today_date))
+            .count();
+        let today_done = daily
+            .todos
+            .iter()
+            .filter(|t| t.scheduled_on(today_date) && t.is_done(&today_str))
+            .count();
+        let other_cnt = daily.todos.len().saturating_sub(today_total);
+        let badge = if other_cnt > 0 {
+            format!("今日 {today_done}/{today_total} · 其他日期 {other_cnt}")
+        } else {
+            format!("已完成 {today_done}/{today_total}")
+        };
         let mut open_in_bag = false;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -278,7 +293,7 @@ impl SettingsBookUi {
                     }
                 });
             });
-            self.render_todos_inner(ui, pal, &today_str, daily);
+            self.render_todos_inner(ui, pal, now, &today_str, daily);
         });
         if open_in_bag {
             flags
@@ -291,9 +306,12 @@ impl SettingsBookUi {
         &mut self,
         ui: &mut egui::Ui,
         pal: &SettingsPalette,
+        now: DateTime<Local>,
         today_str: &str,
         daily: &mut DailyState,
     ) {
+        let today_date = now.date_naive();
+        let now_minutes = (now.hour() * 60 + now.minute()) as u16;
         let sched_id = Id::new("peeko_settings_todo_schedule_state");
         let mut sched = ui
             .ctx()
@@ -304,101 +322,52 @@ impl SettingsBookUi {
         let ime_busy = ui.ctx().viewport(|v| v.ime_owns_keys || v.ime_composing);
         let mut submit_new_todo = false;
         let mut title_input_id = None;
-
-        ui.horizontal(|ui| {
-            let input_w = (ui.available_width() - 82.0).max(140.0);
-            let resp = ui.add_sized(
-                [input_w, 27.0],
-                egui::TextEdit::singleline(&mut self.new_todo_text)
-                    .hint_text("输入待办，按回车添加"),
-            );
-            title_input_id = Some(resp.id);
-            let enter_pressed = !ime_busy
-                && (resp.lost_focus() || resp.has_focus())
-                && ui.input(|i| i.key_pressed(Key::Enter));
-            if settings_primary_button(ui, "+ 添加", None, pal).clicked() || enter_pressed {
-                submit_new_todo = true;
-            }
-        });
-
-        render_todo_repeat_chips(ui, &mut self.new_todo_mask, 5.0, true, pal);
-
         let mut new_time_id = None;
         let mut time_enter_on_empty_title = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            ui.label(
-                egui::RichText::new("定时提醒")
-                    .font(sfont(TypeRole::Footnote))
-                    .color(pal.muted),
-            );
-            let had_valid = normalize_settings_hhmm(&sched.new_remind_time).is_some();
-            let time_resp = ui.add_sized(
-                [64.0, 24.0],
-                egui::TextEdit::singleline(&mut sched.new_remind_time)
-                    .font(sfont(TypeRole::Code))
-                    .hint_text("HH:MM"),
-            );
-            new_time_id = Some(time_resp.id);
-            let new_time_invalid = is_invalid_settings_hhmm(&sched.new_remind_time);
-            if new_time_invalid {
-                ui.painter().rect_stroke(
-                    time_resp.rect,
-                    5.0,
-                    Stroke::new(1.2_f32, pal.coral),
-                    StrokeKind::Inside,
+
+        egui::Frame::NONE
+            .fill(pal.subtle_bg)
+            .corner_radius(10.0)
+            .stroke(Stroke::new(0.8_f32, pal.row_divider))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    let input_w = (ui.available_width() - 82.0).max(140.0);
+                    let resp = ui.add_sized(
+                        [input_w, 27.0],
+                        egui::TextEdit::singleline(&mut self.new_todo_text)
+                            .hint_text("输入待办，按回车添加"),
+                    );
+                    title_input_id = Some(resp.id);
+                    let enter_pressed = !ime_busy
+                        && (resp.lost_focus() || resp.has_focus())
+                        && ui.input(|i| i.key_pressed(Key::Enter));
+                    if settings_primary_button(ui, "+ 添加", None, pal).clicked() || enter_pressed {
+                        submit_new_todo = true;
+                    }
+                });
+
+                let (tid, time_enter) = render_todo_time_controls(
+                    ui,
+                    &mut sched.new_remind_time,
+                    &mut sched.new_nag,
+                    now_minutes,
+                    ime_busy,
+                    pal,
                 );
-            }
-            if time_resp.changed()
-                && !had_valid
-                && normalize_settings_hhmm(&sched.new_remind_time).is_some()
-            {
-                sched.new_nag = true;
-            }
-            let time_enter = !ime_busy
-                && (time_resp.lost_focus() || time_resp.has_focus())
-                && ui.input(|i| i.key_pressed(Key::Enter));
-            if time_enter {
-                if !self.new_todo_text.trim().is_empty() || new_time_invalid {
-                    submit_new_todo = true;
-                } else {
-                    time_enter_on_empty_title = true;
+                new_time_id = Some(tid);
+                if time_enter {
+                    let invalid = is_invalid_settings_hhmm(&sched.new_remind_time);
+                    if !self.new_todo_text.trim().is_empty() || invalid {
+                        submit_new_todo = true;
+                    } else {
+                        time_enter_on_empty_title = true;
+                    }
                 }
-            }
-            if themed_chip_button(ui, "持续催办", sched.new_nag, pal)
-                .on_hover_text("到点未完成时持续提醒直到勾选完成")
-                .clicked()
-            {
-                sched.new_nag = !sched.new_nag;
-                if sched.new_nag && normalize_settings_hhmm(&sched.new_remind_time).is_none() {
-                    sched.new_remind_time = "09:00".to_owned();
-                }
-            }
-            if (!sched.new_remind_time.trim().is_empty() || sched.new_nag)
-                && themed_chip_button(ui, "清除", false, pal).clicked()
-            {
-                sched.new_remind_time.clear();
-                sched.new_nag = false;
-            }
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("快捷模板")
-                    .font(sfont(TypeRole::Footnote))
-                    .color(pal.muted),
-            );
-            if themed_chip_button(ui, "+ 上下班打卡", false, pal)
-                .on_hover_text("工作日按上下班时间持续催办打卡")
-                .clicked()
-            {
-                apply_settings_todo_preset(ui.ctx(), daily, TodoPreset::WorkClockInOut);
-            }
-            if themed_chip_button(ui, "+ 周五交周报", false, pal)
-                .on_hover_text("每周五 16:30 持续催办提交周报")
-                .clicked()
-            {
-                apply_settings_todo_preset(ui.ctx(), daily, TodoPreset::FridayWeeklyReport);
-            }
-        });
+
+                render_todo_repeat_chips(ui, &mut self.new_todo_mask, 5.0, true, pal);
+            });
 
         if time_enter_on_empty_title {
             if let Some(id) = title_input_id {
@@ -413,12 +382,10 @@ impl SettingsBookUi {
             } else if !trimmed.is_empty() {
                 let rt = normalize_settings_hhmm(&sched.new_remind_time);
                 let nag = rt.is_some() && sched.new_nag;
-                daily.add_todo_item(TodoItem::new_scheduled(
-                    trimmed.to_owned(),
-                    self.new_todo_mask,
-                    rt,
-                    nag,
-                ));
+                daily.add_todo_item(
+                    TodoItem::new_scheduled(trimmed.to_owned(), self.new_todo_mask, rt, nag)
+                        .with_today_past_guard(today_str, now_minutes),
+                );
                 self.new_todo_text.clear();
                 sched.new_remind_time.clear();
                 sched.new_nag = false;
@@ -432,7 +399,8 @@ impl SettingsBookUi {
             let mut edits = Vec::new();
             let mut clear_done = false;
             for (idx, item) in daily.todos.iter().enumerate() {
-                let done = item.is_done(today_str);
+                let scheduled_today = item.scheduled_on(today_date);
+                let done = scheduled_today && item.is_done(today_str);
                 let is_editing = self.todo_editing_idx == Some(idx);
                 egui::Frame::NONE
                     .fill(pal.subtle_bg)
@@ -467,67 +435,20 @@ impl SettingsBookUi {
                                     cancel_requested = true;
                                 }
                             });
+                            ui.add_space(5.0);
+                            let (edit_time_id, time_enter) = render_todo_time_controls(
+                                ui,
+                                &mut sched.edit_remind_time,
+                                &mut sched.edit_nag,
+                                now_minutes,
+                                ime_busy,
+                                pal,
+                            );
+                            if time_enter {
+                                save_requested = true;
+                            }
                             ui.add_space(4.0);
-                            render_todo_repeat_chips(ui, &mut self.todo_edit_mask, 4.0, false, pal);
-                            ui.add_space(4.0);
-                            let mut edit_time_id = None;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                ui.label(
-                                    egui::RichText::new("提醒时刻")
-                                        .font(sfont(TypeRole::Footnote))
-                                        .color(pal.muted),
-                                );
-                                let had_valid =
-                                    normalize_settings_hhmm(&sched.edit_remind_time).is_some();
-                                let tr = ui.add_sized(
-                                    [64.0, 23.0],
-                                    egui::TextEdit::singleline(&mut sched.edit_remind_time)
-                                        .font(sfont(TypeRole::Code))
-                                        .hint_text("HH:MM"),
-                                );
-                                edit_time_id = Some(tr.id);
-                                let edit_time_invalid =
-                                    is_invalid_settings_hhmm(&sched.edit_remind_time);
-                                if edit_time_invalid {
-                                    ui.painter().rect_stroke(
-                                        tr.rect,
-                                        5.0,
-                                        Stroke::new(1.2_f32, pal.coral),
-                                        StrokeKind::Inside,
-                                    );
-                                }
-                                if tr.changed()
-                                    && !had_valid
-                                    && normalize_settings_hhmm(&sched.edit_remind_time).is_some()
-                                {
-                                    sched.edit_nag = true;
-                                }
-                                let time_enter = !ime_busy
-                                    && (tr.lost_focus() || tr.has_focus())
-                                    && ui.input(|i| i.key_pressed(Key::Enter));
-                                if time_enter {
-                                    save_requested = true;
-                                }
-                                if themed_chip_button(ui, "持续催办", sched.edit_nag, pal)
-                                    .on_hover_text("到点未完成持续催办")
-                                    .clicked()
-                                {
-                                    sched.edit_nag = !sched.edit_nag;
-                                    if sched.edit_nag
-                                        && normalize_settings_hhmm(&sched.edit_remind_time)
-                                            .is_none()
-                                    {
-                                        sched.edit_remind_time = "09:00".to_owned();
-                                    }
-                                }
-                                if (!sched.edit_remind_time.trim().is_empty() || sched.edit_nag)
-                                    && themed_chip_button(ui, "清除时间", false, pal).clicked()
-                                {
-                                    sched.edit_remind_time.clear();
-                                    sched.edit_nag = false;
-                                }
-                            });
+                            render_todo_repeat_chips(ui, &mut self.todo_edit_mask, 4.0, true, pal);
 
                             if cancel_requested {
                                 self.todo_editing_idx = None;
@@ -535,9 +456,7 @@ impl SettingsBookUi {
                                 sched.edit_todo_id = None;
                             } else if save_requested {
                                 if is_invalid_settings_hhmm(&sched.edit_remind_time) {
-                                    if let Some(id) = edit_time_id {
-                                        ui.ctx().memory_mut(|m| m.request_focus(id));
-                                    }
+                                    ui.ctx().memory_mut(|m| m.request_focus(edit_time_id));
                                 } else if !self.todo_edit_text.trim().is_empty()
                                     && daily
                                         .todos
@@ -561,18 +480,24 @@ impl SettingsBookUi {
                         } else {
                             ui.horizontal(|ui| {
                                 let mut flag = done;
-                                if animated_switch(
-                                    ui,
-                                    ("todo_done_sw", idx, &item.text),
-                                    &mut flag,
-                                    pal.sage,
-                                    pal,
-                                ) {
-                                    edits.push(TodoEdit::Toggle(idx));
-                                }
+                                ui.add_enabled_ui(scheduled_today, |ui| {
+                                    if animated_switch(
+                                        ui,
+                                        ("todo_done_sw", idx, &item.text),
+                                        &mut flag,
+                                        pal.sage,
+                                        pal,
+                                    ) {
+                                        edits.push(TodoEdit::Toggle(idx));
+                                    }
+                                });
                                 let mut txt = egui::RichText::new(&item.text)
                                     .font(sfont(TypeRole::Body))
-                                    .color(if done { pal.muted } else { pal.text });
+                                    .color(if done || !scheduled_today {
+                                        pal.muted
+                                    } else {
+                                        pal.text
+                                    });
                                 if done {
                                     txt = txt.strikethrough();
                                 }
@@ -592,19 +517,26 @@ impl SettingsBookUi {
                                                 item.normalized_remind_time().unwrap_or_default();
                                             sched.edit_nag = item.nag_until_done;
                                         }
-                                        let (text, background) = if item.is_repeating() {
+                                        let (text, background) = if !scheduled_today {
+                                            (pal.muted, pal.control_bg)
+                                        } else if item.is_repeating() {
                                             (pal.sage, pal.sage_soft)
                                         } else {
                                             (pal.muted, pal.control_bg)
                                         };
-                                        status_pill(ui, &item.schedule_label(), text, background);
+                                        let sched_pill = if scheduled_today {
+                                            item.schedule_label()
+                                        } else {
+                                            format!("{} · 非今日", item.schedule_label())
+                                        };
+                                        status_pill(ui, &sched_pill, text, background);
                                         if let Some(rt) = item.normalized_remind_time() {
                                             let lbl = if item.nag_until_done {
-                                                format!("{rt} · 催办")
+                                                format!("{rt} · 每15分催")
                                             } else {
                                                 rt
                                             };
-                                            let (t_fg, t_bg) = if done {
+                                            let (t_fg, t_bg) = if done || !scheduled_today {
                                                 (pal.muted, pal.control_bg)
                                             } else if item.nag_until_done {
                                                 (pal.coral, pal.coral_soft)
@@ -647,7 +579,7 @@ impl SettingsBookUi {
                 edits.push(TodoEdit::Remove(i));
             }
             if !edits.is_empty() {
-                daily.edit_todos(today_str, edits);
+                daily.edit_todos_at(today_str, Some(now_minutes), edits);
             }
             if clear_done {
                 daily
@@ -672,9 +604,19 @@ impl SettingsBookUi {
         daily: &mut DailyState,
         flags: &mut SettingsSyncFlags,
     ) {
+        let today_date = now.date_naive();
         let today_str = now.format("%Y-%m-%d").to_string();
-        let done_cnt = daily.todos.iter().filter(|t| t.is_done(&today_str)).count();
-        let badge = format!("已完成 {done_cnt}/{}", daily.todos.len());
+        let today_total = daily
+            .todos
+            .iter()
+            .filter(|t| t.scheduled_on(today_date))
+            .count();
+        let today_done = daily
+            .todos
+            .iter()
+            .filter(|t| t.scheduled_on(today_date) && t.is_done(&today_str))
+            .count();
+        let badge = format!("已完成 {today_done}/{today_total}");
 
         let mut open_in_bag = false;
         settings_card_with_action(
@@ -684,7 +626,7 @@ impl SettingsBookUi {
             Some((&badge, pal.caramel, pal.caramel_soft)),
             Some(("在百宝袋中打开 ›", &mut open_in_bag)),
             |ui| {
-                self.render_todos_inner(ui, pal, &today_str, daily);
+                self.render_todos_inner(ui, pal, now, &today_str, daily);
             },
         );
         if open_in_bag {
@@ -1132,29 +1074,71 @@ fn is_invalid_settings_hhmm(raw: &str) -> bool {
     !raw.trim().is_empty() && normalize_settings_hhmm(raw).is_none()
 }
 
-fn read_persisted_offwork_time_readonly() -> Option<String> {
-    let bytes = std::fs::read(Settings::path()).ok()?;
-    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    val.get("offwork_time")
-        .and_then(|v| v.as_str())
-        .and_then(normalize_settings_hhmm)
+fn format_settings_plus_minutes(now_minutes: u16, add: u16) -> String {
+    let total = (now_minutes as u32 + add as u32) % (24 * 60);
+    format!("{:02}:{:02}", total / 60, total % 60)
 }
 
-fn apply_settings_todo_preset(ctx: &egui::Context, daily: &mut DailyState, preset: TodoPreset) {
-    if preset == TodoPreset::FridayWeeklyReport {
-        let _ = daily.apply_workplace_todo_preset(preset, "09:00", "18:00");
-        return;
-    }
-    let store = crate::assist::toolbox_data::ToolboxStore::load();
-    let work_start = normalize_settings_hhmm(&store.salary.start_time)
-        .unwrap_or_else(|| "09:00".to_owned());
-    let offwork_time = ctx
-        .data(|d| d.get_temp::<String>(Id::new("peeko_live_offwork_time")))
-        .and_then(|s| normalize_settings_hhmm(&s))
-        .or_else(read_persisted_offwork_time_readonly)
-        .or_else(|| normalize_settings_hhmm(&store.salary.end_time))
-        .unwrap_or_else(|| "18:00".to_owned());
-    let _ = daily.apply_workplace_todo_preset(preset, &work_start, &offwork_time);
+fn render_todo_time_controls(
+    ui: &mut egui::Ui,
+    remind_time: &mut String,
+    nag: &mut bool,
+    now_minutes: u16,
+    ime_busy: bool,
+    pal: &SettingsPalette,
+) -> (Id, bool) {
+    let mut time_id = Id::NULL;
+    let mut time_enter = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+        ui.label(
+            egui::RichText::new("定时提醒")
+                .font(sfont(TypeRole::Footnote))
+                .color(pal.muted),
+        );
+        let time_resp = ui.add_sized(
+            [62.0, 23.0],
+            egui::TextEdit::singleline(remind_time)
+                .font(sfont(TypeRole::Code))
+                .hint_text("HH:MM"),
+        );
+        time_id = time_resp.id;
+        if is_invalid_settings_hhmm(remind_time) {
+            ui.painter().rect_stroke(
+                time_resp.rect,
+                5.0,
+                Stroke::new(1.2_f32, pal.coral),
+                StrokeKind::Inside,
+            );
+        }
+        time_enter = !ime_busy
+            && (time_resp.lost_focus() || time_resp.has_focus())
+            && ui.input(|i| i.key_pressed(Key::Enter));
+
+        let normalized = normalize_settings_hhmm(remind_time);
+        for preset in ["09:00", "12:00", "16:30", "18:00"] {
+            if themed_chip_button(ui, preset, normalized.as_deref() == Some(preset), pal).clicked()
+            {
+                *remind_time = preset.to_owned();
+            }
+        }
+        if themed_chip_button(ui, "每15分催办", *nag, pal)
+            .on_hover_text("未完成时每 15 分钟再提醒一次；关闭则到点仅提醒一次")
+            .clicked()
+        {
+            *nag = !*nag;
+            if *nag && normalize_settings_hhmm(remind_time).is_none() {
+                *remind_time = format_settings_plus_minutes(now_minutes, 30);
+            }
+        }
+        if (!remind_time.trim().is_empty() || *nag)
+            && themed_chip_button(ui, "清除", false, pal).clicked()
+        {
+            remind_time.clear();
+            *nag = false;
+        }
+    });
+    (time_id, time_enter)
 }
 
 fn render_todo_repeat_chips(
@@ -1168,12 +1152,12 @@ fn render_todo_repeat_chips(
         ui.spacing_mut().item_spacing.x = spacing_x;
         if show_label {
             ui.label(
-                egui::RichText::new("重复时间")
+                egui::RichText::new("重复周期")
                     .font(sfont(TypeRole::Footnote))
                     .color(pal.muted),
             );
         }
-        for (lbl, preset) in [("单次", 0u8), ("工作日", 0b0001_1111u8), ("每天", 0b0111_1111)] {
+        for (lbl, preset) in [("单次", 0u8), ("每天", 0b0111_1111u8), ("工作日", 0b0001_1111u8)] {
             if themed_chip_button(ui, lbl, *mask == preset, pal).clicked() {
                 *mask = preset;
             }
@@ -1266,8 +1250,11 @@ mod tests {
         repeating_done.done_on = Some(today.into());
         let item_mid = TodoItem::new_scheduled("下午评审".into(), 0, Some("15:00".into()), true);
         let mid_id = item_mid.id.clone();
+        // 周一重复项在周五（2026-11-27）应标为「非今日」
+        let monday_only = TodoItem::new_scheduled("周一例会".into(), 0b0000_0001, Some("10:00".into()), false);
         daily.todos.push(repeating_done);
         daily.todos.push(item_mid);
+        daily.todos.push(monday_only);
 
         let run_todos = |book: &mut SettingsBookUi,
                          daily: &mut DailyState,
@@ -1292,11 +1279,19 @@ mod tests {
             texts
         };
 
-        // 1. 仅有已完成重复项时，不应展示「清除已完成单次项」
+        // 1. 仅有已完成重复项时，不应展示「清除已完成单次项」，不应再展示硬编码「快捷模板」，且应明确标识非今日项
         let initial_texts = run_todos(&mut book, &mut daily, vec![]);
         assert!(
             !initial_texts.iter().any(|(t, _)| t == "清除已完成单次项"),
             "仅重复待办完成时不应出现『清除已完成单次项』"
+        );
+        assert!(
+            !initial_texts.iter().any(|(t, _)| t.contains("快捷模板")),
+            "设置页待办不应再展示硬编码快捷模板"
+        );
+        assert!(
+            initial_texts.iter().any(|(t, _)| t.contains("非今日")),
+            "非今日重复待办应明确标注『非今日』: {initial_texts:?}"
         );
 
         // 2. 进入第 1 行（下午评审）编辑态，此时删除第 0 行（上班打卡），编辑态必须按 ID 自动重定位到索引 0

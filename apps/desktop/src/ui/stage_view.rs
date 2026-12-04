@@ -1392,9 +1392,7 @@ impl StageRenderer {
         let in_interactive_card = cursor_in_window.is_some_and(|cpos| {
             let px = (cpos.x * ppp).round() as i32;
             let py = (cpos.y * ppp).round() as i32;
-            office_scene.zip(office_head).is_some_and(|(desk, head)| {
-                self.office_desk.desk_blocks_point(desk, head, stage, cpos)
-            }) || ui_rects_px
+            ui_rects_px
                 .iter()
                 .any(|&(l, t, r, b)| px >= l && px < r && py >= t && py < b)
         });
@@ -1403,8 +1401,7 @@ impl StageRenderer {
             self.drag_press_origin = cursor_in_window.filter(|point| {
                 office_scene.zip(office_head).is_none_or(|(desk, head)| {
                     self.office_desk
-                        .hit_cat_stage_point(desk, head, stage, *point)
-                        .is_some()
+                        .contains_pet_or_desk(desk, head, stage, *point)
                 })
             });
         }
@@ -1471,11 +1468,21 @@ impl StageRenderer {
             .filter(|p| {
                 let x = (p.x * ppp).floor() as i32;
                 let y = (p.y * ppp).floor() as i32;
+                let over_zoom_target = match office_scene.zip(office_head) {
+                    Some((desk, head)) => {
+                        !hit_snapshot.contains_ui_px(x, y)
+                            && (hit_snapshot.contains_cat_px(x, y, 0)
+                                || self.office_desk.contains_pet_or_desk(desk, head, stage, *p))
+                    }
+                    None => {
+                        hit_snapshot.contains_cat_px(x, y, 0)
+                            && !hit_snapshot.contains_ui_or_prop_px(x, y)
+                    }
+                };
                 !self.dragging_window
                     && edge_carry.is_none()
                     && !editing_text
-                    && hit_snapshot.contains_cat_px(x, y, 0)
-                    && !hit_snapshot.contains_ui_or_prop_px(x, y)
+                    && over_zoom_target
                     && !ctx.input(|input| input.pointer.any_down())
             });
         if let Some(cursor) = wheel_cursor {

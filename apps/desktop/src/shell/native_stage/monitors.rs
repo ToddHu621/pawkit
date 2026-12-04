@@ -6,19 +6,23 @@ use std::sync::{
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    MONITORINFOF_PRIMARY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
+    EDD_GET_DEVICE_INTERFACE_NAME, MONITORINFOF_PRIMARY, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_SETTINGCHANGE,
 };
 
+#[cfg(windows)]
+use windows::core::PCWSTR;
 #[cfg(windows)]
 use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW,
+    DISPLAY_DEVICE_ACTIVE, HDC, HMONITOR, MONITORINFOEXW,
 };
 #[cfg(windows)]
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
-/// 显示器工作区与 DPI 信息（按主屏优先、坐标排序，保证索引稳定）。
+/// 显示器工作区与 DPI 信息。索引仅在当前显示布局内有效。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonitorWorkArea {
     pub index: usize,
@@ -56,41 +60,95 @@ impl MonitorWorkArea {
 
 static MONITOR_LAYOUT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+type Display = (MonitorWorkArea, Option<String>);
+
+const PRIMARY_FALLBACK: MonitorWorkArea = MonitorWorkArea {
+    index: 0,
+    work_area: (0, 0, 1920, 1040),
+    scale_factor_x100: 100,
+    primary: true,
+};
+
 pub(crate) struct MonitorWorkAreaCache {
     generation: u64,
     areas: Arc<[MonitorWorkArea]>,
+    display_ids: Vec<Option<String>>,
 }
 
 impl MonitorWorkAreaCache {
     pub(crate) fn new() -> Self {
+        Self::from_displays(
+            MONITOR_LAYOUT_GENERATION.load(AtomicOrdering::Relaxed),
+            enumerate_displays(),
+        )
+    }
+
+    fn from_displays(generation: u64, displays: Vec<Display>) -> Self {
+        let (mut areas, display_ids): (Vec<_>, Vec<_>) = displays.into_iter().unzip();
+        if areas.is_empty() {
+            areas.push(PRIMARY_FALLBACK);
+        }
         Self {
-            generation: MONITOR_LAYOUT_GENERATION.load(AtomicOrdering::Relaxed),
-            areas: enumerate_monitor_work_areas().into(),
+            generation,
+            areas: areas.into(),
+            display_ids,
         }
     }
 
     pub(crate) fn refresh(&mut self) -> bool {
         self.refresh_for_generation(
             MONITOR_LAYOUT_GENERATION.load(AtomicOrdering::Relaxed),
-            enumerate_monitor_work_areas,
+            enumerate_displays,
         )
     }
 
     fn refresh_for_generation(
         &mut self,
         generation: u64,
-        enumerate: impl FnOnce() -> Vec<MonitorWorkArea>,
+        enumerate: impl FnOnce() -> Vec<Display>,
     ) -> bool {
         if self.generation == generation {
             return false;
         }
         self.generation = generation;
-        let areas = enumerate();
-        if self.areas.as_ref() == areas.as_slice() {
+        let displays = enumerate();
+        // A display switch can briefly yield no monitor info. Keep the last usable layout.
+        if displays.is_empty() {
+            return false;
+        }
+        let (areas, display_ids): (Vec<_>, Vec<_>) = displays.into_iter().unzip();
+        if self.areas.as_ref() == areas.as_slice() && self.display_ids == display_ids {
             return false;
         }
         self.areas = areas.into();
+        self.display_ids = display_ids;
         true
+    }
+
+    pub(crate) fn display_id(&self, index: usize) -> Option<&str> {
+        self.display_ids.get(index).and_then(Option::as_deref)
+    }
+
+    /// The index is used for placement and the status is used by Settings.
+    pub(crate) fn saved_display(
+        &self,
+        saved_index: Option<usize>,
+        saved_id: Option<&str>,
+    ) -> (Option<usize>, Option<bool>) {
+        if self.display_ids.is_empty() {
+            return (None, None);
+        }
+        if let Some(id) = saved_id {
+            let index = self.display_ids.iter().position(|device| {
+                device
+                    .as_deref()
+                    .is_some_and(|device| device.eq_ignore_ascii_case(id))
+            });
+            let known = index.is_some() || self.display_ids.iter().all(Option::is_some);
+            return (index, known.then_some(index.is_some()));
+        }
+        let index = saved_index.filter(|&index| index < self.areas.len());
+        (index, saved_index.map(|_| index.is_some()))
     }
 
     pub(crate) fn pet_drag_monitor(
@@ -112,33 +170,65 @@ impl MonitorWorkAreaCache {
 }
 
 #[cfg(windows)]
-pub(super) fn note_monitor_layout_message(msg: u32) {
+pub(super) fn note_monitor_layout_message(msg: u32) -> bool {
     // WM_SETTINGCHANGE also covers taskbar/work-area changes with identical resolution.
-    if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE) {
+    let changed = matches!(
+        msg,
+        WM_DEVICECHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE
+    );
+    if changed {
         MONITOR_LAYOUT_GENERATION.fetch_add(1, AtomicOrdering::Relaxed);
     }
+    changed
 }
 
 #[cfg(windows)]
-pub fn enumerate_monitor_work_areas() -> Vec<MonitorWorkArea> {
+fn monitor_device_id(source: &[u16; 32]) -> Option<String> {
+    for index in 0.. {
+        let mut device = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        let found = unsafe {
+            EnumDisplayDevicesW(
+                PCWSTR(source.as_ptr()),
+                index,
+                &mut device,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        };
+        if !found.as_bool() {
+            return None;
+        }
+        if device.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 && device.DeviceID[0] != 0 {
+            let length = device.DeviceID.iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(device.DeviceID.len());
+            return Some(String::from_utf16_lossy(&device.DeviceID[..length]));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn enumerate_displays() -> Vec<Display> {
     unsafe extern "system" fn enum_proc(
         hmon: HMONITOR,
         _hdc: HDC,
         _rc: *mut RECT,
         lp: LPARAM,
     ) -> BOOL {
-        let list = &mut *(lp.0 as *mut Vec<MonitorWorkArea>);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        let list = &mut *(lp.0 as *mut Vec<Display>);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, std::ptr::from_mut(&mut info).cast()).as_bool() {
+            let mi = info.monitorInfo;
             let mut dpi_x = 96u32;
             let mut dpi_y = 96u32;
             let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
             let scale_x100 = ((dpi_x.max(72) * 100 + 48) / 96).clamp(100, 400);
             let primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
-            list.push(MonitorWorkArea {
+            let area = MonitorWorkArea {
                 index: 0,
                 work_area: (
                     mi.rcWork.left,
@@ -148,49 +238,89 @@ pub fn enumerate_monitor_work_areas() -> Vec<MonitorWorkArea> {
                 ),
                 scale_factor_x100: scale_x100,
                 primary,
-            });
+            };
+            list.push((area, monitor_device_id(&info.szDevice)));
         }
         BOOL(1)
     }
 
-    let mut list: Vec<MonitorWorkArea> = Vec::new();
+    let mut list: Vec<Display> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
             None,
             None,
             Some(enum_proc),
-            LPARAM(&mut list as *mut Vec<MonitorWorkArea> as isize),
+            LPARAM(&mut list as *mut Vec<Display> as isize),
         );
     }
-    list.sort_by_key(|m| (!m.primary, m.work_area.0, m.work_area.1));
-    for (i, m) in list.iter_mut().enumerate() {
-        m.index = i;
-    }
-    if list.is_empty() {
-        list.push(MonitorWorkArea {
-            index: 0,
-            work_area: (0, 0, 1920, 1040),
-            scale_factor_x100: 100,
-            primary: true,
-        });
+    list.sort_by_key(|(m, _)| (!m.primary, m.work_area.0, m.work_area.1));
+    for (index, (area, _)) in list.iter_mut().enumerate() {
+        area.index = index;
     }
     list
 }
 
 #[cfg(not(windows))]
+fn enumerate_displays() -> Vec<Display> {
+    vec![(PRIMARY_FALLBACK, None)]
+}
+
 pub fn enumerate_monitor_work_areas() -> Vec<MonitorWorkArea> {
-    vec![MonitorWorkArea {
-        index: 0,
-        work_area: (0, 0, 1920, 1040),
-        scale_factor_x100: 100,
-        primary: true,
-    }]
+    let mut areas: Vec<_> = enumerate_displays().into_iter().map(|(area, _)| area).collect();
+    if areas.is_empty() {
+        areas.push(PRIMARY_FALLBACK);
+    }
+    areas
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::paw_layout::resolve_free_stay_placement;
     use super::*;
+
+    fn areas_only(areas: &[MonitorWorkArea]) -> Vec<Display> {
+        areas.iter().copied().map(|area| (area, None)).collect()
+    }
+
+    #[test]
+    fn saved_display_survives_reordering_and_reconnection() {
+        let primary = PRIMARY_FALLBACK;
+        let left = MonitorWorkArea {
+            index: 1,
+            work_area: (-1920, 0, 0, 1040),
+            primary: false,
+            ..primary
+        };
+        let secondary = MonitorWorkArea {
+            index: 2,
+            work_area: (1920, 0, 3840, 1040),
+            ..left
+        };
+        let named = |area, name: &str| (area, Some(name.to_owned()));
+        let mut cache = MonitorWorkAreaCache::from_displays(
+            0, vec![named(primary, "main"), named(left, "left"), named(secondary, "right")],
+        );
+        assert_eq!(cache.saved_display(Some(2), None), (Some(2), Some(true)));
+        assert!(!cache.refresh_for_generation(1, Vec::new));
+        assert_eq!(cache.saved_display(Some(2), Some("right")), (Some(2), Some(true)));
+
+        // The left screen was removed. The right display now has its old index.
+        let shifted = MonitorWorkArea { index: 1, ..secondary };
+        assert!(cache.refresh_for_generation(2, || vec![named(primary, "main"), named(shifted, "right")]));
+        assert_eq!(cache.saved_display(Some(2), Some("RIGHT")), (Some(1), Some(true)));
+        assert_eq!(cache.saved_display(Some(1), Some("left")), (None, Some(false)));
+        assert_eq!(cache.saved_display(Some(2), None), (None, Some(false)));
+        assert_eq!(cache.saved_display(None, None), (None, None));
+
+        assert!(cache.refresh_for_generation(3, || vec![named(primary, "main"), (shifted, None)]));
+        assert_eq!(cache.saved_display(Some(2), Some("right")), (None, None));
+
+        assert!(cache.refresh_for_generation(4, || {
+            vec![named(primary, "main"), named(left, "left"), named(secondary, "right")]
+        }));
+        assert_eq!(cache.saved_display(Some(1), Some("left")), (Some(1), Some(true)));
+        assert_eq!(cache.saved_display(Some(2), Some("right")), (Some(2), Some(true)));
+    }
 
     #[test]
     fn shared_edges_on_three_displays_use_the_side_approached() {
@@ -200,7 +330,7 @@ mod tests {
         let primary = MonitorWorkArea { index: 0, work_area: (0, 0, 1920, 1080), scale_factor_x100: 100, primary: true };
         let middle = MonitorWorkArea { index: 1, work_area: (-1920, 0, 0, 1080), ..primary };
         let far = MonitorWorkArea { index: 2, work_area: (-4480, -232, -1920, 1368), scale_factor_x100: 150, ..middle };
-        let cache = MonitorWorkAreaCache { generation: 0, areas: vec![primary, middle, far].into() };
+        let cache = MonitorWorkAreaCache::from_displays(0, areas_only(&[primary, middle, far]));
         for (from, under_cursor, cursor, side) in [
             (middle, primary, (4, 400), EdgeDock::Right),
             (primary, middle, (-3, 400), EdgeDock::Left),
@@ -229,12 +359,12 @@ mod tests {
     fn stacked_monitors_keep_bottom_docks_only_along_the_shared_span() {
         let upper = MonitorWorkArea { index: 1, work_area: (-600, -1080, 1320, 0), scale_factor_x100: 125, primary: false };
         let lower = MonitorWorkArea { index: 0, work_area: (0, 0, 1920, 1040), scale_factor_x100: 100, primary: true };
-        let cache = MonitorWorkAreaCache { generation: 0, areas: vec![lower, upper].into() };
+        let cache = MonitorWorkAreaCache::from_displays(0, areas_only(&[lower, upper]));
         assert_eq!(cache.pet_drag_monitor((450, 3), Some(lower.work_area), Some(upper)), upper);
         assert_eq!(upper.interior_point((450, 3)), (450, -1));
         assert_eq!(cache.pet_drag_monitor((1500, 3), Some(lower.work_area), Some(upper)), lower);
         assert_eq!(cache.pet_drag_monitor((450, 60), Some(lower.work_area), Some(upper)), lower);
-        let disconnected = MonitorWorkAreaCache { generation: 1, areas: vec![lower].into() };
+        let disconnected = MonitorWorkAreaCache::from_displays(1, areas_only(&[lower]));
         assert_eq!(disconnected.pet_drag_monitor((450, 3), Some(lower.work_area), Some(upper)), lower);
     }
 
@@ -254,10 +384,7 @@ mod tests {
             scale_factor_x100: 150,
             primary: false,
         };
-        let mut cache = MonitorWorkAreaCache {
-            generation: 0,
-            areas: vec![primary, left].into(),
-        };
+        let mut cache = MonitorWorkAreaCache::from_displays(0, areas_only(&[primary, left]));
         let original = cache.snapshot();
         let placement = |center, areas: &[MonitorWorkArea]| {
             resolve_free_stay_placement(
@@ -281,17 +408,17 @@ mod tests {
         assert!(landed.win_x_px < 0);
         assert!(Arc::ptr_eq(&original, &cache.snapshot()));
 
-        assert!(!cache.refresh_for_generation(1, || vec![primary, left]));
+        assert!(!cache.refresh_for_generation(1, || areas_only(&[primary, left])));
         assert!(Arc::ptr_eq(&original, &cache.snapshot()));
         let resized = MonitorWorkArea {
             scale_factor_x100: 175,
             work_area: (-2560, 38, 0, 1400),
             ..left
         };
-        assert!(cache.refresh_for_generation(2, || vec![primary, resized]));
+        assert!(cache.refresh_for_generation(2, || areas_only(&[primary, resized])));
         assert_eq!(placement((-800, 500), &cache.snapshot()).monitor_ppp, 1.75);
         assert_eq!(monitor_for_screen_px(&original, -800, 500), left);
-        assert!(cache.refresh_for_generation(3, || vec![primary]));
+        assert!(cache.refresh_for_generation(3, || areas_only(&[primary])));
         assert_eq!(
             placement((-800, 500), &cache.snapshot()).resolved_monitor,
             0

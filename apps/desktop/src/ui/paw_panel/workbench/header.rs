@@ -331,30 +331,6 @@ impl PawPanelState {
             // 1c. 当前分页专属轻量动作链接（仅内置分页渲染，插件页保持纯净顶栏）
             if self.active_plugin_id.is_none() {
                 match tab {
-                    PawTab::Todo => {
-                        let t_resp = header_action_pill_right_inner(
-                            ui,
-                            "hdr_todo_templates",
-                            &mut right_cursor,
-                            cy,
-                            "模板",
-                            None,
-                            self.todo_templates_open,
-                            None,
-                            false,
-                            s,
-                        );
-                        controls.push(t_resp.rect.expand(1.5 * s));
-                        if t_resp.clicked() && !gesture_owns_click {
-                            let next = !self.todo_templates_open;
-                            self.todo_templates_open = next;
-                            if next {
-                                self.todo_composer = TodoComposer::Closed;
-                                self.todo_time_open = false;
-                            }
-                            ui.ctx().request_repaint();
-                        }
-                    }
                     PawTab::Weather => {
                         if body.settings.weather_enabled {
                             if self.weather_solar_open {

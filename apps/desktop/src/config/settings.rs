@@ -132,6 +132,8 @@ pub struct Settings {
     #[serde(default = "default_paw_side_y")]
     pub paw_side_y: f32,
     pub paw_top_monitor: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paw_top_display_id: Option<String>,
     pub paw_free_monitor: Option<usize>,
     pub paw_free_rel_pos: Option<[f32; 2]>,
     pub paw_slingshot_hint_shown: bool,
@@ -354,7 +356,7 @@ impl Default for Settings {
             render_compat: false,
             render_compat_reason: String::new(),
             settings_theme: SettingsTheme::CreamLight,
-            desktop_skin: DesktopSkinPreset::MochaNight,
+            desktop_skin: DesktopSkinPreset::FluidCloud,
 
             paw_preset: PawPreset::default(),
             paw_custom_color: PawColor::default(),
@@ -365,6 +367,7 @@ impl Default for Settings {
             paw_taskbar_prefer_alt: false,
             paw_side_y: default_paw_side_y(),
             paw_top_monitor: None,
+            paw_top_display_id: None,
             paw_free_monitor: None,
             paw_free_rel_pos: None,
             paw_slingshot_hint_shown: false,
@@ -676,6 +679,7 @@ impl Settings {
         portable.compact_pos = None;
         portable.edge_dock_anchor_px = None;
         portable.paw_top_monitor = None;
+        portable.paw_top_display_id = None;
         portable.paw_free_monitor = None;
         portable.render_compat_reason.clear();
         portable.sanitize();

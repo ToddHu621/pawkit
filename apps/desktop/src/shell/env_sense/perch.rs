@@ -31,6 +31,7 @@ static SUPPORT_CHANGE: AtomicU8 = AtomicU8::new(0);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SupportChange {
     None,
+    ZOrder,
     Moved,
     Withdrawn,
 }
@@ -51,10 +52,21 @@ pub(crate) fn record_support_change(handle: isize, change: SupportChange) -> boo
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn record_foreground_change() -> bool {
+    if SUPPORT_HWND.load(Ordering::Relaxed) != 0 {
+        SUPPORT_CHANGE.fetch_max(SupportChange::ZOrder as u8, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) fn take_support_change() -> SupportChange {
     match SUPPORT_CHANGE.swap(SupportChange::None as u8, Ordering::AcqRel) {
         v if v == SupportChange::Withdrawn as u8 => SupportChange::Withdrawn,
         v if v == SupportChange::Moved as u8 => SupportChange::Moved,
+        v if v == SupportChange::ZOrder as u8 => SupportChange::ZOrder,
         _ => SupportChange::None,
     }
 }
@@ -63,10 +75,18 @@ pub(crate) fn take_support_change() -> SupportChange {
 #[test]
 fn withdrawing_the_active_rail_takes_priority_over_a_location_change() {
     let active = WindowId { handle: 42, process: 23 };
+    watch_support(None);
+    assert!(!record_foreground_change());
     watch_support(Some(active));
+    assert!(record_foreground_change());
+    assert!(take_support_change() == SupportChange::ZOrder);
+    assert!(record_foreground_change());
+    assert!(record_support_change(active.handle, SupportChange::Moved));
+    assert!(take_support_change() == SupportChange::Moved);
     assert!(!record_support_change(active.handle + 1, SupportChange::Withdrawn));
     assert!(record_support_change(active.handle, SupportChange::Withdrawn));
     assert!(record_support_change(active.handle, SupportChange::Moved));
+    assert!(record_foreground_change());
     assert!(take_support_change() == SupportChange::Withdrawn);
     assert!(take_support_change() == SupportChange::None);
     watch_support(None);
@@ -119,12 +139,14 @@ pub(crate) fn is_watching_window_move(handle: isize) -> bool {
 
 #[cfg(windows)]
 pub(crate) use win::{
-    exposed, observe, record_move_start, record_pointer_move, record_window_open,
-    take_new_window, withdrawn,
+    exposed, observe, record_move_start, record_pointer_move, record_window_open, withdrawn,
 };
-#[cfg(not(windows))]
-pub(crate) fn take_new_window() -> Option<WindowId> {
-    None
+pub(crate) fn take_new_windows() -> Vec<WindowId> {
+    let mut shown = OPENED.lock().unwrap_or_else(|p| p.into_inner());
+    std::mem::take(&mut *shown)
+        .into_iter()
+        .filter_map(|(window, at)| (at.elapsed().as_secs() < 5).then_some(window))
+        .collect()
 }
 #[cfg(not(windows))]
 pub(crate) fn observe(_: Option<WindowId>, _: Option<WindowId>) -> Option<LedgeWindow> {
@@ -142,7 +164,7 @@ pub(crate) fn withdrawn(_: WindowId) -> bool {
 #[cfg(windows)]
 mod win {
     use super::*;
-    use crate::shell::env_sense::avoidance::is_external_app_window;
+    use crate::shell::env_sense::avoidance::{is_app_window_candidate, is_external_app_window};
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -218,12 +240,12 @@ mod win {
         record_move_start(hwnd)
     }
 
-    // A SHOW event identifies a newly visible top-level window. Foreground changes alone
-    // (including Alt+Tab) do not enqueue a climb.
+    // A show, restore or reveal can precede the first visible frame. Check visibility when
+    // sampling the window, after the shell and the app have finished updating its state.
     pub(crate) fn record_window_open(hwnd: HWND) -> bool {
         if !WATCH_OPENS.load(Ordering::Relaxed) { return false; }
         unsafe {
-            if GetAncestor(hwnd, GA_ROOT) != hwnd || !is_external_app_window(hwnd) {
+            if GetAncestor(hwnd, GA_ROOT) != hwnd || !is_app_window_candidate(hwnd) {
                 return false;
             }
             // A framed secondary window is a ledge too. Menus and tooltips are not.
@@ -239,28 +261,23 @@ mod win {
         }
     }
 
-    pub(crate) fn take_new_window() -> Option<WindowId> {
-        let mut shown = OPENED.lock().unwrap_or_else(|p| p.into_inner());
-        shown.retain(|(_, at)| at.elapsed().as_secs() < 5);
-        // A newly shown application need not claim keyboard focus. Geometry is
-        // validated after the opening animation in the desktop controller.
-        let (latest, _) = shown.pop()?;
-        shown.clear();
-        Some(latest)
-    }
-
     fn bounds(hwnd: HWND) -> Option<RECT> {
         let mut r = RECT::default();
+        let has_area = |rect: RECT| rect.right > rect.left && rect.bottom > rect.top;
         unsafe {
-            DwmGetWindowAttribute(
+            if DwmGetWindowAttribute(
                 hwnd,
                 DWMWA_EXTENDED_FRAME_BOUNDS,
                 (&mut r as *mut RECT).cast(),
                 std::mem::size_of::<RECT>() as u32,
             )
-            .ok()?;
+            .is_ok() && has_area(r)
+            {
+                return Some(r);
+            }
+            GetWindowRect(hwnd, &mut r).ok()?;
         }
-        (r.right > r.left && r.bottom > r.top).then_some(r)
+        has_area(r).then_some(r)
     }
     fn array(r: RECT) -> [i32; 4] {
         [r.left, r.top, r.right, r.bottom]
@@ -344,6 +361,21 @@ mod win {
                     || id(hwnd).is_none_or(|w| w.process == GetCurrentProcessId())
                 {
                     continue;
+                }
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                if ex & WS_EX_TRANSPARENT.0 != 0 {
+                    continue;
+                }
+                if ex & WS_EX_LAYERED.0 != 0 {
+                    let mut alpha = 255u8;
+                    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                    if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags))
+                        .is_ok()
+                        && (flags & LWA_ALPHA) != LAYERED_WINDOW_ATTRIBUTES_FLAGS(0)
+                        && alpha == 0
+                    {
+                        continue;
+                    }
                 }
                 let mut cloaked = 0u32;
                 let _ = DwmGetWindowAttribute(

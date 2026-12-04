@@ -77,8 +77,8 @@ impl SettingsBookUi {
 
         if settings.paw_anchor_mode.is_docked() && self.saved_monitor_available == Some(false) {
             alerts.push(SettingsAlert {
-                title: "百宝袋原显示器未连接".into(),
-                detail: "当前暂时显示在主屏，重新连接显示器后会尝试自动恢复。".into(),
+                title: "百宝袋暂时显示在主屏".into(),
+                detail: "保存的显示器当前不可用。可在位置设置里改用主屏。".into(),
                 target: SettingGroup::BagPosition,
                 is_error: false,
             });
@@ -127,12 +127,17 @@ impl SettingsBookUi {
         // 1. 条件异常区（无异常时完全不占空间）
         if !alerts.is_empty() {
             for alert in alerts.iter().take(2) {
+                let action_label = if alert.target == SettingGroup::BagPosition {
+                    "调整位置"
+                } else {
+                    "去修复"
+                };
                 if v2_alert_banner(
                     ui,
                     pal,
                     &alert.title,
                     &alert.detail,
-                    "去修复",
+                    action_label,
                     alert.is_error,
                 ) {
                     open_target = Some(alert.target);

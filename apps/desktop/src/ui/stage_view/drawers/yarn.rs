@@ -931,7 +931,7 @@ fn render_yarn_daily_todo_section(
                         }
                         if repeating {
                             ui.label(
-                                egui::RichText::new("循环")
+                                egui::RichText::new(item.schedule_label())
                                     .font(f_loop.clone())
                                     .color(skin.sage),
                             );

@@ -102,6 +102,7 @@ impl CompanionApp {
         } = frame;
         let FrameTime { now, now_inst, dt, .. } = time;
         self.strike_bag_on_contact(monitors);
+        let (docked_monitor, _) = self.saved_paw_display();
         let media_playing = media.is_some_and(|m| m.playing);
         // 6b. 独立悬浮百宝袋视口（支持 TopFixed / FreeStay / 拖动与弹射飞行，每块屏幕独立全屏避让）
         let mut top_paw_animating = false;
@@ -235,7 +236,7 @@ impl CompanionApp {
                 self.renderer.paw_panel.top_latched_canvas_w_pt = Some(effective_desired_w);
                 resolve_top_paw_canvas_adaptive(
                     self.settings.paw_top_x,
-                    self.settings.paw_top_monitor,
+                    docked_monitor,
                     monitors,
                     is_notch,
                     effective_desired_w,
@@ -244,7 +245,7 @@ impl CompanionApp {
                 self.renderer.paw_panel.top_latched_canvas_w_pt = None;
                 let tb = self.cached_or_probe_taskbar_for_monitor(
                     monitors,
-                    self.settings.paw_top_monitor,
+                    docked_monitor,
                     now_inst,
                 );
                 let expanded = self.renderer.paw_panel.open
@@ -271,7 +272,7 @@ impl CompanionApp {
                 let (tb_placement, taskbar_max_cap_w) = resolve_taskbar_paw_canvas(
                     tb.as_ref(),
                     monitors,
-                    self.settings.paw_top_monitor,
+                    docked_monitor,
                     self.settings.paw_top_x,
                     latched_capsule_w,
                     self.settings.paw_taskbar_prefer_alt,
@@ -621,7 +622,7 @@ impl CompanionApp {
                                 .map(|(_, _, m)| m.index)
                         })
                 }
-                .or(self.settings.paw_top_monitor);
+                .or(docked_monitor);
                 let taskbar_target = {
                     let capsule_w_pt = self.renderer.paw_panel.current_capsule_width_pt();
                     self.cached_or_probe_taskbar_for_monitor(monitors, active_mon_idx, now_inst)
@@ -710,7 +711,7 @@ impl CompanionApp {
                         monitors.iter().copied().find(|m| m.index == monitor_index), rel_pos);
                     self.settings.paw_anchor_mode = mode;
                     self.settings.paw_top_x = top_x;
-                    self.settings.paw_top_monitor = Some(monitor_index);
+                    self.remember_paw_display(monitor_index);
                     self.settings.paw_free_monitor = Some(monitor_index);
                     self.settings.paw_free_rel_pos = Some(rel_pos);
                     self.settings.paw_taskbar_prefer_alt = taskbar_use_alt_band;

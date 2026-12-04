@@ -33,7 +33,10 @@ unsafe extern "system" fn on_event(
         if tracked
             && matches!(
                 event,
-                EVENT_SYSTEM_MINIMIZESTART | EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE
+                EVENT_SYSTEM_MINIMIZESTART
+                    | EVENT_OBJECT_DESTROY
+                    | EVENT_OBJECT_HIDE
+                    | EVENT_OBJECT_CLOAKED
             )
         {
             q.withdrawn.insert(id);
@@ -60,6 +63,7 @@ impl Hooks {
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER),
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
             let h = unsafe {
                 SetWinEventHook(
@@ -124,6 +128,35 @@ mod tests {
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_LOCATIONCHANGE,
         ] {
+            unsafe {
+                on_event(
+                    HWINEVENTHOOK::default(),
+                    event,
+                    HWND(handle as _),
+                    OBJID_WINDOW.0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+        }
+        let (dirty, withdrawn) = hooks.poll(&hosts);
+        assert!(dirty);
+        assert_eq!(withdrawn, HashSet::from([handle]));
+        assert!(hooks.poll(&hosts).1.is_empty());
+    }
+
+    #[test]
+    fn cloaking_a_window_marks_it_withdrawn_even_if_uncloaked_before_next_frame() {
+        let handle = 77_isize;
+        let host = TrailHost::Window {
+            handle,
+            process: 19,
+        };
+        let hosts = HashMap::from([(host, HostScene::default())]);
+        let hooks = Hooks(Vec::new());
+        hooks.poll(&hosts);
+        for event in [EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED] {
             unsafe {
                 on_event(
                     HWINEVENTHOOK::default(),

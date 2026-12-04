@@ -583,6 +583,19 @@ impl OfficeDesk {
         !(head.over_desk() && head.stage_point(stage, point).is_some())
     }
 
+    /// 办公模式下整宠可视互动区（猫头/躯干、双前肢、键盘与鼠标）均支持拖拽移动与滚轮缩放。
+    pub(crate) fn contains_pet_or_desk(
+        &self,
+        layout: DeskLayout,
+        head: &OfficeHead,
+        stage: &StageEvaluator,
+        point: Pos2,
+    ) -> bool {
+        layout.contains(point)
+            || head.stage_point(stage, point).is_some()
+            || self.paw_contains(layout, point)
+    }
+
     fn jinbao_art(&self) -> bool {
         self.bow.as_ref().is_some_and(|bow| bow.upright.is_some())
     }

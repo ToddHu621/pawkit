@@ -22,7 +22,7 @@ pub use care_and_routing::{
 pub(crate) use daily::TodoEdit;
 pub use daily::{
     generate_todo_id, DailyState, PersistedReminder, PersistedReminderKind,
-    PersistedReminderState, TodoItem, TodoPreset,
+    PersistedReminderState, TodoItem,
 };
 pub use office_colors::{
     OfficeColorPart, OfficeDeskColors, OfficeKeyboardColors, OfficeMouseColors,

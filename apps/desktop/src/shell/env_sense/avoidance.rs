@@ -30,7 +30,10 @@ fn matches_avoidance_rule(path: &str, settings: &crate::config::Settings) -> boo
 }
 
 #[cfg(windows)]
-pub(crate) use native::{foreground_overlaps_top_capsule, is_external_app_window, running_avoidance_apps};
+pub(crate) use native::{
+    foreground_overlaps_top_capsule, is_app_window_candidate, is_external_app_window,
+    running_avoidance_apps,
+};
 
 #[cfg(not(windows))]
 pub(crate) fn running_avoidance_apps() -> Vec<AvoidanceApp> {
@@ -71,19 +74,11 @@ mod native {
         }
     }
 
-    pub(crate) fn is_external_app_window(hwnd: HWND) -> bool {
+    pub(crate) fn is_app_window_candidate(hwnd: HWND) -> bool {
         unsafe {
-            if !IsWindowVisible(hwnd).as_bool() {
-                return false;
-            }
             let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             let passthrough = (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE).0;
             if style & passthrough == passthrough || style & WS_EX_TOOLWINDOW.0 != 0 {
-                return false;
-            }
-            let mut cloaked = 0u32;
-            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
-            if cloaked != 0 {
                 return false;
             }
             let mut class = [0u16; 64];
@@ -91,6 +86,17 @@ mod native {
             !matches!(String::from_utf16_lossy(&class[..len]).as_str(),
                 "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
                     | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow")
+        }
+    }
+
+    pub(crate) fn is_external_app_window(hwnd: HWND) -> bool {
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || !is_app_window_candidate(hwnd) {
+                return false;
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+            cloaked == 0
         }
     }
 

@@ -1005,6 +1005,35 @@ fn office_foreleg_seam_and_napping_head_are_always_selectable() {
             !desk.desk_blocks_point(layout, &nap_head, &stage, nap_muzzle),
             "keyboard beneath napping head must not steal pointer events",
         );
+
+        // 4. Full painted foreleg edge width (up to ~95% half_width) must be hit-testable
+        // and stamped into cat_mask so outstretched arms have no dead click-through margin.
+        let mut reach_desk = OfficeDesk::default();
+        reach_desk.set_input(OfficeFrame {
+            keys: vec![ActiveKey { code: b'Q', pressed_at: mouse_at, held: true }],
+            ..Default::default()
+        });
+        reach_desk.advance(layout, 0.01, true);
+        let reach_head = reach_desk.head(layout, &stage, &settings);
+        let right_paw = &reach_desk.forepaws(layout)[1];
+        let (a, _, wa) = right_paw.bands[1];
+        let (b, _, wb) = right_paw.bands[2];
+        let tangent = (b - a).normalized();
+        let normal = Vec2::new(-tangent.y, tangent.x);
+        let mid = a.lerp(b, 0.5);
+        let edge_offset = (wa + wb) * 0.5 * 0.92 * layout.cat_scale();
+        for sign in [-1.0_f32, 1.0_f32] {
+            let edge_pt = mid + normal * (sign * edge_offset);
+            assert!(
+                reach_desk.paw_contains(layout, edge_pt),
+                "outstretched foreleg outer edge {edge_pt:?} must not be click-through",
+            );
+            assert!(reach_desk.contains_pet_or_desk(layout, &reach_head, &stage, edge_pt));
+        }
+        assert!(reach_desk.contains_pet_or_desk(layout, &reach_head, &stage, layout.keyboard.center()));
+        assert!(reach_desk.contains_pet_or_desk(layout, &reach_head, &stage, layout.mouse.center()));
+        let empty_sky = Pos2::new(face_x, 8.0);
+        assert!(!reach_desk.contains_pet_or_desk(layout, &reach_head, &stage, empty_sky));
     });
 }
 

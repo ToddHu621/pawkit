@@ -99,7 +99,13 @@ fn todos_sync_between_settings_paw_and_yarn_drawer() {
     click(&mut app, find_label(&labels, "编辑"));
     let labels = settle(&mut app);
     let inline_editor = find_label(&labels, "三处同步待办");
-    assert!((inline_editor.y - original_row.y).abs() < 4.0);
+    let _ = find_label(&labels, "保存");
+    let _ = find_label(&labels, "每15分催");
+    let _ = find_label(&labels, "工作日");
+    assert!(
+        inline_editor.y <= original_row.y + 4.0,
+        "点击编辑后应在顶部统一编辑区展开，inline_editor={inline_editor:?}, original_row={original_row:?}"
+    );
     let select_all = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
     frame(&mut app, vec![
         egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: select_all },

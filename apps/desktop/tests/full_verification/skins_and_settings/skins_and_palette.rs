@@ -773,8 +773,8 @@ fn classic_black_fluid_cloud_and_all_pages_world_class_verification() {
         }
     }
 
-    // 1. 验证默认皮肤为 MochaNight（深空磨砂），且 ClassicBlack (#000000 零外边框) 与 FluidCloud 特性正常
-    assert_eq!(Settings::default().desktop_skin, DesktopSkinPreset::MochaNight);
+    // 1. 验证默认皮肤为 FluidCloud（流光幻彩），且 ClassicBlack (#000000 零外边框) 与 FluidCloud 特性正常
+    assert_eq!(Settings::default().desktop_skin, DesktopSkinPreset::FluidCloud);
     let classic = DesktopSkinPalette::classic_black();
     assert_eq!(classic.surface, egui::Color32::BLACK);
     assert!(classic.is_borderless_black && !classic.uses_backdrop_blur);

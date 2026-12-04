@@ -320,6 +320,8 @@ impl WindowPerch {
         self.rail_walk_requested = false;
         self.idle = PerchIdle::default();
         self.returning = false;
+        self.rail_obscured = false;
+        self.pause_on_rail = false;
         self.landed = false;
         if self.phase == Look {
             self.travel_left = self.approach.takeoff_x(self.dir()) < self.offset[0];
@@ -336,6 +338,8 @@ impl WindowPerch {
         let displacement = self.offset[0];
         self.offset[0] = 0.0;
         self.returning = true;
+        self.rail_obscured = false;
+        self.pause_on_rail = false;
         self.enter(if self.offset[1].abs() > 0.5 {
             PerchPhase::Drop
         } else {
@@ -350,7 +354,7 @@ impl WindowPerch {
 
     pub fn set_rail_obscured(&mut self, obscured: bool, keep_moving: bool) {
         self.rail_obscured = obscured;
-        self.pause_on_rail = obscured && !keep_moving;
+        self.pause_on_rail = obscured && !keep_moving && !self.returning;
     }
 
     pub fn rail_obscured(&self) -> bool {
@@ -415,6 +419,7 @@ impl WindowPerch {
             return;
         }
         self.returning = true;
+        self.pause_on_rail = false;
         self.rail_walk_requested = false;
         if self.resting() {
             self.idle.request(PerchRest::Sit);
@@ -433,6 +438,8 @@ impl WindowPerch {
         }
         self.outward_hop = false;
         self.returning = true;
+        self.rail_obscured = false;
+        self.pause_on_rail = false;
         self.enter(if self.offset[1].abs() > 0.5 {
             PerchPhase::Drop
         } else if self.offset[0].abs() > 2.0 {
@@ -798,6 +805,38 @@ mod tests {
         pet.advance(0.1);
         assert!(pet.offset()[1] > y);
         assert_eq!(pet.gait_distance, stride);
+    }
+
+    #[test]
+    fn leaving_an_obscured_rail_stays_unpaused_and_redirecting_clears_old_occlusion() {
+        let rail = Rail { entry_x: 164.0, rest: [520.0, -120.0], base_gap: 0.0 };
+        let mut leaving = WindowPerch::on_window(rail, false, Approach::direct(38.0));
+        until(&mut leaving, Rest);
+        leaving.set_rail_obscured(true, false);
+        assert!(leaving.paused_on_rail());
+        leaving.leave();
+        // Once returning, a transient keep_moving=false must not freeze the cat mid-turn.
+        leaving.set_rail_obscured(true, false);
+        assert!(leaving.rail_obscured());
+        assert!(!leaving.paused_on_rail());
+        until(&mut leaving, Drop);
+        assert!(!leaving.rail_obscured());
+
+        // Dropping from an obscured rail and redirecting mid-Home must land cleanly un-obscured.
+        let mut redirected = WindowPerch::on_window(rail, false, Approach::direct(38.0));
+        until(&mut redirected, StepIn);
+        redirected.set_rail_obscured(true, false);
+        redirected.lost_support();
+        until(&mut redirected, Home);
+        let next = WindowPerch::on_window(
+            Rail { entry_x: 200.0, rest: [480.0, -110.0], base_gap: 0.0 },
+            false,
+            Approach::direct(80.0),
+        );
+        assert!(redirected.redirect_on_ground(next.rail, false, next.approach));
+        until(&mut redirected, Catch);
+        assert!(!redirected.rail_obscured());
+        assert!(!redirected.paused_on_rail());
     }
     use PerchPhase::*;
     fn until(p: &mut WindowPerch, phase: PerchPhase) {

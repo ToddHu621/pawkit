@@ -10,6 +10,9 @@ use pawkit_pet::window_perch::PerchRest;
 
 const SETTLE: Duration = Duration::from_millis(600);
 const OPEN_SETTLE: Duration = Duration::from_millis(280);
+const OPEN_FRAME_WAIT: Duration = Duration::from_secs(2);
+const OPEN_LIFETIME: Duration = Duration::from_secs(24);
+const MAX_PENDING_OPENS: usize = 8;
 const MOVE_INVITATION_LIFETIME: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy)]
@@ -29,13 +32,13 @@ struct Landing {
     work: [i32; 4],
 }
 
-fn landing(
+fn choose_landing(
     w: LedgeWindow,
     ground: [i32; 2],
-    work: [i32; 4],
     scale: f64,
     anchor: Option<Anchor>,
     walking_x: f64,
+    clear: impl FnMut(&Landing) -> bool,
 ) -> Option<Landing> {
     if !scale.is_finite() || scale <= 0.0 {
         return None;
@@ -53,7 +56,7 @@ fn landing(
     // passes behind another app. Reachability is an entry condition only.
     let visible = [x.max(wl), right.min(wr)];
     let clearance = (visible[1] - visible[0]) / scale;
-    if !attached && (work[2] <= work[0] || clearance < 2.0 * STANCE + 8.0
+    if !attached && (clearance < 2.0 * STANCE + 8.0
         || top - wt < 12.0 * scale || (bottom - top) < 42.0 * scale) {
         return None;
     }
@@ -62,52 +65,56 @@ fn landing(
     let outside = FOREPAW_FROM_CENTER + 26.0;
     let feet_x = gx + walking_x * scale;
     let preferred_left = (feet_x - right).abs() < (feet_x - x).abs();
-    let left = if let Some(a) = anchor {
-        a.left
-    } else if side_room(preferred_left) >= outside * scale {
+    let route_to = |left| {
+        let dir = if left { -1.0 } else { 1.0 };
+        let edge = if left { right } else { x };
+        // Keep both paws on the window, including while its width is changing.
+        let inset = (margin * scale).min((right - x) * 0.5);
+        let entry = edge + dir * inset;
+        let far_clearance = anchor.map_or_else(|| {
+            let clipped = if left { visible[0] - x } else { right - visible[1] };
+            margin + clipped / scale
+        }, |a| a.far_clearance);
+        let far_edge = if left { x } else { right };
+        let far = far_edge - dir * far_clearance * scale;
+        let length = ((far - entry) * dir).clamp(0.0, (right - x - 2.0 * inset).max(0.0));
+        let resting_x = entry + dir * length;
+        let via_edge = anchor.map_or(rise > MAX_DIRECT_RISE, |a| a.via_edge);
+        let edge_x = (edge - gx) / scale;
+        let approach = if via_edge {
+            Approach::Wall { edge_x }
+        } else {
+            // The ground run stops outside the frame before the cat jumps.
+            Approach::Jump { from_x: edge_x - dir * outside.min(side_room(left).max(0.0) / scale) }
+        };
+        let gap = (gy - bottom) / scale;
+        let base_gap = if gap > MAX_WALL_GAP {
+            (gap + 10.0).min((rise - 2.0 * STANCE - 12.0).max(0.0))
+        } else {
+            0.0
+        };
+        Landing {
+            anchor: Anchor { window: w.id, far_clearance, left, via_edge },
+            rail: Rail { entry_x: (entry - gx) / scale, rest: [(resting_x - gx) / scale, -rise], base_gap },
+            approach,
+            contact: [entry.round() as i32, w.bounds[1]],
+            work: w.work,
+        }
+    };
+    if let Some(anchor) = anchor {
+        return std::iter::once(route_to(anchor.left)).find(clear);
+    }
+    let first = if side_room(preferred_left) >= outside * scale {
         preferred_left
     } else if side_room(!preferred_left) >= outside * scale {
         !preferred_left
     } else {
-        // A cat may stand partly beyond the monitor; its takeoff feet must still be visible.
-        let best = side_room(true) > side_room(false);
-        if side_room(best) < (STANCE + 3.0) * scale { return None; }
-        best
+        side_room(true) > side_room(false)
     };
-    let dir = if left { -1.0 } else { 1.0 };
-    let edge = if left { right } else { x };
-    // Keep both paws on the window at either end. An attached cat follows its
-    // current window as it is resized or moved partially outside the monitor.
-    let inset = (margin * scale).min((right - x) * 0.5);
-    let entry = edge + dir * inset;
-    let far_clearance = anchor.map_or_else(|| {
-        let clipped = if left { visible[0] - x } else { right - visible[1] };
-        margin + clipped / scale
-    }, |a| a.far_clearance);
-    let far = if left { x } else { right } - dir * far_clearance * scale;
-    let length = ((far - entry) * dir).clamp(0.0, (right - x - 2.0 * inset).max(0.0));
-    let resting_x = entry + dir * length;
-    let via_edge = anchor.map_or(rise > MAX_DIRECT_RISE, |a| a.via_edge);
-    let edge_x = (edge - gx) / scale;
-    let approach = if via_edge {
-        Approach::Wall { edge_x }
-    } else {
-        // The ground run ends OUTSIDE the frame, regardless of where the rail walk finishes.
-        Approach::Jump { from_x: edge_x - dir * outside.min(side_room(left).max(0.0) / scale) }
-    };
-    let gap = (gy - bottom) / scale;
-    let base_gap = if gap > MAX_WALL_GAP {
-        (gap + 10.0).min((rise - 2.0 * STANCE - 12.0).max(0.0))
-    } else {
-        0.0
-    };
-    Some(Landing {
-        anchor: Anchor { window: w.id, far_clearance, left, via_edge },
-        rail: Rail { entry_x: (entry - gx) / scale, rest: [(resting_x - gx) / scale, -rise], base_gap },
-        approach,
-        contact: [entry.round() as i32, w.bounds[1]],
-        work: w.work,
-    })
+    [first, !first].into_iter()
+        .filter(|&left| side_room(left) >= (STANCE + 3.0) * scale)
+        .map(route_to)
+        .find(clear)
 }
 
 fn origin_at_feet(ground: [i32; 2], world_x: f32, ppp: f32) -> [f32; 2] {
@@ -241,10 +248,59 @@ struct OpenWindow {
     expires: Instant,
 }
 
+impl OpenWindow {
+    fn new(id: WindowId, now: Instant) -> Self {
+        Self {
+            id,
+            bounds: None,
+            stable: now,
+            expires: now + OPEN_LIFETIME,
+        }
+    }
+
+    fn settled(&mut self, now: Instant, observed: Option<LedgeWindow>) -> Option<LedgeWindow> {
+        let Some(window) = observed else {
+            // SHOW can arrive before the application's final styles or frame bounds.
+            self.bounds = None;
+            if now.saturating_duration_since(self.stable) >= OPEN_FRAME_WAIT {
+                self.expires = now;
+            }
+            return None;
+        };
+        if self.bounds != Some(window.bounds) || window.moving {
+            self.bounds = Some(window.bounds);
+            self.stable = now;
+            return None;
+        }
+        (now.saturating_duration_since(self.stable) >= OPEN_SETTLE).then_some(window)
+    }
+}
+
+fn newest_usable_opening(
+    openings: &mut Vec<OpenWindow>,
+    now: Instant,
+    mut observe: impl FnMut(WindowId) -> Option<LedgeWindow>,
+    mut landing: impl FnMut(LedgeWindow) -> Option<Landing>,
+) -> Option<(LedgeWindow, Landing)> {
+    let mut latest = None;
+    openings.retain_mut(|opening| {
+        if now >= opening.expires {
+            return false;
+        }
+        if let Some(window) = opening.settled(now, observe(opening.id)) {
+            if let Some(target) = landing(window) {
+                latest = Some((window, target));
+            }
+        }
+        now < opening.expires
+    });
+    latest
+}
+
 #[derive(Default)]
 pub(super) struct PerchController {
     invitation: Invitation,
-    opening: Option<OpenWindow>,
+    openings: Vec<OpenWindow>,
     anchor: Option<Anchor>,
     support_work: Option<[i32; 4]>,
     waiting: Option<PendingPerch>,
@@ -264,8 +320,24 @@ fn committed_to_support(pet: WindowPerch) -> bool {
 fn rail_contact_rect(window: LedgeWindow, ground_x: i32, scale: f64, offset_x: f64) -> [i32; 4] {
     let [left, top, right, _] = window.bounds;
     let foot_x = (f64::from(ground_x) + offset_x * scale).round() as i32;
-    let x = foot_x.clamp(left, right - 1);
+    let x = foot_x.clamp(left, (right - 1).max(left));
     [x, top, x + 1, top + 1]
+}
+
+fn wall_contact_rect(window: LedgeWindow, ground: [i32; 2], scale: f64, offset: [f64; 2]) -> [i32; 4] {
+    let [left, top, right, bottom] = window.bounds;
+    let foot_x = (f64::from(ground[0]) + offset[0] * scale).round() as i32;
+    let foot_y = (f64::from(ground[1]) + offset[1] * scale).round() as i32;
+    let x = foot_x.clamp(left, (right - 1).max(left));
+    let y = foot_y.clamp(top, (bottom - 1).max(top));
+    [x, y, x + 1, y + 1]
+}
+
+fn spring_contact_rect(window: LedgeWindow, contact: [i32; 2]) -> [i32; 4] {
+    let [left, top, right, bottom] = window.bounds;
+    let x = contact[0].clamp(left, (right - 1).max(left));
+    let y = contact[1].clamp(top, (bottom - 1).max(top));
+    [x, y, x + 1, y + 1]
 }
 
 /// A new invitation can redirect a grounded stride immediately. Otherwise finish the current
@@ -292,13 +364,10 @@ impl CompanionApp {
         self.window_perch.waiting.is_some()
     }
 
-    fn perch_available(&self) -> bool {
+    fn perch_enabled(&self) -> bool {
         self.settings.window_perch_enabled
             && self.stage.atlas.has_clip(CLIP)
             && self.daily_pet_actions()
-            && !self.user_hidden
-            && !self.main_fullscreen_hidden
-            && !self.pure_capsule_mode
             && !self.health.pomo.focus_session_active()
     }
 
@@ -346,24 +415,31 @@ impl CompanionApp {
 
     fn visible_landing(&self, window: LedgeWindow, anchor: Option<Anchor>) -> Option<Landing> {
         let (ground, work, scale) = self.perch_world()?;
+        if anchor.is_none() && work[2] <= work[0] {
+            return None;
+        }
         let walking_x = self.stage.window_perch.map_or(0.0, |p| p.offset()[0]);
-        let spot = landing(window, ground, work, scale, anchor, walking_x)?;
-        if anchor.is_some() && self.stage.window_perch.is_some_and(committed_to_support) {
-            return Some(spot);
-        }
-        let [x, y] = spot.contact;
-        let side = (18.0 * scale).ceil() as i32;
-        if !perch::exposed(window.id, [x - side, y - side, x + side, y + 3]) { return None; }
-        if matches!(spot.approach, Approach::Wall { .. }) {
-            let edge = if spot.anchor.left { window.bounds[2] } else { window.bounds[0] };
-            let bottom = window.bounds[3].min(ground[1]);
-            if !perch::exposed(window.id, [edge - 2, y + 2, edge + 2, bottom]) { return None; }
-        }
-        Some(spot)
+        let committed = anchor.is_some() && self.stage.window_perch.is_some_and(committed_to_support);
+        choose_landing(window, ground, scale, anchor, walking_x, |spot| {
+            if committed {
+                return true;
+            }
+            let [x, y] = spot.contact;
+            let side = (18.0 * scale).ceil() as i32;
+            if !perch::exposed(window.id, [x - side, y - side, x + side, y + 3]) {
+                return false;
+            }
+            if matches!(spot.approach, Approach::Wall { .. }) {
+                let edge = if spot.anchor.left { window.bounds[2] } else { window.bounds[0] };
+                let bottom = window.bounds[3].min(ground[1]);
+                return perch::exposed(window.id, [edge - 2, y + 2, edge + 2, bottom]);
+            }
+            true
+        })
     }
 
     pub(super) fn leave_perch_for_bag(&mut self) {
-        self.window_perch.opening = None;
+        self.window_perch.openings.clear();
         self.window_perch.waiting = None;
         if let Some(perch) = &mut self.stage.window_perch { perch.leave(); }
     }
@@ -486,7 +562,7 @@ impl CompanionApp {
             | TriggerCatStretchOnly
             | RequestGroom => {
                 self.window_perch.waiting = None;
-                self.window_perch.opening = None;
+                self.window_perch.openings.clear();
                 if self.stage.window_perch.is_some() {
                     self.window_perch.deferred = None;
                     self.route_perch_action(cmd.clone());
@@ -530,90 +606,81 @@ impl CompanionApp {
 
     /// Returns true while an eligible new window is waiting for the cat to leave its current rail.
     fn sync_new_window(&mut self, now: Instant) -> bool {
-        if let Some(id) = perch::take_new_window() {
+        let mut openings = std::mem::take(&mut self.window_perch.openings);
+        for id in perch::take_new_windows() {
             let still_attached = self.stage.window_perch.is_some_and(|p| p.tracking())
                 && self.window_perch.anchor.is_some_and(|a| a.window == id);
-            if !still_attached
-                && !self.window_perch.waiting.is_some_and(|w| w.window == id)
-                && !self.window_perch.opening.is_some_and(|w| w.id == id)
+            if still_attached
+                || self.window_perch.waiting.is_some_and(|w| w.window == id)
+                || openings.iter().any(|w| w.id == id)
             {
-                self.window_perch.opening = Some(OpenWindow {
-                    id,
-                    bounds: None,
-                    stable: now,
-                    expires: now + Duration::from_secs(24),
-                });
+                continue;
             }
+            if openings.len() >= MAX_PENDING_OPENS {
+                openings.remove(0);
+            }
+            openings.push(OpenWindow::new(id, now));
         }
-        let Some(mut opening) = self.window_perch.opening else {
+        if openings.is_empty() {
             return false;
-        };
-        // Remember a new window during an explicitly invited game; finish the paw stroke first.
+        }
+
+        self.egui_ctx.request_repaint_after(Duration::from_millis(80));
+        // Finish an explicitly invited game before leaving for a window.
         if self.bag_play.busy() {
-            opening.expires = now + Duration::from_secs(24);
-            self.window_perch.opening = Some(opening);
-            return false;
-        }
-        self.egui_ctx
-            .request_repaint_after(Duration::from_millis(80));
-        if now >= opening.expires {
-            self.window_perch.opening = None;
-            return false;
-        }
-        // SHOW can precede the application's final styles and DWM frame bounds.
-        let Some(w) = perch::observe(Some(opening.id), None) else {
-            if now.saturating_duration_since(opening.stable) > Duration::from_secs(2) {
-                self.window_perch.opening = None;
+            for opening in &mut openings {
+                opening.expires = now + OPEN_LIFETIME;
             }
-            return false;
-        };
-        if opening.bounds != Some(w.bounds) || w.moving {
-            opening.bounds = Some(w.bounds);
-            opening.stable = now;
-            self.window_perch.opening = Some(opening);
+            self.window_perch.openings = openings;
             return false;
         }
-        if now.duration_since(opening.stable) < OPEN_SETTLE
-            || self.active_drawer.is_some()
-            || self.settings_ui.open
-        {
-            return false;
-        }
-        // Native observation already excludes maximized, fullscreen and tool windows.
-        let Some(t) = self.visible_landing(w, None) else {
-            // The owner may still be restoring its size or z-order.
+
+        let can_approach = self.active_drawer.is_none();
+        let target = newest_usable_opening(
+            &mut openings,
+            now,
+            |id| perch::observe(Some(id), None),
+            |window| can_approach.then_some(window).and_then(|w| self.visible_landing(w, None)),
+        );
+        self.window_perch.openings = openings;
+        let Some((window, target)) = target else {
             return false;
         };
-        // Let the previous landing's deferred user action take priority.
+        let Some(selected) = self.window_perch.openings.iter().position(|open| open.id == window.id) else {
+            return false;
+        };
+
+        // A deferred interaction on the current ledge takes priority.
         if self.window_perch.deferred.is_some() {
-            self.window_perch.opening = None;
+            self.window_perch.openings.drain(..=selected);
             return false;
         }
-        if let Some(p) = &mut self.stage.window_perch {
-            if transfer_when_grounded(p, t) {
-                let rest = self.stage.next_perch_rest();
-                self.stage.window_perch = self.stage.window_perch.map(|pet| pet.with_arrival(rest));
-                self.bind_perch(t);
-            } else {
-                opening.expires = now + Duration::from_secs(24);
-                self.window_perch.opening = Some(opening);
+        if let Some(pet) = &mut self.stage.window_perch {
+            if !transfer_when_grounded(pet, target) {
+                self.window_perch.openings[selected].expires = now + OPEN_LIFETIME;
                 return true;
             }
+            let rest = self.stage.next_perch_rest();
+            self.stage.window_perch = self.stage.window_perch.map(|pet| pet.with_arrival(rest));
+            self.bind_perch(target);
         } else {
-            self.approach_perch(t, now, PerchTrigger::Open);
+            self.approach_perch(target, now, PerchTrigger::Open);
         }
-        self.window_perch.opening = None;
-        self.window_perch.last_window = Some(w);
+        self.window_perch.openings.drain(..=selected);
+        self.window_perch.last_window = Some(window);
         false
     }
 
     pub(super) fn sync_window_perch(&mut self, now: Instant, locked: bool, dragging: bool) {
-        let available = !locked && self.perch_available();
+        let enabled = !locked && self.perch_enabled();
+        let available = enabled && !self.main_fullscreen_hidden;
         let automatic = self.settings.window_perch_auto && !self.bag_play.busy();
-        let on_open = available && self.settings.window_perch_on_open && !dragging;
+        // Keep listening while fullscreen avoidance is settling, so a new normal window
+        // can still invite the cat once the desktop stage becomes visible.
+        let on_open = enabled && self.settings.window_perch_on_open && !dragging;
         perch::watch_new_windows(on_open);
         if !on_open {
-            self.window_perch.opening = None;
+            self.window_perch.openings.clear();
         }
         let watch_moves = available
             && automatic
@@ -625,7 +692,9 @@ impl CompanionApp {
             self.window_perch.invitation = Invitation::default();
         }
         if !available {
+            let openings = std::mem::take(&mut self.window_perch.openings);
             self.clear_window_perch();
+            self.window_perch.openings = openings;
             return;
         }
         if dragging {
@@ -720,9 +789,12 @@ impl CompanionApp {
         if let Some(window_id) = pinned {
             let target = observed.and_then(|w| self.visible_landing(w, self.window_perch.anchor));
             // A new window can briefly cover the old edge before its own frame stabilizes.
-            if target.is_none() && observed.is_some() && self.window_perch.opening.is_some_and(|next|
-                Some(next.id) != pinned && now.saturating_duration_since(next.stable) < OPEN_SETTLE
-            ) {
+            if target.is_none()
+                && observed.is_some()
+                && self.window_perch.openings.iter().any(|next| {
+                    Some(next.id) != pinned && now.saturating_duration_since(next.stable) < OPEN_SETTLE
+                })
+            {
                 return;
             }
             let ground = self.perch_world();
@@ -730,15 +802,27 @@ impl CompanionApp {
                 if let Some(t) = target {
                     self.window_perch.support_work = Some(t.work);
                     p.follow_route(t.rail, t.approach);
-                    let obscured = p.on_rail()
-                        && observed.zip(ground).is_some_and(|(window, (feet, _, scale))| {
-                            let contact = rail_contact_rect(window, feet[0], scale, p.offset()[0]);
-                            !perch::exposed(window.id, contact)
-                        });
-                    let leaving = transferring
-                        || self.bag_play.busy()
-                        || self.window_perch.deferred.is_some();
-                    p.set_rail_obscured(obscured, leaving);
+                    if committed_to_support(*p) {
+                        let contact_obscured =
+                            observed.zip(ground).is_some_and(|(window, (feet, _, scale))| {
+                                let contact = if p.on_rail() {
+                                    rail_contact_rect(window, feet[0], scale, p.offset()[0])
+                                } else if p.phase() == pawkit_pet::window_perch::PerchPhase::Spring {
+                                    spring_contact_rect(window, t.contact)
+                                } else {
+                                    wall_contact_rect(window, feet, scale, p.offset())
+                                };
+                                !perch::exposed(window.id, contact)
+                            });
+                        if p.on_rail() {
+                            let leaving = transferring
+                                || self.bag_play.busy()
+                                || self.window_perch.deferred.is_some();
+                            p.set_rail_obscured(contact_obscured, leaving);
+                        } else if contact_obscured {
+                            self.lose_perch_support();
+                        }
+                    }
                 } else {
                     if observed.is_none() && perch::withdrawn(window_id) {
                         self.discard_window_trails(window_id);
@@ -771,7 +855,6 @@ impl CompanionApp {
             && idle_for_invitation(self.stage.behavior.phase, self.stage.behavior.current)
             && self.stage.behavior.active_sitting_action.is_none()
             && self.active_drawer.is_none()
-            && !self.settings_ui.open
         {
             if let Some(s) = self.visible_landing(w, None) {
                 self.window_perch.invitation = Invitation::default();
@@ -787,6 +870,17 @@ impl CompanionApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unobstructed_landing(
+        window: LedgeWindow,
+        ground: [i32; 2],
+        scale: f64,
+        anchor: Option<Anchor>,
+        walking_x: f64,
+    ) -> Option<Landing> {
+        choose_landing(window, ground, scale, anchor, walking_x, |_| true)
+    }
+
     fn fixture(dpi: f64, left: i32) -> (LedgeWindow, [i32; 2]) {
         let p = |v: f64| (v * dpi).round() as i32;
         (
@@ -803,6 +897,71 @@ mod tests {
         )
     }
     #[test]
+    fn an_obstructed_near_edge_can_use_the_other_side() {
+        let (mut window, _) = fixture(1.0, 0);
+        window.bounds = [240, 180, 760, 640];
+        let feet = [200, 530];
+        let preferred = unobstructed_landing(window, feet, 1.0, None, 0.0).unwrap();
+        assert!(!preferred.anchor.left);
+
+        let route = choose_landing(window, feet, 1.0, None, 0.0, |spot| spot.anchor.left).unwrap();
+        assert!(route.anchor.left);
+        assert!(matches!(route.approach, Approach::Wall { .. }));
+        assert!(route.rail.rest[0] < route.rail.entry_x);
+
+        assert!(choose_landing(window, feet, 1.0, Some(preferred.anchor), 0.0, |spot| {
+            spot.anchor.left
+        }).is_none());
+        assert!(choose_landing(window, feet, 1.0, None, 0.0, |_| false).is_none());
+    }
+
+    #[test]
+    fn opening_a_transient_panel_keeps_the_normal_window_available() {
+        let now = Instant::now();
+        let (normal, feet) = fixture(1.0, 0);
+        let popup = LedgeWindow {
+            id: WindowId { handle: 2, ..normal.id },
+            ..normal
+        };
+        let mut openings = vec![OpenWindow::new(normal.id, now), OpenWindow::new(popup.id, now)];
+        let observe = |id| (id == normal.id).then_some(normal);
+        let route = |window| unobstructed_landing(window, feet, 1.0, None, 0.0);
+
+        assert!(newest_usable_opening(&mut openings, now, observe, route).is_none());
+        let (selected, _) = newest_usable_opening(&mut openings, now + OPEN_SETTLE, observe, route)
+            .unwrap();
+        assert_eq!(selected.id, normal.id);
+        assert_eq!(openings.len(), 2);
+        newest_usable_opening(&mut openings, now + OPEN_FRAME_WAIT, observe, route).unwrap();
+        assert_eq!(openings.len(), 1);
+    }
+
+    #[test]
+    fn the_newest_settled_reachable_window_is_preferred() {
+        let now = Instant::now();
+        let (first, feet) = fixture(1.0, 0);
+        let mut latest = LedgeWindow {
+            id: WindowId { handle: 2, ..first.id },
+            moving: true,
+            ..first
+        };
+        let mut openings = vec![OpenWindow::new(first.id, now), OpenWindow::new(latest.id, now)];
+        let route = |window| unobstructed_landing(window, feet, 1.0, None, 0.0);
+        let observe = |id| Some(if id == first.id { first } else { latest });
+
+        assert!(newest_usable_opening(&mut openings, now, observe, route).is_none());
+        let (selected, _) = newest_usable_opening(&mut openings, now + OPEN_SETTLE, observe, route)
+            .unwrap();
+        assert_eq!(selected.id, first.id);
+        latest.moving = false;
+        let observe = |id| Some(if id == first.id { first } else { latest });
+        let (selected, _) = newest_usable_opening(
+            &mut openings, now + OPEN_SETTLE * 2, observe, route,
+        ).unwrap();
+        assert_eq!(selected.id, latest.id);
+    }
+
+    #[test]
     fn opening_another_window_finishes_the_ascent_and_walk_before_leaving() {
         use pawkit_pet::window_perch::PerchPhase::*;
         for phase in [Spring, Mount, Climb, Crest, Catch, StepIn, Settle] {
@@ -814,7 +973,7 @@ mod tests {
             let rail = Rail { entry_x: 220.0, rest: [620.0, -250.0], base_gap: 0.0 };
             let mut pet = WindowPerch::on_window(rail, false, approach);
             let (window, feet) = fixture(1.0, 0);
-            let target = landing(window, feet, window.work, 1.0, None, 0.0).unwrap();
+            let target = unobstructed_landing(window, feet, 1.0, None, 0.0).unwrap();
             for _ in 0..2000 {
                 if pet.phase() == phase { break; }
                 assert!(pet.advance(1.0 / 60.0));
@@ -846,8 +1005,8 @@ mod tests {
         for scale in [0.4, 1.0, 1.5] {
             let (w, mut ground) = fixture(scale, -1600);
             ground[0] = w.bounds[0] - (80.0 * scale) as i32;
-            let old = landing(w, ground, w.work, scale, None, 0.0).unwrap();
-            let new = landing(w, ground, w.work, scale, None, 710.0).unwrap();
+            let old = unobstructed_landing(w, ground, scale, None, 0.0).unwrap();
+            let new = unobstructed_landing(w, ground, scale, None, 710.0).unwrap();
             assert!(!old.anchor.left && new.anchor.left);
             assert!(new.rail.entry_x > old.rail.entry_x);
         }
@@ -877,11 +1036,11 @@ mod tests {
             for x in [205.0, 460.0] {
                 let (mut w, mut g) = fixture(dpi, origin);
                 g[0] = origin + (x * dpi) as i32;
-                let l = landing(w, g, w.work, dpi, None, 0.0).unwrap();
+                let l = unobstructed_landing(w, g, dpi, None, 0.0).unwrap();
                 w.bounds[1] += 4;
                 w.bounds[0] += 3;
                 w.bounds[2] += 9;
-                let next = landing(w, g, w.work, dpi, Some(l.anchor), 0.0).unwrap();
+                let next = unobstructed_landing(w, g, dpi, Some(l.anchor), 0.0).unwrap();
                 let entry = f64::from(g[0]) + next.rail.entry_x * dpi;
                 assert!((entry - f64::from(next.contact[0])).abs() <= 1.0);
                 assert_eq!((f64::from(g[1]) + next.rail.rest[1] * dpi).round() as i32, w.bounds[1]);
@@ -899,16 +1058,16 @@ mod tests {
                 w.work = [-2400, 0, 0, 1600];
                 w.bounds = [-2100, 280, -300, 910];
                 let ground = [if left { -180 } else { -2220 }, 530];
-                let full = landing(w, ground, w.work, scale, None, 0.).unwrap();
+                let full = unobstructed_landing(w, ground, scale, None, 0.).unwrap();
                 assert_eq!(full.anchor.left, left);
                 assert!(((full.rail.entry_x - full.rail.rest[0]).abs() - (1800. / scale - 2. * (STANCE + 8.))).abs() < 0.01);
                 if left { w.bounds[0] -= 800; } else { w.bounds[2] += 800; }
-                let clipped = landing(w, ground, w.work, scale, None, 0.).unwrap();
+                let clipped = unobstructed_landing(w, ground, scale, None, 0.).unwrap();
                 let expected = if left { -2400. + (STANCE + 8.) * scale } else { -(STANCE + 8.) * scale };
                 assert!((f64::from(ground[0]) + clipped.rail.rest[0] * scale - expected).abs() < 0.01);
                 w.bounds[0] += 35;
                 w.bounds[2] += 35;
-                let carried = landing(w, ground, w.work, scale, Some(clipped.anchor), 0.).unwrap();
+                let carried = unobstructed_landing(w, ground, scale, Some(clipped.anchor), 0.).unwrap();
                 assert!(((carried.rail.rest[0] - clipped.rail.rest[0]) * scale - 35.).abs() < 0.01);
             }
         }
@@ -920,7 +1079,7 @@ mod tests {
             window.bounds = [230, 270, 700, 510];
             for gx in [40, 310, 640, 900] {
                 let ground = [gx, 300];
-                let landing = landing(window, ground, window.work, scale, None, 0.0).unwrap();
+                let landing = unobstructed_landing(window, ground, scale, None, 0.0).unwrap();
                 let dir = if landing.anchor.left { -1. } else { 1. };
                 let edge = if landing.anchor.left { 700. } else { 230. };
                 let Approach::Jump { from_x } = landing.approach else { panic!("low ledge") };
@@ -939,20 +1098,20 @@ mod tests {
             g[0] = origin + px(85.);
             w.bounds = [origin + px(530.), px(430.), origin + px(960.), px(665.)];
             assert!(
-                matches!(landing(w,g,w.work,dpi,None,0.0).unwrap().approach,Approach::Jump{from_x}
+                matches!(unobstructed_landing(w, g, dpi,None,0.0).unwrap().approach,Approach::Jump{from_x}
                     if f64::from(g[0]) + (from_x + FOREPAW_FROM_CENTER) * dpi < f64::from(w.bounds[0]))
             );
             w.bounds[1] = px(200.);
-            let high = landing(w, g, w.work, dpi, None, 0.0).unwrap();
+            let high = unobstructed_landing(w, g, dpi, None, 0.0).unwrap();
             assert!(
                 matches!(high.approach,Approach::Wall{edge_x} if (edge_x-(f64::from(w.bounds[0]-g[0])/dpi)).abs()<0.01)
             );
             w.bounds[3] = px(310.);
-            assert!(landing(w, g, w.work, dpi, None, 0.0).unwrap().rail.base_gap > 0.0);
+            assert!(unobstructed_landing(w, g, dpi, None, 0.0).unwrap().rail.base_gap > 0.0);
             // Raising an occupied window does not take the rail away from a resting cat.
-            assert!(landing(w, g, w.work, dpi, Some(high.anchor), 0.0).is_some());
+            assert!(unobstructed_landing(w, g, dpi, Some(high.anchor), 0.0).is_some());
             w.bounds = [origin, px(200.), origin + px(1000.), px(665.)];
-            assert!(landing(w, g, w.work, dpi, None, 0.0).is_none());
+            assert!(unobstructed_landing(w, g, dpi, None, 0.0).is_none());
         }
     }
 
@@ -1086,5 +1245,27 @@ mod tests {
         assert!(drag.sample(key_up + SETTLE, end, g, 1.0));
         end.bounds[2] += 100;
         assert!(!moved_toward_pet(origin, end, g, 1.0));
+    }
+
+    #[test]
+    fn wall_and_spring_contact_rects_clamp_to_window_frame() {
+        let (window, ground) = fixture(1.0, 0);
+        // bounds = [100, 430, 630, 680], ground = [420, 550]
+        assert_eq!(
+            wall_contact_rect(window, ground, 1.0, [-400.0, 200.0]),
+            [100, 679, 101, 680]
+        );
+        assert_eq!(
+            wall_contact_rect(window, ground, 1.0, [400.0, -400.0]),
+            [629, 430, 630, 431]
+        );
+        assert_eq!(
+            wall_contact_rect(window, ground, 1.0, [-320.0, -50.0]),
+            [100, 500, 101, 501]
+        );
+        assert_eq!(
+            spring_contact_rect(window, [630, 430]),
+            [629, 430, 630, 431]
+        );
     }
 }

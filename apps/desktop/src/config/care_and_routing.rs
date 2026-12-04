@@ -58,9 +58,9 @@ pub enum DesktopSkinPreset {
     WarmPorcelain,
     #[serde(alias = "mist_mica", alias = "glass_light", alias = "frosted_glass")]
     MistMica,
-    #[default]
     #[serde(alias = "mocha_night", alias = "graphite_night", alias = "dark", alias = "glass_dark")]
     MochaNight,
+    #[default]
     #[serde(alias = "fluid_cloud", alias = "fluid")]
     FluidCloud,
     #[serde(alias = "sakura_mist", alias = "sakura", alias = "blush")]

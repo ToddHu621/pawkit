@@ -37,7 +37,8 @@ impl PawPanelState {
                     | (u8::from(self.music_volume_open) << 2)
             }
             PawTab::Todo => {
-                u8::from(self.todo_composer == TodoComposer::Add) | (u8::from(self.todo_repeat_open) << 1)
+                u8::from(self.todo_time_open)
+                    | (u8::from(matches!(self.todo_composer, TodoComposer::Edit { .. })) << 1)
             }
             PawTab::Water => u8::from(self.water_beads_view),
             PawTab::Weather => {

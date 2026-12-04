@@ -198,8 +198,8 @@ impl CompanionApp {
                 } else {
                     0.5
                 };
-                if monitor.is_some() {
-                    self.settings.paw_top_monitor = monitor;
+                if let Some(index) = monitor {
+                    self.remember_paw_display(index);
                 }
                 self.queue_settings_save();
             }

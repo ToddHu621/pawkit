@@ -62,7 +62,7 @@ pub(super) fn front_paw_textures(painter: &Painter, stage: &StageEvaluator, tabb
 }
 
 fn paw_hit_radius(half_width: f32, scale: f32) -> f32 {
-    (half_width * 0.78).max(7.0) * scale
+    half_width.max(7.0) * scale
 }
 
 pub(super) type PawBands = [(Pos2, f32, f32); 6];

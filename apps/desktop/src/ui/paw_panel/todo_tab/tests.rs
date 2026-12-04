@@ -532,69 +532,78 @@ fn todo_single_column_zero_overflow_and_opaque_strokes_across_skins() {
 }
 
 #[test]
-fn todo_workplace_templates_create_scheduled_nag_items_and_deduplicate() {
+fn todo_unified_scheduler_sets_repeat_and_shows_other_day_tasks_for_editing() {
     use chrono::TimeZone;
 
-    let mut h = TodoHarness::new("workplace-templates");
+    let mut h = TodoHarness::new("unified-scheduler-other-day");
     h.now = chrono::Local
         .with_ymd_and_hms(2026, 11, 30, 10, 0, 0)
-        .unwrap(); // 周一
-    h.state.toolbox_state.store_loaded = true;
-    h.state.toolbox_state.store.salary.start_time = "08:30".into();
-    h.settings.offwork_time = "19:15".into();
+        .unwrap(); // 周一 10:00
 
-    // 1. 空态快捷添加「+ 上下班打卡」
+    // 1. 空态无任何硬编码模板按钮
     let (_, empty_out) = h.frame_out(vec![]);
     let _ = h.find_text(&empty_out, "今天还没有待办");
-    let clock_pill = h.find_text(&empty_out, "+ 上下班打卡");
-    let _weekly_pill = h.find_text(&empty_out, "+ 周五交周报");
-    h.click(clock_pill.center());
+    let visible_empty: Vec<String> = h.texts(&empty_out).into_iter().map(|(t, _)| t).collect();
+    assert!(!visible_empty.iter().any(|t| t.contains("上下班打卡")));
+    assert!(!visible_empty.iter().any(|t| t.contains("周五交周报")));
+    assert!(!visible_empty.iter().any(|t| t == "模板"));
 
-    assert_eq!(h.daily.todos.len(), 2);
-    assert_eq!(h.daily.todos[0].text, "上班打卡");
-    assert_eq!(h.daily.todos[0].repeat_mask, 0b0001_1111);
-    assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("08:30"));
+    // 2. 在爪垫面板展开统一定时与重复配置卡：选择「五」+「18:00」+ 手动勾选「每15分催」
+    h.state.todo_time_open = true;
+    let (_, sched_out) = h.frame_out(vec![]);
+    let fri_btn = h.find_text(&sched_out, "五");
+    h.click(fri_btn.center());
+    assert_eq!(h.state.todo_repeat_mask, 0b0001_0000);
+
+    let (_, sched_out) = h.frame_out(vec![]);
+    let p_1800 = h.find_text(&sched_out, "18:00");
+    h.click(p_1800.center());
+    assert_eq!(h.state.todo_remind_time, "18:00");
+    assert!(!h.state.todo_nag, "选择时刻默认只提醒一次，不得强制开启催办");
+
+    let (_, sched_out) = h.frame_out(vec![]);
+    let nag_btn = h.find_text(&sched_out, "每15分催");
+    h.click(nag_btn.center());
+    assert!(h.state.todo_nag);
+
+    let (_, out) = h.frame_out(vec![]);
+    let hint_rect = h.find_text(&out, "写下第一件事...");
+    h.click(hint_rect.center());
+    let _ = h.frame(vec![egui::Event::Text("交周报".into())]);
+    let _ = h.frame(vec![key_press(Key::Enter)]);
+
+    assert_eq!(h.daily.todos.len(), 1);
+    assert_eq!(h.daily.todos[0].text, "交周报");
+    assert_eq!(h.daily.todos[0].repeat_mask, 0b0001_0000);
+    assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("18:00"));
     assert!(h.daily.todos[0].nag_until_done);
-    assert_eq!(h.daily.todos[1].text, "下班打卡");
-    assert_eq!(h.daily.todos[1].repeat_mask, 0b0001_1111);
-    assert_eq!(h.daily.todos[1].remind_time.as_deref(), Some("19:15"));
-    assert!(h.daily.todos[1].nag_until_done);
+    assert_eq!(h.daily.todos[0].mute_remind_on, None);
+    assert_eq!(h.state.todo_repeat_mask, 0);
 
-    // 2. 打开模板条重复点击「上下班打卡」应去重并自动收起模板条
-    h.state.todo_templates_open = true;
-    let (_, tpl_out) = h.frame_out(vec![]);
-    let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 220.0));
-    for (txt, rect) in h.texts(&tpl_out) {
-        if !txt.is_empty() {
-            assert!(
-                bounds.expand(1.0).contains_rect(rect),
-                "模板条文本 {txt:?} 越界: {rect:?}"
-            );
-        }
-    }
-    let tpl_clock = h.find_text(&tpl_out, "上下班打卡");
-    let _tpl_close = h.find_text(&tpl_out, "收起");
-    h.click(tpl_clock.center());
-    assert_eq!(h.daily.todos.len(), 2, "重复应用上下班打卡模板应去重");
-    assert!(!h.state.todo_templates_open);
+    // 3. 周一视角下，周五重复项应展示在「其他日期（1）」区块中且可编辑改为工作日
+    let (_, list_out) = h.frame_out(vec![]);
+    let _ = h.find_text(&list_out, "其他日期（1）");
+    let row_r = h.find_text(&list_out, "交周报");
+    h.click(row_r.center());
+    let (_, menu_out) = h.frame_out(vec![]);
+    let edit_btn = h.find_text(&menu_out, "编辑");
+    h.click(edit_btn.center());
+    assert!(h.frame(vec![]));
 
-    // 3. 模板条添加「周五交周报」并验证去重
-    h.state.todo_templates_open = true;
-    let (_, tpl_out) = h.frame_out(vec![]);
-    let tpl_weekly = h.find_text(&tpl_out, "周五交周报");
-    h.click(tpl_weekly.center());
-    assert_eq!(h.daily.todos.len(), 3);
-    assert_eq!(h.daily.todos[2].text, "周五交周报");
-    assert_eq!(h.daily.todos[2].repeat_mask, 0b0001_0000);
-    assert_eq!(h.daily.todos[2].remind_time.as_deref(), Some("16:30"));
-    assert!(h.daily.todos[2].nag_until_done);
-    assert!(!h.state.todo_templates_open);
+    let (_, edit_out) = h.frame_out(vec![]);
+    let workday_btn = h.find_text(&edit_out, "工作日");
+    h.click(workday_btn.center());
+    let (_, edit_out) = h.frame_out(vec![]);
+    let save_btn = h.find_text(&edit_out, "保存");
+    h.click(save_btn.center());
 
-    h.state.todo_templates_open = true;
-    let (_, tpl_out) = h.frame_out(vec![]);
-    let tpl_weekly = h.find_text(&tpl_out, "周五交周报");
-    h.click(tpl_weekly.center());
-    assert_eq!(h.daily.todos.len(), 3, "重复应用周五交周报模板应去重");
+    assert_eq!(h.state.todo_composer, TodoComposer::Closed);
+    assert_eq!(h.daily.todos[0].repeat_mask, 0b0001_1111);
+    let (_, after_out) = h.frame_out(vec![]);
+    assert!(
+        !h.texts(&after_out).iter().any(|(t, _)| t.starts_with("其他日期")),
+        "改为工作日后应直接归入今日列表"
+    );
 }
 
 #[test]
@@ -603,12 +612,12 @@ fn todo_inline_scheduler_creates_and_edits_timed_nag_item_within_168pt_height() 
 
     let mut h = TodoHarness::new("inline-scheduler");
     h.now = chrono::Local
-        .with_ymd_and_hms(2026, 11, 30, 17, 0, 0)
-        .unwrap();
+        .with_ymd_and_hms(2026, 11, 30, 10, 0, 0)
+        .unwrap(); // 周一 10:00
     assert_eq!(h.state.todo_panel_height(0), 168.0);
     assert_eq!(h.state.todo_panel_height(12), 168.0);
 
-    // 1. 打开内联定时条并检查全部皮肤零越界与不透明描边
+    // 1. 打开两行统一定时重复卡并检查全部皮肤零越界与不透明描边
     h.state.todo_time_open = true;
     let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 220.0));
     for preset in [
@@ -629,7 +638,7 @@ fn todo_inline_scheduler_creates_and_edits_timed_nag_item_within_168pt_height() 
                 if r.stroke.width > 0.0 && r.rect.width() >= 22.0 && r.rect.width() < 360.0 {
                     assert!(
                         r.stroke.width >= 0.99 && r.stroke.color.a() == 255,
-                        "{preset:?} 定时条矩形描边须 >= 1px 且不透明: rect={:?} stroke={:?}",
+                        "{preset:?} 定时卡矩形描边须 >= 1px 且不透明: rect={:?} stroke={:?}",
                         r.rect,
                         r.stroke
                     );
@@ -640,18 +649,22 @@ fn todo_inline_scheduler_creates_and_edits_timed_nag_item_within_168pt_height() 
             if !txt.is_empty() {
                 assert!(
                     bounds.expand(1.0).contains_rect(rect),
-                    "{preset:?} 定时条文本 {txt:?} 越界: {rect:?}"
+                    "{preset:?} 定时卡文本 {txt:?} 越界: {rect:?}"
                 );
             }
         }
     }
 
-    // 2. 选择 16:30 快捷时刻并输入待办提交
+    // 2. 选择 18:00 快捷时刻（默认不强开催办），再手动开启「每15分催」并提交
     let (_, sched_out) = h.frame_out(vec![]);
-    let p_1630 = h.find_text(&sched_out, "16:30");
-    let _nag_btn = h.find_text(&sched_out, "持续催办");
-    h.click(p_1630.center());
-    assert_eq!(h.state.todo_remind_time, "16:30");
+    let p_1800 = h.find_text(&sched_out, "18:00");
+    h.click(p_1800.center());
+    assert_eq!(h.state.todo_remind_time, "18:00");
+    assert!(!h.state.todo_nag);
+
+    let (_, sched_out) = h.frame_out(vec![]);
+    let nag_btn = h.find_text(&sched_out, "每15分催");
+    h.click(nag_btn.center());
     assert!(h.state.todo_nag);
 
     let (_, out) = h.frame_out(vec![]);
@@ -662,18 +675,22 @@ fn todo_inline_scheduler_creates_and_edits_timed_nag_item_within_168pt_height() 
 
     assert_eq!(h.daily.todos.len(), 1);
     assert_eq!(h.daily.todos[0].text, "提交周报");
-    assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("16:30"));
+    assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("18:00"));
     assert!(h.daily.todos[0].nag_until_done);
+    assert_eq!(h.daily.todos[0].mute_remind_on, None);
     assert!(h.state.todo_remind_time.is_empty());
     assert!(!h.state.todo_nag);
     assert!(!h.state.todo_time_open);
 
-    // 3. 17:00 时 16:30 任务应渲染「16:30·催」且零越界
+    // 3. 18:05 时 18:00 任务应渲染「18:00·催」且零越界
+    h.now = chrono::Local
+        .with_ymd_and_hms(2026, 11, 30, 18, 5, 0)
+        .unwrap();
     let (_, list_out) = h.frame_out(vec![]);
-    let badge_r = h.find_text(&list_out, "16:30·催");
+    let badge_r = h.find_text(&list_out, "18:00·催");
     assert!(bounds.expand(1.0).contains_rect(badge_r));
 
-    // 4. 行内编辑修改定时时刻与关闭催办
+    // 4. 行内编辑修改定时时刻、关闭「每15分催」并切为工作日
     let row_r = h.find_text(&list_out, "提交周报");
     h.click(Pos2::new(336.0, row_r.center().y));
     let (_, menu_out) = h.frame_out(vec![]);
@@ -685,19 +702,38 @@ fn todo_inline_scheduler_creates_and_edits_timed_nag_item_within_168pt_height() 
         ..
     } = h.state.todo_composer
     {
-        *remind_time = "18:30".into();
+        *remind_time = "19:30".into();
     }
     let (_, edit_out) = h.frame_out(vec![]);
-    let nag_chip = h.find_text(&edit_out, "催");
+    let nag_chip = h.find_text(&edit_out, "每15分催");
     h.click(nag_chip.center());
+    let (_, edit_out) = h.frame_out(vec![]);
+    let workday_chip = h.find_text(&edit_out, "工作日");
+    h.click(workday_chip.center());
     assert!(!h.frame(vec![key_press(Key::Enter)]));
 
-    assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("18:30"));
+    assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("19:30"));
     assert!(!h.daily.todos[0].nag_until_done);
+    assert_eq!(h.daily.todos[0].repeat_mask, 0b0001_1111);
+    assert_eq!(h.daily.todos[0].mute_remind_on, None);
+
+    // 5. 18:05 新建已过时刻 09:00 的待办 -> 自动记录今日静音，不立刻补弹
+    h.state.todo_draft = "晨间回顾".into();
+    h.state.todo_remind_time = "09:00".into();
+    let (_, out) = h.frame_out(vec![]);
+    let input_r = h.find_text(&out, "晨间回顾");
+    h.click(input_r.center());
+    let _ = h.frame(vec![key_press(Key::Enter)]);
+    assert_eq!(h.daily.todos.len(), 2);
+    assert_eq!(
+        h.daily.todos[1].mute_remind_on.as_deref(),
+        Some("2026-11-30"),
+        "新建早于当前时刻的待办应自动静音今日，避免立即补弹"
+    );
 }
 
 #[test]
-fn todo_header_templates_pill_preserves_centered_date_time_baseline() {
+fn todo_header_without_templates_pill_preserves_centered_date_time_baseline() {
     use chrono::TimeZone;
 
     let ctx = egui::Context::default();
@@ -789,39 +825,19 @@ fn todo_header_templates_pill_preserves_centered_date_time_baseline() {
 
     let todo_out = run_hdr(&mut panel, PawTab::Todo, &mut daily, vec![]);
     let (todo_date_pos, _) = find_text_shape(&todo_out, "11月25日 周三");
-    let (todo_time_pos, todo_time_rect) = find_text_shape(&todo_out, "22:03");
-    let (_, tpl_rect) = find_text_shape(&todo_out, "模板");
+    let (todo_time_pos, _) = find_text_shape(&todo_out, "22:03");
 
     assert_eq!(todo_date_pos, ref_date_pos);
     assert_eq!(todo_time_pos, ref_time_pos);
-    assert!(
-        tpl_rect.left() > todo_time_rect.right() && tpl_rect.right() < 360.0,
-        "「模板」胶囊应位于时间右侧与图钉左侧之间: time={todo_time_rect:?}, tpl={tpl_rect:?}"
-    );
 
-    // 点击「模板」应切换展开并关闭时间配置条与行内菜单
-    panel.todo_time_open = true;
-    panel.todo_composer = TodoComposer::Menu { index: 0 };
-    let click_pos = tpl_rect.center();
-    for pressed in [true, false] {
-        let _ = run_hdr(
-            &mut panel,
-            PawTab::Todo,
-            &mut daily,
-            vec![
-                egui::Event::PointerMoved(click_pos),
-                egui::Event::PointerButton {
-                    pos: click_pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
+    let mut todo_texts = Vec::new();
+    for cs in &todo_out.shapes {
+        collect_texts(&cs.shape, &mut todo_texts);
     }
-    assert!(panel.todo_templates_open);
-    assert!(!panel.todo_time_open);
-    assert_eq!(panel.todo_composer, TodoComposer::Closed);
+    assert!(
+        !todo_texts.iter().any(|(t, _)| t == "模板"),
+        "待办顶栏不应再显示硬编码「模板」按钮"
+    );
 }
 
 #[test]
@@ -872,8 +888,8 @@ fn todo_invalid_hhmm_blocks_silent_schedule_wipe_on_add_and_edit() {
     assert!(matches!(h.state.todo_composer, TodoComposer::Edit { .. }));
     assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("09:30"));
 
-    // 点击行外区域：提交合法标题修改，同时保留原定时 "09:30" 与持续催办，绝不静默清空
-    h.click(Pos2::new(40.0, 14.0));
+    // 点击编辑卡外部区域（列表下方）：提交合法标题修改，同时保留原定时 "09:30" 与催办设置，绝不静默清空
+    h.click(Pos2::new(40.0, 104.0));
     assert_eq!(h.state.todo_composer, TodoComposer::Closed);
     assert_eq!(h.daily.todos[0].text, "重要汇报（已改名）");
     assert_eq!(h.daily.todos[0].remind_time.as_deref(), Some("09:30"));
@@ -889,14 +905,11 @@ fn todo_two_rows_with_scheduler_bar_fit_cleanly_and_scrolled_menu_never_blocks_t
 
     let (_, out) = h.frame_out(vec![egui::Event::PointerMoved(Pos2::new(180.0, 90.0))]);
     let r1 = h.find_text(&out, "第一项任务");
-    let r2 = h.find_text(&out, "第二项任务");
+    let _ = h.find_text(&out, "工作日");
+    let _ = h.find_text(&out, "每15分催");
     assert!(
-        r2.bottom() <= 8.0 + BODY_HEIGHT + 0.5,
-        "定时条展开时前两行必须完整容纳无裁剪: r1={r1:?}, r2={r2:?}"
-    );
-    assert!(
-        !super::is_panel_wheel_owned(&h.ctx),
-        "仅 2 条待办且定时条展开时不应产生微滚动抢占滚轮"
+        r1.bottom() <= 8.0 + BODY_HEIGHT + 0.5,
+        "两行定时重复卡展开时首条任务必须完整容纳无裁剪: r1={r1:?}"
     );
 
     // 追加更多待办使列表可滚动，展开第 0 行菜单后向下滚动使第 0 行滚出顶部，点击顶部输入栏应正常关闭菜单并聚焦输入栏

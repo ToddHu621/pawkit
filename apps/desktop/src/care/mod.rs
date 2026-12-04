@@ -594,6 +594,7 @@ impl HealthAndCareRuntime {
                 t.id == *todo_id
                     && t.scheduled_on(today_date)
                     && !t.is_done(&today_str)
+                    && !t.is_muted_today(&today_str)
                     && t.normalized_remind_time().is_some_and(|rt| {
                         self.todo_last_remind_time
                             .get(todo_id)
@@ -608,6 +609,7 @@ impl HealthAndCareRuntime {
             if todo.id.trim().is_empty()
                 || !todo.scheduled_on(today_date)
                 || todo.is_done(&today_str)
+                || todo.is_muted_today(&today_str)
             {
                 continue;
             }
@@ -617,7 +619,7 @@ impl HealthAndCareRuntime {
             let Some(target_min) = Settings::parse_hhmm(&rt) else {
                 continue;
             };
-            if cur_min < target_min {
+            if cur_min < target_min || focusing || in_lunch {
                 continue;
             }
             let rem_id = reminders::todo_reminder_id(&todo.id);
@@ -665,10 +667,13 @@ impl HealthAndCareRuntime {
                 }
             }
 
+            let deferred_by_lunch = settings.quiet_lunch_enabled
+                && settings.in_quiet_lunch((target_min / 60) as u32, (target_min % 60) as u32)
+                && Settings::parse_hhmm(&settings.quiet_lunch_end)
+                    .is_some_and(|end_m| cur_min >= end_m && cur_min.saturating_sub(end_m) <= 15);
+
             if let Some(&last_ts) = self.todo_last_nudged_unix.get(&todo.id) {
                 if todo.nag_until_done
-                    && !focusing
-                    && !in_lunch
                     && now_unix.saturating_sub(last_ts) >= TODO_RENUDGE_INTERVAL_SECS
                 {
                     self.todo_last_nudged_unix.insert(todo.id.clone(), now_unix);
@@ -680,9 +685,12 @@ impl HealthAndCareRuntime {
                         is_renudge: true,
                     });
                 }
-            } else if todo.nag_until_done || cur_min.saturating_sub(target_min) <= 15 {
-                let is_renudge =
-                    cur_min.saturating_sub(target_min) > 15 || existing_active_reminder_present;
+            } else if todo.nag_until_done
+                || cur_min.saturating_sub(target_min) <= 15
+                || deferred_by_lunch
+            {
+                let is_renudge = (cur_min.saturating_sub(target_min) > 15 && !deferred_by_lunch)
+                    || existing_active_reminder_present;
                 self.todo_last_nudged_unix.insert(todo.id.clone(), now_unix);
                 self.todo_last_remind_time
                     .insert(todo.id.clone(), rt.clone());
@@ -1111,5 +1119,97 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn past_time_guard_mutes_today_and_lunch_or_focus_defers_first_fire_cleanly() {
+        use crate::config::TodoItem;
+        let weather = WeatherPairSnapshot::default();
+        let settings = Settings {
+            water_enabled: false,
+            sedentary_enabled: false,
+            offwork_remind_enabled: false,
+            weather_alerts_enabled: false,
+            quiet_lunch_enabled: true,
+            quiet_lunch_start: "12:00".into(),
+            quiet_lunch_end: "13:30".into(),
+            ..Default::default()
+        };
+
+        // 1. 10:00 新建 09:00 每日待办：今日静音不立刻补弹，次日 09:00 正常触发
+        let muted_today = TodoItem::new_scheduled(
+            "晨间复盘".into(),
+            0b0111_1111,
+            Some("09:00".into()),
+            true,
+        )
+        .with_today_past_guard("2026-11-27", 10 * 60);
+        let muted_id = muted_today.id.clone();
+
+        // 2. 午休期间 (12:15) 的一次性提醒：午休中静默，13:30 午休结束后 15 分钟内补发一次且不重复
+        let lunch_oneshot = TodoItem::new_scheduled(
+            "收快递".into(),
+            0,
+            Some("12:15".into()),
+            false,
+        );
+        let lunch_id = lunch_oneshot.id.clone();
+
+        // 3. 14:00 一次性提醒在专注期间首次触发也被静默，专注结束后 15 分钟窗口内正常弹出
+        let focus_oneshot = TodoItem::new_scheduled(
+            "打个电话".into(),
+            0,
+            Some("14:00".into()),
+            false,
+        );
+        let focus_id = focus_oneshot.id.clone();
+
+        let mut daily = DailyState {
+            today: "2026-11-27".into(),
+            todos: vec![muted_today, lunch_oneshot, focus_oneshot],
+            ..Default::default()
+        };
+        let mut rt = HealthAndCareRuntime::default();
+
+        // 10:05：晨间复盘因今日静音不得弹出
+        let t_1005 = Local.with_ymd_and_hms(2026, 11, 27, 10, 5, 0).unwrap();
+        assert!(rt.tick(1.0, t_1005, false, &settings, &mut daily, &weather).is_empty());
+
+        // 12:20：午休期间不得弹出
+        let t_1220 = Local.with_ymd_and_hms(2026, 11, 27, 12, 20, 0).unwrap();
+        assert!(rt.tick(1.0, t_1220, false, &settings, &mut daily, &weather).is_empty());
+
+        // 13:31：午休刚结束 -> 补发 12:15 一次性提醒，且之后不再重复
+        let t_1331 = Local.with_ymd_and_hms(2026, 11, 27, 13, 31, 0).unwrap();
+        let after_lunch = rt.tick(1.0, t_1331, false, &settings, &mut daily, &weather);
+        assert_eq!(after_lunch.len(), 1);
+        assert!(matches!(
+            &after_lunch[0],
+            CompanionTrigger::TodoDue { todo_id, is_renudge: false, .. } if todo_id == &lunch_id
+        ));
+        let t_1340 = Local.with_ymd_and_hms(2026, 11, 27, 13, 40, 0).unwrap();
+        assert!(rt.tick(1.0, t_1340, false, &settings, &mut daily, &weather).is_empty());
+
+        // 14:00：专注期间首次触发也被静默；14:05 结束专注后正常触发
+        rt.start_focus(25);
+        let t_1400 = Local.with_ymd_and_hms(2026, 11, 27, 14, 0, 0).unwrap();
+        assert!(rt.tick(1.0, t_1400, false, &settings, &mut daily, &weather).is_empty());
+        rt.stop_focus();
+        let t_1405 = Local.with_ymd_and_hms(2026, 11, 27, 14, 5, 0).unwrap();
+        let after_focus = rt.tick(1.0, t_1405, false, &settings, &mut daily, &weather);
+        assert_eq!(after_focus.len(), 1);
+        assert!(matches!(
+            &after_focus[0],
+            CompanionTrigger::TodoDue { todo_id, .. } if todo_id == &focus_id
+        ));
+
+        // 次日 09:00：晨间复盘恢复正常触发
+        let t_next_day = Local.with_ymd_and_hms(2026, 11, 28, 9, 0, 0).unwrap();
+        let next_trigs = rt.tick(1.0, t_next_day, false, &settings, &mut daily, &weather);
+        assert_eq!(next_trigs.len(), 1);
+        assert!(matches!(
+            &next_trigs[0],
+            CompanionTrigger::TodoDue { todo_id, is_renudge: false, .. } if todo_id == &muted_id
+        ));
     }
 }

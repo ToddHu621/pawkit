@@ -194,7 +194,6 @@ impl PawPanelState {
             self.clipboard_tab.reset_interaction();
             self.shelf_tab.close_menu();
             self.todo_time_open = false;
-            self.todo_templates_open = false;
             self.measured_tab_panel_h = None;
             self.refresh_panel_size_hint_for_active_page();
             out.animating = true;
@@ -257,7 +256,6 @@ impl PawPanelState {
             self.clipboard_tab.reset_interaction();
             self.shelf_tab.close_menu();
             self.todo_time_open = false;
-            self.todo_templates_open = false;
             self.measured_tab_panel_h = None;
             self.refresh_panel_size_hint_for_active_page();
             out.commands.push(StageCommand::SetPawTab(tab));

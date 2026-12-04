@@ -3,8 +3,7 @@
 use super::super::tab_helpers::fit_single_line_galley;
 use super::super::todo_theme::TodoPageTheme;
 use super::super::*;
-use super::TodoAction;
-use crate::config::{TodoItem, TodoPreset};
+use crate::config::TodoItem;
 use crate::ui::island_paint;
 use crate::ui::theme::{tfont, tfont_w, Surface, TypeRole};
 
@@ -123,41 +122,39 @@ pub(super) fn paint_action_pill(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_empty_state(
     ui: &mut egui::Ui,
     rect: Rect,
-    templates_open: bool,
-    _work_start: &str,
-    _offwork_time: &str,
     theme: TodoPageTheme,
     s: f32,
-) -> Option<TodoAction> {
+) {
     if !ui.is_rect_visible(rect) {
-        return None;
+        return;
     }
     let label = ui.painter().layout_no_wrap(
         "今天还没有待办".to_owned(),
         tfont(Surface::Panel, TypeRole::Callout, s),
         theme.muted,
     );
-    let show_pills = !templates_open && rect.height() >= 38.0 * s;
-    let show_icon = if show_pills {
-        rect.height() >= 66.0 * s
-    } else {
-        rect.height() >= 38.0 * s
-    };
-    let icon_size = if show_pills { 23.0 * s } else { 19.0 * s };
+    let show_icon = rect.height() >= 44.0 * s;
+    let show_hint = rect.height() >= 66.0 * s;
+    let hint = show_hint.then(|| {
+        ui.painter().layout_no_wrap(
+            "点右侧时钟可设重复周期与定时提醒".to_owned(),
+            tfont(Surface::Panel, TypeRole::Caption, s),
+            theme.muted,
+        )
+    });
+    let icon_size = 22.0 * s;
     let icon_gap = 4.0 * s;
-    let pill_gap = 6.0 * s;
-    let pill_h = 19.0 * s;
+    let hint_gap = 3.0 * s;
 
     let mut total_h = label.size().y;
     if show_icon {
         total_h += icon_size + icon_gap;
     }
-    if show_pills {
-        total_h += pill_gap + pill_h;
+    if let Some(h) = &hint {
+        total_h += hint_gap + h.size().y;
     }
 
     let mut cur_y = (rect.center().y - total_h * 0.5).max(rect.top());
@@ -178,68 +175,33 @@ pub(super) fn render_empty_state(
     );
     cur_y += label_h;
 
-    if !show_pills {
-        return None;
-    }
-
-    cur_y += pill_gap;
-    let items = [
-        (
-            "paw_todo_empty_tpl_clock",
-            "+ 上下班打卡",
-            TodoPreset::WorkClockInOut,
-        ),
-        (
-            "paw_todo_empty_tpl_weekly",
-            "+ 周五交周报",
-            TodoPreset::FridayWeeklyReport,
-        ),
-    ];
-    let widths: Vec<f32> = items
-        .iter()
-        .map(|(_, lbl, _)| {
-            ui.painter()
-                .layout_no_wrap(
-                    (*lbl).to_owned(),
-                    tfont_w(Surface::Panel, TypeRole::Caption, Weight::Medium, s),
-                    theme.secondary,
-                )
-                .size()
-                .x
-                + 12.0 * s
-        })
-        .collect();
-    let between = 7.0 * s;
-    let row_w = widths.iter().sum::<f32>() + between * (widths.len().saturating_sub(1) as f32);
-    let mut px = (cx - row_w * 0.5).max(rect.left() + 4.0 * s);
-    let mut action = None;
-
-    for ((id_salt, lbl, preset), w) in items.into_iter().zip(widths) {
-        if px + w > rect.right() - 2.0 * s {
-            break;
+    if let Some(h) = hint {
+        cur_y += hint_gap;
+        if cur_y + h.size().y <= rect.bottom() + 0.5 {
+            paint_crisp_galley(
+                ui.painter(),
+                Pos2::new(cx - h.size().x * 0.5, cur_y),
+                h,
+                theme.muted,
+            );
         }
-        let pill_rect = Rect::from_min_size(Pos2::new(px, cur_y), Vec2::new(w, pill_h));
-        let resp = ui
-            .interact(pill_rect, ui.make_persistent_id(id_salt), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), lbl)
-        });
-        let hov = resp.hovered() || resp.has_focus();
-        let fill = if hov {
-            theme.pill_hover_bg
-        } else {
-            theme.pill_bg
-        };
-        let ink = if hov { theme.primary } else { theme.secondary };
-        paint_action_pill(ui.painter(), pill_rect, lbl, fill, ink, s);
-        if resp.clicked() {
-            action = Some(TodoAction::ApplyPreset(preset));
-        }
-        px = pill_rect.right() + between;
     }
+}
 
-    action
+pub(super) fn paint_schedule_dot(
+    painter: &egui::Painter,
+    rect: Rect,
+    highlighted: bool,
+    theme: TodoPageTheme,
+    s: f32,
+) {
+    let r = (3.4 * s).max(2.6);
+    let stroke_col = if highlighted {
+        theme.accent
+    } else {
+        theme.muted
+    };
+    painter.circle_stroke(rect.center(), r, Stroke::new((1.25 * s).max(1.0), stroke_col));
 }
 
 fn paint_minimal_checklist_icon(

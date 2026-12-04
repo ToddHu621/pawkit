@@ -594,7 +594,7 @@ fn settings_pm_plan1_hierarchy_banners_pickers_validation_and_safety() {
     assert_eq!(settings.desktop_skin, DesktopSkinPreset::FollowDaylight);
     let confirm_pos = armed.iter().find(|(t, _)| t == "确认恢复？").unwrap().1.center();
     let _ = click_search_about(&mut book, &mut settings, &mut daily, confirm_pos);
-    assert_eq!(settings.desktop_skin, DesktopSkinPreset::MochaNight, "二次确认后应恢复默认皮肤");
+    assert_eq!(settings.desktop_skin, DesktopSkinPreset::FluidCloud, "二次确认后应恢复默认皮肤");
     assert_eq!(settings.profile.name, "汤圆", "恢复默认设置必须保留用户的爱宠档案");
 }
 

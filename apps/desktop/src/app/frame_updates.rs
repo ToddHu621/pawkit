@@ -212,7 +212,7 @@ impl CompanionApp {
                     PersistedReminderKind::Water | PersistedReminderKind::Sedentary => {
                         !quiet_health
                     }
-                    PersistedReminderKind::Todo => !in_lunch,
+                    PersistedReminderKind::Todo => !in_lunch && !quiet_health,
                     PersistedReminderKind::Care => true,
                 });
             for rem in due_snoozed {
@@ -253,7 +253,10 @@ impl CompanionApp {
                         let today_date = now.date_naive();
                         let matched = todo_id.and_then(|tid| {
                             self.daily.todos.iter().find(|t| {
-                                t.id == tid && t.scheduled_on(today_date) && !t.is_done(&today_str)
+                                t.id == tid
+                                    && t.scheduled_on(today_date)
+                                    && !t.is_done(&today_str)
+                                    && !t.is_muted_today(&today_str)
                             })
                         });
                         if let Some(todo) = matched {
@@ -949,6 +952,7 @@ impl CompanionApp {
                 t.id == tid
                     && t.scheduled_on(today_date)
                     && !t.is_done(&today_str)
+                    && !t.is_muted_today(&today_str)
                     && t.normalized_remind_time().is_some()
             })
         };

@@ -281,4 +281,253 @@ mod pet_reminder_tests {
             assert!(render(&mut daily, Some(pointer)).0, "提醒清除后应保持状态文字");
         }
     }
+
+    #[test]
+    fn office_desk_supports_drag_right_click_zoom_and_aligned_hand_cursor() {
+        use crate::assist::mail_otp::MailStatusSnapshot;
+        use crate::assist::safe_clipboard::SafeClipboardService;
+        use crate::care::{Pomodoro, WeatherPairSnapshot};
+        use crate::config::{AssetPaths, DailyState, PawAnchorMode, PawVisibility, Settings};
+        use crate::pet::behavior::{Behavior, StageEvaluator};
+        use crate::pet::jb6_book::Jb6Atlas;
+        use crate::pet::petpack::load_petpack_from_dir;
+        use crate::shell::native_stage::{StageViewport, STAGE_Y_OFFSET};
+        use crate::ui::office::desk as office_desk;
+        use chrono::{Local, TimeZone};
+        use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, Rect, Vec2};
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let siamese = root.join("resources/petpacks/暹罗猫角色包/siamese-seal-point.petpack");
+        let paths = if siamese.is_dir() {
+            load_petpack_from_dir(&siamese).unwrap().1
+        } else {
+            AssetPaths::discover().unwrap()
+        };
+        let mut settings = Settings::default();
+        settings.office_mode = true;
+        settings.compact_mode = false;
+        settings.stage_scale = 0.6;
+        settings.paw_anchor_mode = PawAnchorMode::TopFixed;
+        settings.paw_visibility = PawVisibility::Hidden;
+        settings.paw_reduce_motion = true;
+        if siamese.is_dir() {
+            settings.active_petpack_dir = siamese.to_string_lossy().into_owned();
+        }
+
+        let atlas = Jb6Atlas::load(&paths).unwrap();
+        let mut stage = StageEvaluator::new(atlas, Behavior::new(1, settings.profile.personality));
+        stage.behavior.enter_office();
+        stage.step_frame_without_cursor_gaze(0.016, None, false);
+
+        let now = Local.with_ymd_and_hms(2026, 12, 4, 14, 0, 0).unwrap();
+        let weather = WeatherPairSnapshot::default();
+        let mail = MailStatusSnapshot::default();
+        let clipboard = SafeClipboardService::start(false, || {});
+        let mut daily = DailyState::default();
+        let mut renderer = StageRenderer::default();
+        let extra = office_desk::world_bounds(
+            stage.behavior.x as f32,
+            stage.atlas.office_scene_scale(),
+        );
+        let vp = StageViewport::for_desktop_with_extra(
+            stage.behavior.x as f32,
+            false,
+            settings.stage_scale,
+            false,
+            Some(extra),
+        );
+        renderer.viewport = Some(vp);
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts_and_theme(&ctx);
+        let stage_bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(vp.width, vp.height));
+        let cat_win_x = stage.behavior.x as f32 - vp.cam_x;
+        let ground_in_win = 286.0 + STAGE_Y_OFFSET - vp.cam_y;
+        let desk = office_desk::visible_layout(
+            &settings,
+            &stage,
+            stage_bounds,
+            cat_win_x,
+            ground_in_win,
+            false,
+        )
+        .expect("office desk layout");
+        let kb_center = desk.keyboard.center();
+        let mouse_center = desk.mouse.center();
+
+        let mut run_frame = |renderer: &mut StageRenderer,
+                             stage: &StageEvaluator,
+                             drawer: &mut Option<ActiveDrawer>,
+                             cursor: Option<Pos2>,
+                             events: Vec<Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(stage_bounds),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(1.0);
+            let mut out = None;
+            let _ = ctx.run(input, |ctx| {
+                out = Some(renderer.render(
+                    ctx,
+                    now,
+                    stage,
+                    &settings,
+                    &mut daily,
+                    Pomodoro::Idle,
+                    0.0,
+                    &weather,
+                    &clipboard,
+                    &mail,
+                    &[],
+                    None,
+                    &[],
+                    None,
+                    None,
+                    drawer,
+                    &mut None,
+                    cursor,
+                ));
+            });
+            out.unwrap()
+        };
+
+        let mut drawer = None;
+        // 1. 键盘上按住并拖动超过 5.5pt -> 正常拖动整宠，松手不误开互动抽屉
+        let _ = run_frame(&mut renderer, &stage, &mut drawer, Some(kb_center), vec![Event::PointerMoved(kb_center)]);
+        let _ = run_frame(
+            &mut renderer,
+            &stage,
+            &mut drawer,
+            Some(kb_center),
+            vec![
+                Event::PointerMoved(kb_center),
+                Event::PointerButton {
+                    pos: kb_center,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let dragged_to = kb_center + Vec2::new(14.0, 2.0);
+        let drag_out = run_frame(
+            &mut renderer,
+            &stage,
+            &mut drawer,
+            Some(dragged_to),
+            vec![Event::PointerMoved(dragged_to)],
+        );
+        assert!(drag_out.dragging_window, "按住办公键盘拖动应允许移动宠物");
+        let release_out = run_frame(
+            &mut renderer,
+            &stage,
+            &mut drawer,
+            Some(kb_center),
+            vec![
+                Event::PointerMoved(kb_center),
+                Event::PointerButton {
+                    pos: kb_center,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!release_out.dragging_window);
+        assert_eq!(drawer, None, "拖动键盘结束松手不得误打开互动抽屉");
+
+        // 2. 右键点击办公键盘 -> 打开桌宠互动抽屉
+        let _ = run_frame(
+            &mut renderer,
+            &stage,
+            &mut drawer,
+            Some(kb_center),
+            vec![
+                Event::PointerMoved(kb_center),
+                Event::PointerButton {
+                    pos: kb_center,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            &mut renderer,
+            &stage,
+            &mut drawer,
+            Some(kb_center),
+            vec![
+                Event::PointerMoved(kb_center),
+                Event::PointerButton {
+                    pos: kb_center,
+                    button: PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(drawer, Some(ActiveDrawer::Bed), "右键点击办公键盘应打开互动抽屉");
+        drawer = None;
+
+        // 3. 在办公键盘与鼠标上滚动滚轮 -> 触发桌宠缩放
+        for pt in [kb_center, mouse_center] {
+            let zoom_out = run_frame(
+                &mut renderer,
+                &stage,
+                &mut drawer,
+                Some(pt),
+                vec![
+                    Event::PointerMoved(pt),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, 1.0),
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            assert!(
+                zoom_out
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, StageCommand::ZoomPetAtPointer { .. })),
+                "在办公键鼠 {pt:?} 上滚轮缩放应生效"
+            );
+        }
+
+        // 4. 办公模式下触发顺毛掌心光标时，其 visual_extra_rects_px 必须落在 head.rect 内而非漂移到头顶空域
+        renderer.zoom_hover_until = 0.0;
+        let head = renderer.office_head(desk, &stage, &settings);
+        let head_center_u = 0.5_f32;
+        let head_center_v = 0.50_f32;
+        stage.hand_visible = true;
+        stage.hand_point = [
+            stage.behavior.x - 160.0 + f64::from(head_center_u) * 320.0,
+            stage.behavior.y - 300.0 + f64::from(head_center_v) * 320.0,
+        ];
+        let hand_out = run_frame(&mut renderer, &stage, &mut drawer, None, vec![]);
+        let &(hl, ht, hr, hb) = hand_out
+            .hit_snapshot
+            .visual_extra_rects_px
+            .first()
+            .expect("hand_visible 应登记顺毛光标可视矩形");
+        let hand_center = Pos2::new((hl + hr) as f32 * 0.5, (ht + hb) as f32 * 0.5);
+        let expected = Pos2::new(
+            head.rect.min.x + head_center_u * head.rect.width(),
+            head.rect.min.y + head_center_v * head.rect.height(),
+        );
+        assert!(
+            hand_center.distance(expected) <= 1.5,
+            "办公模式顺毛光标必须锚定在 head.rect 上，而非漂移到猫头上方空域: got={hand_center:?}, expected={expected:?}"
+        );
+    }
 }

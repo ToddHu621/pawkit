@@ -1128,10 +1128,15 @@ impl StageRenderer {
                             },
                         ]);
                         paw_avoid_rects.extend([desk.keyboard, desk.mouse]);
-                        if (over_keyboard
-                            && keyboard.on_hover_cursor(CursorIcon::PointingHand).clicked())
-                            || (over_mouse
-                                && mouse.on_hover_cursor(CursorIcon::PointingHand).clicked())
+                        let kb_clicked = over_keyboard
+                            && keyboard.on_hover_cursor(CursorIcon::PointingHand).clicked();
+                        let mouse_clicked = over_mouse
+                            && mouse.on_hover_cursor(CursorIcon::PointingHand).clicked();
+                        if !self.dragging_window
+                            && !self.dismiss_press_latch
+                            && (kb_clicked
+                                || mouse_clicked
+                                || ((over_keyboard || over_mouse) && secondary_clicked))
                         {
                             clicked_prop = Some(ActiveDrawer::Bed);
                         }
@@ -1283,10 +1288,21 @@ impl StageRenderer {
                                 && !self.paw_panel.contains_pointer(cursor_in_window)))
                     {
                         ctx.set_cursor_icon(CursorIcon::None);
-                        let hp = Pos2::new(
-                            stage.hand_point[0] as f32 + ox,
-                            stage.hand_point[1] as f32 + oy,
-                        );
+                        let hp = if let Some(head) = office_head {
+                            let u = ((stage.hand_point[0] - (stage.behavior.x - 160.0)) / 320.0)
+                                as f32;
+                            let v = ((stage.hand_point[1] - (stage.behavior.y - 300.0)) / 320.0)
+                                as f32;
+                            Pos2::new(
+                                head.rect.min.x + u * head.rect.width(),
+                                head.rect.min.y + v * head.rect.height(),
+                            )
+                        } else {
+                            Pos2::new(
+                                stage.hand_point[0] as f32 + ox,
+                                stage.hand_point[1] as f32 + oy,
+                            )
+                        };
                         visual_extra_rects_px.push(rect_to_px(
                             Rect::from_center_size(hp, Vec2::splat(34.0)),
                             ppp,

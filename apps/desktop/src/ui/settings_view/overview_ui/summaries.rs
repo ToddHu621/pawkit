@@ -485,9 +485,26 @@ pub(in crate::ui::settings_view) fn live_topic_summary(group: SettingGroup, data
             }
         }
         Todos => {
+            let today_date = data.now.date_naive();
             let today = data.now.format("%Y-%m-%d").to_string();
-            let done = data.daily.todos.iter().filter(|t| t.is_done(&today)).count();
-            format!("共 {} 条待办 · 今日已完成 {done} 条", data.daily.todos.len())
+            let today_total = data
+                .daily
+                .todos
+                .iter()
+                .filter(|t| t.scheduled_on(today_date))
+                .count();
+            let done = data
+                .daily
+                .todos
+                .iter()
+                .filter(|t| t.scheduled_on(today_date) && t.is_done(&today))
+                .count();
+            let other = data.daily.todos.len().saturating_sub(today_total);
+            if other > 0 {
+                format!("今日 {today_total} 条（已完成 {done}）· 其他日期 {other} 条")
+            } else {
+                format!("共 {today_total} 条待办 · 今日已完成 {done} 条")
+            }
         }
         Calendar => {
             if s.calendar_enabled {

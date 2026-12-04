@@ -457,8 +457,29 @@ impl CompanionApp {
         self.monitor_areas.pet_drag_monitor(cursor, cursor_area, previous)
     }
 
+    fn saved_paw_display(&self) -> (Option<usize>, Option<bool>) {
+        self.monitor_areas.saved_display(
+            self.settings.paw_top_monitor,
+            self.settings.paw_top_display_id.as_deref(),
+        )
+    }
+
+    fn remember_paw_display(&mut self, index: usize) {
+        self.settings.paw_top_monitor = Some(index);
+        self.settings.paw_top_display_id = self.monitor_areas.display_id(index).map(str::to_owned);
+    }
+
     pub fn refresh_monitor_work_areas(&mut self) -> bool {
-        if !self.monitor_areas.refresh() {
+        let changed = self.monitor_areas.refresh();
+        if self.settings.paw_top_display_id.is_none() {
+            if let Some(id) = self.settings.paw_top_monitor
+                .and_then(|index| self.monitor_areas.display_id(index))
+            {
+                self.settings.paw_top_display_id = Some(id.to_owned());
+                self.queue_settings_save();
+            }
+        }
+        if !changed {
             return false;
         }
         self.last_top_overlap_check = Instant::now() - Duration::from_secs(2);
@@ -1128,8 +1149,7 @@ impl CompanionApp {
             &mut stage_out,
         );
         if self.settings_ui.open {
-            self.settings_ui.saved_monitor_available = self.settings.paw_top_monitor
-                .map(|saved| monitors.iter().any(|monitor| monitor.index == saved));
+            self.settings_ui.saved_monitor_available = self.saved_paw_display().1;
             self.settings_ui.capsule_timer = self.health.pomo.remaining_seconds();
             self.settings_ui.capsule_media_playing = media_playing;
             if self.settings_ui.shows_calendar_settings() {

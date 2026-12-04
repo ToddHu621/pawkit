@@ -93,6 +93,7 @@ pub fn import_config_bundle_from_bytes(
     settings.compact_pos = None;
     settings.edge_dock_anchor_px = None;
     settings.paw_top_monitor = None;
+    settings.paw_top_display_id = None;
     settings.paw_free_monitor = None;
     settings.render_compat_reason.clear();
     if !settings.lyrics_local_dir.is_empty()

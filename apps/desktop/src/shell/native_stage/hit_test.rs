@@ -54,16 +54,21 @@ impl HitSnapshot {
         }
     }
 
+    /// 仅检测是否命中抽屉、气泡、猫爪面板等独立交互卡片（不含猫咪与桌面道具）。
+    pub fn contains_ui_px(&self, x: i32, y: i32) -> bool {
+        !self.hidden
+            && self
+                .ui_rects_px
+                .iter()
+                .any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b)
+    }
+
     /// 仅检测是否命中抽屉、悬浮按钮条或可见道具像素（不含猫咪剪影本身），用于判断“点在弹窗/按钮之外”。
     pub fn contains_ui_or_prop_px(&self, x: i32, y: i32) -> bool {
         if self.hidden {
             return false;
         }
-        if self
-            .ui_rects_px
-            .iter()
-            .any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b)
-        {
+        if self.contains_ui_px(x, y) {
             return true;
         }
         if self.over_caption_buttons(x, y) {

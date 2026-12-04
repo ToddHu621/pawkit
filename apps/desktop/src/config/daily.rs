@@ -18,16 +18,7 @@ pub fn generate_todo_id() -> String {
     format!("todo-{millis:x}-{seq}")
 }
 
-/// 职场常用定时待办一键预设（仅定时提醒，不含周报生成）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TodoPreset {
-    /// 上下班打卡（工作日 上班时间 + 下班时间，持续催办）
-    WorkClockInOut,
-    /// 周五交周报（每周五 16:30，持续催办）
-    FridayWeeklyReport,
-}
-
-/// 轻量待办事项（支持 7 位星期重复掩码、可选定时提醒与持续温和催办，跨天纯函数恢复）。
+/// 轻量待办事项（支持 7 位星期重复掩码、可选定时提醒与每 15 分钟催办，跨天纯函数恢复）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TodoItem {
     #[serde(default)]
@@ -43,9 +34,12 @@ pub struct TodoItem {
     /// 可选定时提醒时刻（"HH:MM"，24 小时制）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remind_time: Option<String>,
-    /// 到点未完成时是否持续挂胶囊/百宝袋并周期温和催办，直到当天勾选完成
+    /// 到点未完成时是否每 15 分钟再提醒一次，直到当天勾选完成
     #[serde(default)]
     pub nag_until_done: bool,
+    /// 当天创建的时刻已早于当前时间时记录当日日期，避免保存瞬间误弹过期提醒（次日自动失效）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute_remind_on: Option<String>,
 }
 
 impl TodoItem {
@@ -72,7 +66,25 @@ impl TodoItem {
             done_on: None,
             remind_time: normalized_time,
             nag_until_done: nag,
+            mute_remind_on: None,
         }
+    }
+
+    /// 若在新建/修改时设定的提醒时刻已经早于当前时间，标记今日静默，避免保存瞬间误弹过期催办。
+    pub fn with_today_past_guard(mut self, today_str: &str, now_minutes: u16) -> Self {
+        if self
+            .remind_minutes()
+            .is_some_and(|target| target < now_minutes)
+        {
+            self.mute_remind_on = Some(today_str.to_owned());
+        } else {
+            self.mute_remind_on = None;
+        }
+        self
+    }
+
+    pub fn is_muted_today(&self, today_str: &str) -> bool {
+        self.mute_remind_on.as_deref() == Some(today_str)
     }
 
     pub fn normalized_remind_time(&self) -> Option<String> {
@@ -85,7 +97,7 @@ impl TodoItem {
     }
 
     pub fn is_due_undone(&self, today: NaiveDate, today_str: &str, now_minutes: u16) -> bool {
-        if !self.scheduled_on(today) || self.is_done(today_str) {
+        if !self.scheduled_on(today) || self.is_done(today_str) || self.is_muted_today(today_str) {
             return false;
         }
         self.remind_minutes()
@@ -258,6 +270,7 @@ impl DailyState {
         item.remind_time = item.normalized_remind_time();
         if item.remind_time.is_none() {
             item.nag_until_done = false;
+            item.mute_remind_on = None;
         }
         let trimmed_id = item.id.trim().to_owned();
         if trimmed_id.is_empty() || self.todos.iter().any(|existing| existing.id == trimmed_id) {
@@ -292,70 +305,6 @@ impl DailyState {
         Some(title)
     }
 
-    pub fn apply_workplace_todo_preset(
-        &mut self,
-        preset: TodoPreset,
-        work_start: &str,
-        offwork_time: &str,
-    ) -> usize {
-        let normalize_or = |raw: &str, fallback: &str| -> String {
-            Settings::parse_hhmm(raw.trim())
-                .map(|m| format!("{:02}:{:02}", m / 60, m % 60))
-                .unwrap_or_else(|| fallback.to_owned())
-        };
-        let mut to_add = Vec::new();
-        match preset {
-            TodoPreset::WorkClockInOut => {
-                let start = normalize_or(work_start, "09:00");
-                let end = normalize_or(offwork_time, "18:00");
-                if !self.todos.iter().any(|t| t.text.trim() == "上班打卡") {
-                    to_add.push(TodoItem::new_scheduled(
-                        "上班打卡".to_owned(),
-                        0b0001_1111,
-                        Some(start),
-                        true,
-                    ));
-                }
-                if !self.todos.iter().any(|t| t.text.trim() == "下班打卡") {
-                    to_add.push(TodoItem::new_scheduled(
-                        "下班打卡".to_owned(),
-                        0b0001_1111,
-                        Some(end),
-                        true,
-                    ));
-                }
-            }
-            TodoPreset::FridayWeeklyReport => {
-                if !self
-                    .todos
-                    .iter()
-                    .any(|t| matches!(t.text.trim(), "周五交周报" | "提交周报"))
-                {
-                    to_add.push(TodoItem::new_scheduled(
-                        "周五交周报".to_owned(),
-                        0b0001_0000,
-                        Some("16:30".to_owned()),
-                        true,
-                    ));
-                }
-            }
-        }
-
-        let added = to_add.len();
-        for mut item in to_add {
-            while item.id.trim().is_empty()
-                || self.todos.iter().any(|existing| existing.id == item.id)
-            {
-                item.id = generate_todo_id();
-            }
-            self.todos.push(item);
-        }
-        if added > 0 {
-            self.save();
-        }
-        added
-    }
-
     pub(crate) fn add_todo(&mut self, draft: &mut String, repeat_mask: u8) -> bool {
         let text = draft.trim();
         if text.is_empty() {
@@ -369,6 +318,15 @@ impl DailyState {
     pub(crate) fn edit_todos(
         &mut self,
         today: &str,
+        edits: impl IntoIterator<Item = TodoEdit>,
+    ) {
+        self.edit_todos_at(today, None, edits);
+    }
+
+    pub(crate) fn edit_todos_at(
+        &mut self,
+        today: &str,
+        now_minutes: Option<u16>,
         edits: impl IntoIterator<Item = TodoEdit>,
     ) {
         let mut changed = false;
@@ -419,12 +377,29 @@ impl DailyState {
                                     (repeat_mask != 0 && was_done).then(|| today.to_owned());
                             }
                             let time_changed = item.remind_time != normalized_time;
+                            let repeat_changed = item.repeat_mask != repeat_mask;
+                            let nag_enabled = !item.nag_until_done && effective_nag;
                             let todo_id = item.id.clone();
                             item.text = text.to_owned();
                             item.repeat_mask = repeat_mask;
                             item.remind_time = normalized_time.clone();
                             item.nag_until_done = effective_nag;
-                            if normalized_time.is_none() || time_changed {
+                            if normalized_time.is_none() {
+                                item.mute_remind_on = None;
+                            } else if time_changed {
+                                let muted_today = now_minutes.is_some_and(|now_m| {
+                                    normalized_time
+                                        .as_deref()
+                                        .and_then(Settings::parse_hhmm)
+                                        .is_some_and(|target| target < now_m)
+                                });
+                                item.mute_remind_on = muted_today.then(|| today.to_owned());
+                            }
+                            if normalized_time.is_none()
+                                || time_changed
+                                || repeat_changed
+                                || nag_enabled
+                            {
                                 self.prune_todo_reminders_for_id(&todo_id);
                             } else if let Some(rt) = &normalized_time {
                                 let expected_rem_id = format!("todo-due-{todo_id}");
@@ -498,6 +473,7 @@ impl DailyState {
             item.remind_time = item.normalized_remind_time();
             if item.remind_time.is_none() {
                 item.nag_until_done = false;
+                item.mute_remind_on = None;
             }
             let trimmed = item.id.trim().to_owned();
             if trimmed.is_empty() || !seen_ids.insert(trimmed.clone()) {

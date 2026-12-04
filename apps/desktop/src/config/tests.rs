@@ -106,7 +106,10 @@ fn paw_settings_defaults_validation_and_backward_compat() {
     assert!(!s.calendar_enabled);
     assert!(!s.calendar_network_enabled);
     assert_eq!(s.effective_paw_color(), PawPreset::SageGreen.base_color());
-    assert_eq!(s.desktop_skin, DesktopSkinPreset::MochaNight);
+    assert_eq!(s.desktop_skin, DesktopSkinPreset::FluidCloud);
+    assert_eq!(s.desktop_skin_opacity_pct, None);
+    assert_eq!(s.desktop_skin_blur_override, None);
+    assert!(s.backdrop_luma_adapt);
     assert_eq!(DesktopSkinPreset::ALL.len(), 8);
     assert_eq!(
         serde_json::from_str::<DesktopSkinPreset>(r#""classic_black""#).unwrap(),
@@ -474,7 +477,7 @@ fn corrupt_settings_file_is_backed_up_before_falling_back_to_default() {
     std::fs::write(&path, raw).expect("write corrupt file");
 
     let (loaded, _migrated) = Settings::load_from_path(&path);
-    assert_eq!(loaded.desktop_skin, DesktopSkinPreset::MochaNight);
+    assert_eq!(loaded.desktop_skin, DesktopSkinPreset::FluidCloud);
 
     let backups: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -535,7 +538,10 @@ fn first_run_clean_install_defaults_and_once_only_settings_open() {
     assert_eq!(first.profile.name, "进宝");
     assert!(first.office_mode, "默认以办公敲键盘模式启动");
     assert_eq!(first.stage_scale_percent(), 80, "默认缩放应为 80%");
-    assert_eq!(first.desktop_skin, DesktopSkinPreset::MochaNight, "默认皮肤应为深空磨砂");
+    assert_eq!(first.desktop_skin, DesktopSkinPreset::FluidCloud, "默认皮肤应为流光幻彩");
+    assert_eq!(first.desktop_skin_opacity_pct, None, "默认不透明度应跟随主题默认（45%）");
+    assert_eq!(first.desktop_skin_blur_override, None, "默认背景模糊应跟随主题（关闭）");
+    assert!(first.backdrop_luma_adapt, "毛玻璃亮度自适应应默认开启");
     assert_eq!(first.paw_anchor_mode, PawAnchorMode::TopFixed, "默认顶部固定灵动岛");
     assert_eq!(first.paw_top_shape, PawTopShape::Capsule, "默认悬浮胶囊态");
     assert_eq!(first.paw_default_tab, PawTab::Music);
@@ -562,7 +568,7 @@ fn first_run_clean_install_defaults_and_once_only_settings_open() {
     let (second, second_save, second_first_run) = Settings::load_from_path_with_first_run(&path);
     assert!(!second_first_run, "落盘后再次启动绝不应重复触发首次安装弹出设置");
     assert!(!second_save, "最新格式二次加载无需冗余写盘");
-    assert_eq!(second.desktop_skin, DesktopSkinPreset::MochaNight);
+    assert_eq!(second.desktop_skin, DesktopSkinPreset::FluidCloud);
     assert_eq!(second.paw_enabled_tabs, first.paw_enabled_tabs);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -579,6 +585,7 @@ fn portable_config_export_and_import_round_trip_and_sanitizes_machine_paths() {
     settings.compact_pos = Some([1200.0, 800.0]);
     settings.edge_dock_anchor_px = Some([2.0, 500.0]);
     settings.paw_top_monitor = Some(2);
+    settings.paw_top_display_id = Some("test-display".into());
     settings.render_compat_reason = "old gpu driver".into();
     settings.lyrics_local_dir = r"Z:\definitely-nonexistent-lyrics-dir-pawkit".into();
     settings.calendar_local_ics_path = r"Z:\definitely-nonexistent.ics".into();
@@ -593,6 +600,7 @@ fn portable_config_export_and_import_round_trip_and_sanitizes_machine_paths() {
     assert!(bundle.settings.full_pos.is_none());
     assert!(bundle.settings.compact_pos.is_none());
     assert!(bundle.settings.paw_top_monitor.is_none());
+    assert!(bundle.settings.paw_top_display_id.is_none());
     assert!(bundle.settings.render_compat_reason.is_empty());
     assert!(bundle.settings.enabled_external_plugins.contains("hello-status"));
 
@@ -943,51 +951,129 @@ fn legacy_todo_json_deserializes_and_sanitize_backfills_ids_and_drops_orphan_rem
 }
 
 #[test]
-fn workplace_todo_presets_are_idempotent_and_normalize_times() {
+fn todo_past_time_guard_and_edit_todos_at_prune_stale_reminders() {
+    let today = "2026-11-27";
+    let fri = NaiveDate::from_ymd_opt(2026, 11, 27).unwrap();
+    let sat = NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
+
+    // 1. 10:00 新建 09:00 每日待办：今日自动静音避免立即补弹，次日恢复触发
+    let past_daily = TodoItem::new_scheduled(
+        "晨会检查".into(),
+        0b0111_1111,
+        Some("09:00".into()),
+        true,
+    )
+    .with_today_past_guard(today, 10 * 60);
+    assert_eq!(past_daily.mute_remind_on.as_deref(), Some(today));
+    assert!(past_daily.is_muted_today(today));
+    assert!(!past_daily.is_due_undone(fri, today, 10 * 60));
+    assert!(!past_daily.is_muted_today("2026-11-28"));
+    assert!(past_daily.is_due_undone(sat, "2026-11-28", 9 * 60));
+
+    // 2. 10:00 新建 14:00 待办：未过期，正常触发
+    let future_item = TodoItem::new_scheduled(
+        "下午评审".into(),
+        0,
+        Some("14:00".into()),
+        false,
+    )
+    .with_today_past_guard(today, 10 * 60);
+    assert_eq!(future_item.mute_remind_on, None);
+    assert!(future_item.is_due_undone(fri, today, 14 * 60));
+
+    // 3. edit_todos_at：修改时间为已过时刻应设今日静音；改为未来时刻解除静音；
+    // 修改 repeat_mask 或开启 nag_until_done 应清理旧 Dismissed 提醒避免继续静默
     let mut daily = DailyState {
-        today: "2026-11-27".into(),
+        today: today.into(),
+        todos: vec![future_item],
         ..Default::default()
     };
-    let added = daily.apply_workplace_todo_preset(TodoPreset::WorkClockInOut, "8:45", "invalid");
-    assert_eq!(added, 2);
-    assert_eq!(daily.todos.len(), 2);
-    assert_eq!(daily.todos[0].text, "上班打卡");
-    assert_eq!(daily.todos[0].repeat_mask, 0b0001_1111);
-    assert_eq!(daily.todos[0].remind_time.as_deref(), Some("08:45"));
-    assert!(daily.todos[0].nag_until_done);
-    assert_eq!(daily.todos[1].text, "下班打卡");
-    assert_eq!(daily.todos[1].repeat_mask, 0b0001_1111);
-    assert_eq!(daily.todos[1].remind_time.as_deref(), Some("18:00"));
-    assert!(daily.todos[1].nag_until_done);
+    let tid = daily.todos[0].id.clone();
+    let rem_id = format!("todo-due-{tid}");
+    daily.reminders.push(PersistedReminder {
+        id: rem_id.clone(),
+        kind: PersistedReminderKind::Todo,
+        state: PersistedReminderState::Dismissed,
+        summary: "下午评审 · 14:00".into(),
+        created_unix: 100,
+        expires_unix: 2000,
+        snooze_until_unix: None,
+        care_task_id: None,
+        todo_id: Some(tid.clone()),
+    });
 
-    // 再次应用上下班打卡应幂等去重
-    assert_eq!(
-        daily.apply_workplace_todo_preset(TodoPreset::WorkClockInOut, "09:00", "18:30"),
-        0
+    // 仅将 repeat_mask 从 0 改为工作日（时刻未变），应清理旧 Dismissed 提醒
+    daily.edit_todos_at(
+        today,
+        Some(10 * 60),
+        vec![TodoEdit::Update {
+            index: 0,
+            text: "下午评审".into(),
+            repeat_mask: 0b0001_1111,
+            remind_time: Some("14:00".into()),
+            nag_until_done: false,
+        }],
     );
-    assert_eq!(daily.todos.len(), 2);
+    assert!(
+        daily.reminders.iter().all(|r| r.id != rem_id),
+        "修改重复周期应清理旧的已忽略提醒"
+    );
+    assert_eq!(daily.todos[0].mute_remind_on, None);
 
-    // 周五交周报预设：每周五 16:30，持续催办，且与「提交周报」互斥去重
-    assert_eq!(
-        daily.apply_workplace_todo_preset(TodoPreset::FridayWeeklyReport, "09:00", "18:00"),
-        1
+    // 重新写入 Dismissed，然后开启 nag_until_done（时刻未变）-> 也应清理旧提醒
+    daily.reminders.push(PersistedReminder {
+        id: rem_id.clone(),
+        kind: PersistedReminderKind::Todo,
+        state: PersistedReminderState::Dismissed,
+        summary: "下午评审 · 14:00".into(),
+        created_unix: 100,
+        expires_unix: 2000,
+        snooze_until_unix: None,
+        care_task_id: None,
+        todo_id: Some(tid.clone()),
+    });
+    daily.edit_todos_at(
+        today,
+        Some(10 * 60),
+        vec![TodoEdit::Update {
+            index: 0,
+            text: "下午评审".into(),
+            repeat_mask: 0b0001_1111,
+            remind_time: Some("14:00".into()),
+            nag_until_done: true,
+        }],
     );
-    let fri_item = daily.todos.last().unwrap();
-    assert_eq!(fri_item.text, "周五交周报");
-    assert_eq!(fri_item.repeat_mask, 0b0001_0000);
-    assert_eq!(fri_item.remind_time.as_deref(), Some("16:30"));
-    assert!(fri_item.nag_until_done);
-    assert_eq!(
-        daily.apply_workplace_todo_preset(TodoPreset::FridayWeeklyReport, "09:00", "18:00"),
-        0
+    assert!(
+        daily.reminders.iter().all(|r| r.id != rem_id),
+        "开启每15分催办应清理旧的已忽略提醒"
     );
 
-    let mut alt = DailyState::default();
-    alt.add_todo_item(TodoItem::new("提交周报".into(), 0b0001_0000));
-    assert_eq!(
-        alt.apply_workplace_todo_preset(TodoPreset::FridayWeeklyReport, "09:00", "18:00"),
-        0
+    // 10:00 将时刻改为 09:30 -> 今日静音；再改为 15:00 -> 解除静音
+    daily.edit_todos_at(
+        today,
+        Some(10 * 60),
+        vec![TodoEdit::Update {
+            index: 0,
+            text: "下午评审".into(),
+            repeat_mask: 0b0001_1111,
+            remind_time: Some("09:30".into()),
+            nag_until_done: true,
+        }],
     );
+    assert_eq!(daily.todos[0].mute_remind_on.as_deref(), Some(today));
+
+    daily.edit_todos_at(
+        today,
+        Some(10 * 60),
+        vec![TodoEdit::Update {
+            index: 0,
+            text: "下午评审".into(),
+            repeat_mask: 0b0001_1111,
+            remind_time: Some("15:00".into()),
+            nag_until_done: true,
+        }],
+    );
+    assert_eq!(daily.todos[0].mute_remind_on, None);
 }
 
 #[test]

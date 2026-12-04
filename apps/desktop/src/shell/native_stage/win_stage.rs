@@ -138,7 +138,11 @@ unsafe extern "system" fn subclass_proc(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
-    note_monitor_layout_message(msg);
+    if note_monitor_layout_message(msg) {
+        if let Some(ctx) = PERCH_REPAINT.get() {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
     if msg == WM_WINDOWPOSCHANGING {
         guard_windowpos_topmost(lp, MAIN_STAGE_KEEP_TOPMOST.load(Ordering::Relaxed));
     }
@@ -213,11 +217,14 @@ unsafe extern "system" fn on_foreground_event(
     if matches!(
         event,
         EVENT_OBJECT_SHOW | EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_HIDE
-            | EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART
+            | EVENT_OBJECT_DESTROY | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED
+            | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
     ) {
         if _obj == OBJID_WINDOW.0 && _child == 0 && !hwnd.0.is_null() {
             let wake = match event {
-                EVENT_OBJECT_SHOW => perch::record_window_open(hwnd),
+                EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND => {
+                    perch::record_window_open(hwnd)
+                }
                 EVENT_OBJECT_LOCATIONCHANGE => {
                     perch::record_support_change(hwnd.0 as isize, SupportChange::Moved)
                         || perch::record_pointer_move(hwnd)
@@ -249,6 +256,9 @@ unsafe extern "system" fn on_foreground_event(
     if pid != 0 && pid != GetCurrentProcessId() {
         LAST_EXTERNAL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         FG_CHANGED.store(true, Ordering::Relaxed);
+        if perch::record_foreground_change() {
+            wake_perch();
+        }
         if TOP_PAW_KEEP_TOPMOST.load(Ordering::Relaxed) {
             let top_raw = TOP_PAW_HWND.load(Ordering::Relaxed);
             if top_raw != 0 {
@@ -558,6 +568,7 @@ pub struct NativeStage {
     hwnd: HWND,
     hook: HWINEVENTHOOK,
     lifetime_hook: HWINEVENTHOOK,
+    cloak_hook: HWINEVENTHOOK,
     minimize_hook: HWINEVENTHOOK,
     location_hook: HWINEVENTHOOK,
     region: StageRegion,
@@ -598,8 +609,28 @@ impl NativeStage {
             Some(on_foreground_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
         let lifetime_hook = unsafe { SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, None,
             Some(on_foreground_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
-        let minimize_hook = unsafe { SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, None,
-            Some(on_foreground_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
+        let cloak_hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_CLOAKED,
+                EVENT_OBJECT_UNCLOAKED,
+                None,
+                Some(on_foreground_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        let minimize_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZESTART,
+                EVENT_SYSTEM_MINIMIZEEND,
+                None,
+                Some(on_foreground_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
         crate::shell::env_sense::perch::set_move_hook_ready(!hook.is_invalid());
         MAIN_STAGE_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         spawn_proximity_watcher(hwnd, cc.egui_ctx.clone());
@@ -608,6 +639,7 @@ impl NativeStage {
             hwnd,
             hook,
             lifetime_hook,
+            cloak_hook,
             minimize_hook,
             location_hook,
             region: StageRegion::default(),
@@ -1102,7 +1134,7 @@ impl Drop for NativeStage {
         crate::shell::env_sense::perch::watch_window_moves(false);
         crate::shell::env_sense::perch::watch_new_windows(false);
         crate::shell::env_sense::perch::watch_support(None);
-        for hook in [self.location_hook, self.lifetime_hook, self.minimize_hook] {
+        for hook in [self.location_hook, self.lifetime_hook, self.cloak_hook, self.minimize_hook] {
             if !hook.is_invalid() {
                 unsafe { let _ = UnhookWinEvent(hook); }
             }
