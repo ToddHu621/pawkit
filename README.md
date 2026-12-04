@@ -13,7 +13,7 @@
 [![Release](https://img.shields.io/github/v/release/ToddHu621/pawkit?style=flat-square&color=E3203A&label=Release)](https://github.com/ToddHu621/pawkit/releases/latest)
 [![Zero Telemetry](https://img.shields.io/badge/Telemetry-Zero-2E8B57?style=flat-square)](#-隐私优先与网络边界)
 
-[⬇️ 立即下载](#-10-秒上手立即下载) · [🐾 桌宠陪伴与定制](#-1-活猫办公陪伴--多形态真宠舞台) · [📈 工位盯盘](#-2-工位无痕盯盘今日行情) · [🧲 灵动岛与插件](#-3-灵动岛停靠皮肤与模块化插件开关) · [🗓️ AI 与效率工具](#️-4-ai-监控与个人时间管理) · [🧰 轻工具与工具箱](#-5-桌面办公轻工具与内置工具箱) · [🔒 隐私边界](#-隐私优先与网络边界) · [🛠️ 源码构建](#️-从源码构建与扩展)
+[立即下载](#-10-秒上手立即下载) · [核心功能](#-功能详解与实机展示) · [桌宠与角色包](#-1-活猫办公陪伴--多形态真宠舞台) · [隐私边界](#-隐私优先与网络边界) · [源码构建](#️-从源码构建与扩展)
 
 </div>
 
@@ -27,6 +27,7 @@
 | --- | --- | --- |
 | **图形安装版（推荐）** | `Pawkit-Setup-v0.2.3-x64.exe` | 标准安装向导，自动创建桌面快捷方式，支持无缝覆盖升级 |
 | **绿色便携版** | `Pawkit-v0.2.3-windows-x64.zip` | 免安装，解压后双击 `pawkit.exe` 即可运行 |
+| **扩展角色包（可选）** | [**`petpacks-v1`**](https://github.com/ToddHu621/pawkit/releases/tag/petpacks-v1)（暹罗猫 / 柴犬） | 软件已内置布偶猫与橘虎斑；其余角色推荐在 **设置 → 桌宠角色** 一键下载，也支持手动下载离线导入 |
 
 > **系统要求**：Windows 10 / 11（64 位），静态链接零外部 C/C++ 运行库依赖。  
 > **关于 Windows SmartScreen 提示**：本项目为个人开源免费软件，暂未购买商业代码签名证书。首次运行若弹出「Windows 已保护你的电脑」，点击 **「更多信息」→「仍要运行」** 即可；所有代码 100% 开源，也可直接拉取源码本地编译验证。
@@ -109,7 +110,7 @@
 - **多平台 AI 额度与会话感知**：
   - **AI 额度监控**：本机只读监测 Codex / Claude / Antigravity / Kimi Code / Kiro / OpenCode / WorkBuddy / Cursor / DeepSeek / GLM / MiniMax / Moonshot / OpenRouter 等 17 个渠道的 Token 用量、套餐余量与余额；
   - **AI Coding 会话追踪**：自动监听 **Codex / Claude Code / Antigravity / WorkBuddy / Cursor / Kiro / OpenCode / Gemini CLI / Cline（含 Roo Code）/ Windsurf / Trae / Qwen Code** 等主流 AI 编程助手的运行、待审批、待提问与完成状态；支持零依赖只读 SQLite / 日志监听、Windows 通知中心兜底，以及设置页**一键接入/移除 Hook**（自动备份原配置，保留自定义 Hook）实现零延迟提醒、一键切回原工作窗口与前台窗口防打扰抑制。
-- **日程、定时待办与番茄专注**：内置月历视图与滚轮时间选择器、临近会议提醒、与顶栏胶囊联动的番茄专注倒计时；待办清单支持 **7 天星期重复掩码、定时提醒（`HH:MM`）、未完成持续温和催办**，以及「上下班打卡 / 周五交周报」等职场快捷模板。
+- **日程、定时待办与番茄专注**：内置月历视图与滚轮时间选择器、临近会议提醒、与顶栏胶囊联动的番茄专注倒计时；待办清单支持 **7 天星期重复掩码、定时提醒（`HH:MM`）与未完成持续温和催办**，在百宝袋与设置中心同步管理。
 
 <div align="center">
 <img src="docs/assets/showcase-4-ai-schedule.jpg" alt="小兜 Pawkit AI 额度与时间管理四宫格：AI 额度与会话、日程安排、待办清单、番茄专注" width="100%" />
