@@ -108,13 +108,13 @@ fn cap_snapshot_maps(snap: &mut StockStateSnapshot, selected: Option<&SecurityId
     cap_map_by_ts(
         &mut snap.quotes,
         MAX_CACHED_MAP_ENTRIES,
-        &is_protected,
+        is_protected,
         |q| q.fetched_at_unix,
     );
     cap_map_by_ts(
         &mut snap.klines,
         MAX_CACHED_MAP_ENTRIES,
-        &is_protected,
+        is_protected,
         |s| s.fetched_at_unix,
     );
     cap_map_by_ts(
@@ -126,7 +126,7 @@ fn cap_snapshot_maps(snap: &mut StockStateSnapshot, selected: Option<&SecurityId
     cap_map_by_ts(
         &mut snap.intraday,
         MAX_CACHED_MAP_ENTRIES,
-        &is_protected,
+        is_protected,
         |s| s.fetched_at_unix,
     );
 }

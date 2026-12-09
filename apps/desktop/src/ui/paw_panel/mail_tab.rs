@@ -5,6 +5,7 @@ use super::tab_helpers::{
 };
 use super::*;
 use crate::assist::mail_otp::{mask_otp_code, MailConnectionPhase, MailPreviewItem};
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::island_paint;
 use crate::ui::settings_view::SettingsSection;
 use crate::ui::theme::{tfont, tfont_w, Surface, TypeRole};
@@ -45,17 +46,25 @@ fn paint_wrapped_mail_text(
     paint_crisp_galley(ui.painter(), rect.min, galley, color);
 }
 
-fn format_mail_relative_time(received_unix: i64, now: DateTime<Local>) -> String {
+fn format_mail_relative_time(received_unix: i64, now: DateTime<Local>, loc: AppLocale) -> String {
     if received_unix <= 0 {
         return String::new();
     }
     let diff = now.timestamp() - received_unix;
     if diff < 60 {
-        "刚刚".into()
+        l_loc(loc, "刚刚", "Now").into()
     } else if diff < 3600 {
-        format!("{}分钟前", diff / 60)
+        if loc.is_english() {
+            format!("{}m ago", diff / 60)
+        } else {
+            format!("{}分钟前", diff / 60)
+        }
     } else if diff < 86_400 {
-        format!("{}小时前", diff / 3600)
+        if loc.is_english() {
+            format!("{}h ago", diff / 3600)
+        } else {
+            format!("{}小时前", diff / 3600)
+        }
     } else if let Some(dt) = DateTime::from_timestamp(received_unix, 0) {
         let local = dt.with_timezone(&Local);
         if local.date_naive() == now.date_naive() {
@@ -115,6 +124,7 @@ impl PawPanelState {
         close_now: &mut bool,
         out: &mut PawFrameOutput,
     ) {
+        let loc = active_locale(ui.ctx());
         let s = active_drawer_scale(ui.ctx());
         let skin = active_desktop_skin(ui.ctx());
         let dom = island_paint::page_domain_colors(PawTab::Mail, &skin);
@@ -133,16 +143,34 @@ impl PawPanelState {
                 ))
         {
             let title = if !enabled {
-                "开启后自动守望验证码与最新邮件"
+                l_loc(
+                    loc,
+                    "开启后自动守望验证码与最新邮件",
+                    "Auto-watch OTPs & latest mail",
+                )
             } else if email.is_empty() {
-                "还没填好收信邮箱"
+                l_loc(loc, "还没填好收信邮箱", "No email address set")
             } else {
-                "邮箱尚未完成授权配置"
+                l_loc(loc, "邮箱尚未完成授权配置", "Email authorization needed")
             };
             let detail = if !enabled {
-                "在设置填好邮箱与客户端授权码，收到的验证码自动提取并 60 秒打码"
+                l_loc(
+                    loc,
+                    "在设置填好邮箱与客户端授权码，收到的验证码自动提取并 60 秒打码",
+                    "Add email & app password in Settings; codes auto-extract and mask in 60s",
+                )
             } else if email.is_empty() {
-                "开启后自动守望验证码与最新邮件，请先填写邮箱地址和授权码"
+                l_loc(
+                    loc,
+                    "开启后自动守望验证码与最新邮件，请先填写邮箱地址和授权码",
+                    "Add your email address and app password in Settings first",
+                )
+            } else if loc.is_english() {
+                mail_snap
+                    .as_ref()
+                    .map(|snap| snap.resolved_detail().trim())
+                    .filter(|text| !text.is_empty() && text.is_ascii())
+                    .unwrap_or("Finish email auth & test connection in Settings")
             } else {
                 mail_snap
                     .as_ref()
@@ -175,7 +203,7 @@ impl PawPanelState {
                     if island_pill_btn_role(
                         ui,
                         "mail_setup_cta",
-                        "绑定邮箱",
+                        l_loc(loc, "绑定邮箱", "Link Mail"),
                         TypeRole::Callout,
                         Weight::Medium,
                         btn_h,
@@ -199,14 +227,24 @@ impl PawPanelState {
         // 2. 连接异常：醒目红/琥珀提示 + 完整折行报错 + 重试/检查设置双按钮
         if matches!(snap_phase, Some(MailConnectionPhase::Error)) {
             let snap = mail_snap.as_ref();
-            let heading = snap
-                .map(|st| st.badge_text.trim())
-                .filter(|t| !t.is_empty())
-                .unwrap_or("邮箱连接异常");
-            let err_detail = snap
-                .map(|st| st.resolved_detail().trim())
-                .filter(|t| !t.is_empty())
-                .unwrap_or("连接邮箱失败，请检查网络连接或客户端授权码设置。");
+            let heading = if loc.is_english() {
+                snap.map(|st| st.badge_text.trim())
+                    .filter(|t| !t.is_empty() && t.is_ascii())
+                    .unwrap_or("Mail Connection Error")
+            } else {
+                snap.map(|st| st.badge_text.trim())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("邮箱连接异常")
+            };
+            let err_detail = if loc.is_english() {
+                snap.map(|st| st.resolved_detail().trim())
+                    .filter(|t| !t.is_empty() && t.is_ascii())
+                    .unwrap_or("Failed to connect. Check network or app password.")
+            } else {
+                snap.map(|st| st.resolved_detail().trim())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("连接邮箱失败，请检查网络连接或客户端授权码设置。")
+            };
             let err_col = ensure_contrast_over(skin.coral, skin.surface, 4.5);
 
             ui.add_space(3.0 * s);
@@ -252,7 +290,7 @@ impl PawPanelState {
                         if island_pill_btn_role(
                             ui,
                             "mail_error_retry",
-                            "重试",
+                            l_loc(loc, "重试", "Retry"),
                             TypeRole::Footnote,
                             Weight::Medium,
                             btn_h,
@@ -269,7 +307,7 @@ impl PawPanelState {
                         if island_pill_btn_role(
                             ui,
                             "mail_error_settings",
-                            "检查设置",
+                            l_loc(loc, "检查设置", "Settings"),
                             TypeRole::Footnote,
                             Weight::Medium,
                             btn_h,
@@ -292,11 +330,19 @@ impl PawPanelState {
 
         // 3. 正在连接/测试中：柔和琥珀状态 + 去设置
         if matches!(snap_phase, Some(MailConnectionPhase::Testing)) {
-            let detail = mail_snap
-                .as_ref()
-                .map(|snap| snap.resolved_detail().trim())
-                .filter(|t| !t.is_empty())
-                .unwrap_or("正在通过加密通道连接收件箱并同步最新邮件");
+            let detail = if loc.is_english() {
+                mail_snap
+                    .as_ref()
+                    .map(|snap| snap.resolved_detail().trim())
+                    .filter(|t| !t.is_empty() && t.is_ascii())
+                    .unwrap_or("Connecting securely to sync your inbox")
+            } else {
+                mail_snap
+                    .as_ref()
+                    .map(|snap| snap.resolved_detail().trim())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("正在通过加密通道连接收件箱并同步最新邮件")
+            };
 
             ui.add_space(4.0 * s);
             egui::Frame::NONE
@@ -314,7 +360,7 @@ impl PawPanelState {
                         ui.painter().circle_filled(dr.center(), 3.6 * s, dom.warn_accent);
                         paint_mail_label(
                             ui,
-                            "正在连接邮箱…",
+                            l_loc(loc, "正在连接邮箱…", "Connecting…"),
                             TypeRole::Headline,
                             Weight::Bold,
                             skin.text_primary,
@@ -334,7 +380,7 @@ impl PawPanelState {
                     if island_pill_btn_role(
                         ui,
                         "mail_connecting_settings",
-                        "去设置",
+                        l_loc(loc, "去设置", "Settings"),
                         TypeRole::Footnote,
                         Weight::Medium,
                         btn_h,
@@ -356,10 +402,20 @@ impl PawPanelState {
 
         // 4. 已连接（或无快照单元测试回退）：顶部精简状态条 + 验证码卡片 + 最近收件箱邮件
         let inbox_total = mail_snap.as_ref().and_then(|snap| snap.inbox_total);
-        let status_prefix = if email.is_empty() { "邮箱" } else { email };
+        let status_prefix = if email.is_empty() {
+            l_loc(loc, "邮箱", "Mail")
+        } else {
+            email
+        };
         let status_line = match inbox_total {
-            Some(total) => format!("{status_prefix} · 收件箱 {total} 封"),
-            None => format!("{status_prefix} · 已连接"),
+            Some(total) => {
+                if loc.is_english() {
+                    format!("{status_prefix} · {total} msgs")
+                } else {
+                    format!("{status_prefix} · 收件箱 {total} 封")
+                }
+            }
+            None => format!("{status_prefix} · {}", l_loc(loc, "已连接", "Connected")),
         };
         let strip_h = 19.0 * s;
         split_row(
@@ -385,7 +441,7 @@ impl PawPanelState {
                 if island_pill_btn_role(
                     ui,
                     "mail_strip_settings",
-                    "设置",
+                    l_loc(loc, "设置", "Settings"),
                     TypeRole::Caption,
                     Weight::Medium,
                     btn_h,
@@ -404,7 +460,7 @@ impl PawPanelState {
                 if island_pill_btn_role(
                     ui,
                     "mail_strip_refresh",
-                    "刷新",
+                    l_loc(loc, "刷新", "Refresh"),
                     TypeRole::Caption,
                     Weight::Medium,
                     btn_h,
@@ -451,7 +507,11 @@ impl PawPanelState {
                         );
                         paint_mail_label(
                             ui,
-                            "已连接 · 正在守望新验证码邮件",
+                            l_loc(
+                                loc,
+                                "已连接 · 正在守望新验证码邮件",
+                                "Connected · Watching for OTPs",
+                            ),
                             TypeRole::Headline,
                             Weight::Bold,
                             skin.text_primary,
@@ -460,7 +520,11 @@ impl PawPanelState {
                     });
                     paint_wrapped_mail_text(
                         ui,
-                        "收到登录验证码后自动呈现，支持一键复制",
+                        l_loc(
+                            loc,
+                            "收到登录验证码后自动呈现，支持一键复制",
+                            "Login codes appear here for one-click copy",
+                        ),
                         TypeRole::Footnote,
                         Weight::Regular,
                         skin.text_muted,
@@ -471,7 +535,7 @@ impl PawPanelState {
                     if island_pill_btn_role(
                         ui,
                         "mail_poll_now_cta",
-                        "立即查信",
+                        l_loc(loc, "立即查信", "Check Now"),
                         TypeRole::Footnote,
                         Weight::Medium,
                         btn_h,
@@ -553,7 +617,11 @@ impl PawPanelState {
                                 },
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0 * s;
-                                    let copy_lbl = if otp.copied { "已复制" } else { "复制" };
+                                    let copy_lbl = if otp.copied {
+                                        l_loc(loc, "已复制", "Copied")
+                                    } else {
+                                        l_loc(loc, "复制", "Copy")
+                                    };
                                     let copy_h = if is_latest {
                                         (24.0 * s).clamp(22.0, 28.0)
                                     } else {
@@ -583,7 +651,11 @@ impl PawPanelState {
                                     }
 
                                     if is_masked {
-                                        let rev_lbl = if is_revealed { "隐藏" } else { "显码" };
+                                        let rev_lbl = if is_revealed {
+                                            l_loc(loc, "隐藏", "Hide")
+                                        } else {
+                                            l_loc(loc, "显码", "Show")
+                                        };
                                         let rev_bg = if is_revealed {
                                             dom.accent_pill_bg
                                         } else {
@@ -647,7 +719,7 @@ impl PawPanelState {
                         ui.add_space(2.0 * s);
                         paint_mail_label(
                             ui,
-                            "最近邮件",
+                            l_loc(loc, "最近邮件", "Recent Mail"),
                             TypeRole::Caption,
                             Weight::Medium,
                             skin.text_muted,
@@ -655,14 +727,14 @@ impl PawPanelState {
                         );
                     }
                     for (idx, item) in recent_mails.iter().take(10).enumerate() {
-                        let rel = format_mail_relative_time(item.received_unix, body.now);
+                        let rel = format_mail_relative_time(item.received_unix, body.now, loc);
                         let sender = if item.sender.trim().is_empty() {
-                            "未知发件人"
+                            l_loc(loc, "未知发件人", "Unknown sender")
                         } else {
                             item.sender.trim()
                         };
                         let raw_subject = if item.subject.trim().is_empty() {
-                            "(无主题)"
+                            l_loc(loc, "(无主题)", "(No subject)")
                         } else {
                             item.subject.trim()
                         };
@@ -716,7 +788,7 @@ impl PawPanelState {
                                             if island_pill_btn_role(
                                                 ui,
                                                 ("mail_row_otp", item.uid, idx),
-                                                "复制验证码",
+                                                l_loc(loc, "复制验证码", "Copy Code"),
                                                 TypeRole::Caption,
                                                 Weight::Medium,
                                                 17.5 * s,

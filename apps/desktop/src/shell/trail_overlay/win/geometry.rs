@@ -25,8 +25,6 @@ pub(super) struct Geometry {
     pub screen: Rect,
     pub anchor: HWND,
     pub dpi: u32,
-    caption_start: i32,
-    caption_bottom: i32,
     obstacles: Vec<Rect>,
 }
 pub(super) enum HostState {
@@ -140,8 +138,6 @@ impl Geometry {
                         screen: display,
                         dpi: dpi.max(96),
                         anchor: desktop_anchor(),
-                        caption_start: display[2],
-                        caption_bottom: display[1],
                         obstacles: Vec::new(),
                     })
                 }
@@ -165,37 +161,6 @@ impl Geometry {
                         return HostState::Hidden;
                     }
                     let dpi = monitor_dpi_for_window(hwnd);
-                    let mut cap = RECT::default();
-                    let mut full = RECT::default();
-                    let system_buttons = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_SYSMENU.0 != 0;
-                    let (caption_start, caption_bottom) = if system_buttons
-                        && GetWindowRect(hwnd, &mut full).is_ok()
-                        && DwmGetWindowAttribute(
-                            hwnd,
-                            DWMWA_CAPTION_BUTTON_BOUNDS,
-                            (&mut cap as *mut RECT).cast(),
-                            size_of::<RECT>() as _,
-                        )
-                        .is_ok()
-                        && cap.right > cap.left
-                        && cap.bottom > cap.top
-                        && (r[0]..r[2]).contains(&(full.left + cap.left))
-                    {
-                        (full.left + cap.left, full.top + cap.bottom)
-                    } else if system_buttons {
-                        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-                        let buttons = if style & (WS_MAXIMIZEBOX.0 | WS_MINIMIZEBOX.0) != 0 {
-                            3
-                        } else {
-                            1
-                        };
-                        (
-                            r[2] - 46 * buttons * dpi as i32 / 96,
-                            r[1] + 32 * dpi as i32 / 96,
-                        )
-                    } else {
-                        (r[2], r[1])
-                    };
                     let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
                     let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
                     let screen = [
@@ -209,8 +174,6 @@ impl Geometry {
                         screen,
                         dpi,
                         anchor: hwnd,
-                        caption_start,
-                        caption_bottom,
                         obstacles: app_obstacles(hwnd),
                     })
                 }
@@ -233,19 +196,12 @@ impl Geometry {
         let inset = (3 * self.dpi as i32 / 96).max(2);
         let strip = match s {
             TrailSurface::Ground => self.bounds,
-            TrailSurface::Top => [
-                l + inset,
-                self.screen[1],
-                self.caption_start.min(r - inset),
-                b,
-            ],
+            // 顶沿花草长在窗口外缘上方，顶沿脚印贴紧窗框最上边，且图层全程 WS_EX_TRANSPARENT 点击穿透；
+            // 不再按右侧标题栏按钮左边界提前截断，避免猫咪从右侧上窗后最开始一段既无花草也无脚印。
+            TrailSurface::Top => [l + inset, self.screen[1], r - inset, b],
             TrailSurface::Left => [self.screen[0], t + inset, r, b - inset],
-            TrailSurface::Right => [
-                l,
-                self.caption_bottom.max(t + inset),
-                self.screen[2],
-                b - inset,
-            ],
+            // 侧边装饰图层全程 WS_EX_TRANSPARENT 点击穿透，右缘同样延伸至顶角附近，避免左右上角脚印不对称缺失。
+            TrailSurface::Right => [l, t + inset, self.screen[2], b - inset],
         };
         intersection(strip, self.screen)
     }
@@ -276,19 +232,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn surface_clips_keep_caption_buttons_and_display_boundaries_clear() {
+    fn surface_clips_keep_corner_trails_and_display_boundaries_clear() {
         let g = Geometry {
             bounds: [-96, 140, 604, 550],
             screen: [0, 0, 1200, 900],
             anchor: HWND::default(),
             dpi: 144,
-            caption_start: 420,
-            caption_bottom: 174,
             obstacles: vec![],
         };
         assert_eq!(g.origin(TrailSurface::Right), [604, 140]);
-        assert_eq!(g.clip(TrailSurface::Top), Some([0, 0, 420, 550]));
-        assert_eq!(g.clip(TrailSurface::Right), Some([0, 174, 1200, 546]));
+        assert_eq!(g.clip(TrailSurface::Top), Some([0, 0, 600, 550]));
+        assert_eq!(g.clip(TrailSurface::Right), Some([0, 144, 1200, 546]));
     }
 
     #[test]
@@ -298,8 +252,6 @@ mod tests {
             screen: [0, 0, 1200, 900],
             anchor: HWND::default(),
             dpi: 96,
-            caption_start: 650,
-            caption_bottom: 142,
             obstacles: vec![
                 [210, 110, 260, 400],
                 [300, 160, 410, 490],

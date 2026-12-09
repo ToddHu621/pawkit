@@ -135,24 +135,53 @@ impl PawPanelState {
             }
         }
 
-        // 分组排序：今日未完成 -> 今日已完成 -> 其他日期重复计划（保证周三新建周五任务立即可见可编辑）
+        // 分组排序：今日未完成 -> 今日已完成 -> 已错过（跨日/过窗未完成的定日单次）-> 即将（未来日期单次）-> 其他日期（非今日重复计划）
         let mut today_ordered = Vec::new();
+        let mut missed_ordered = Vec::new();
+        let mut upcoming_dated_ordered = Vec::new();
         let mut other_day_ordered = Vec::new();
         for (idx, item) in body.daily.todos.iter().enumerate() {
-            if item.scheduled_on(date) {
+            if item.is_missed_on(date, &today, now_minutes) {
+                missed_ordered.push(idx);
+            } else if item.scheduled_on(date) {
                 if !item.is_done(&today) {
                     today_ordered.push(idx);
                 }
-            } else {
+            } else if !item.is_repeating() && item.is_upcoming_on(date) {
+                upcoming_dated_ordered.push(idx);
+            } else if item.is_repeating() {
                 other_day_ordered.push(idx);
-            }
-        }
-        for (idx, item) in body.daily.todos.iter().enumerate() {
-            if item.scheduled_on(date) && item.is_done(&today) {
+            } else {
+                // 已完成的非今日单次待办归入今日末尾或已完成区
                 today_ordered.push(idx);
             }
         }
-        let all_empty = today_ordered.is_empty() && other_day_ordered.is_empty();
+        for (idx, item) in body.daily.todos.iter().enumerate() {
+            if !item.is_missed_on(date, &today, now_minutes)
+                && item.scheduled_on(date)
+                && item.is_done(&today)
+            {
+                today_ordered.push(idx);
+            }
+        }
+        missed_ordered.sort_by(|&a, &b| {
+            let ta = &body.daily.todos[a];
+            let tb = &body.daily.todos[b];
+            ta.due_date
+                .cmp(&tb.due_date)
+                .then_with(|| ta.remind_time.cmp(&tb.remind_time))
+        });
+        upcoming_dated_ordered.sort_by(|&a, &b| {
+            let ta = &body.daily.todos[a];
+            let tb = &body.daily.todos[b];
+            ta.due_date
+                .cmp(&tb.due_date)
+                .then_with(|| ta.remind_time.cmp(&tb.remind_time))
+        });
+        let all_empty = today_ordered.is_empty()
+            && missed_ordered.is_empty()
+            && upcoming_dated_ordered.is_empty()
+            && other_day_ordered.is_empty();
 
         let width = ui.available_width();
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -314,7 +343,11 @@ impl PawPanelState {
                 .show(&mut list_ui, |ui| {
                     ui.spacing_mut().item_spacing.y = ROW_GAP * s;
 
-                    if today_ordered.is_empty() && !other_day_ordered.is_empty() {
+                    if today_ordered.is_empty()
+                        && (!missed_ordered.is_empty()
+                            || !upcoming_dated_ordered.is_empty()
+                            || !other_day_ordered.is_empty())
+                    {
                         let (hint_row, _) = ui.allocate_exact_size(
                             Vec2::new(list_w, SECTION_HEADER_HEIGHT * s),
                             Sense::hover(),
@@ -368,6 +401,136 @@ impl PawPanelState {
                         ) {
                             if action.is_none() {
                                 action = Some(row_act);
+                            }
+                        }
+                    }
+
+                    if !missed_ordered.is_empty() {
+                        let (hdr, _) = ui.allocate_exact_size(
+                            Vec2::new(list_w, SECTION_HEADER_HEIGHT * s),
+                            Sense::hover(),
+                        );
+                        if ui.is_rect_visible(hdr) {
+                            let g = ui.painter().layout_no_wrap(
+                                format!("已错过（{}）", missed_ordered.len()),
+                                tfont(Surface::Panel, TypeRole::Caption, s),
+                                theme.danger,
+                            );
+                            let gx = hdr.left() + 8.0 * s;
+                            let gw = g.size().x;
+                            paint_crisp_galley(
+                                ui.painter(),
+                                Pos2::new(gx, hdr.center().y - g.size().y * 0.5),
+                                g,
+                                theme.danger,
+                            );
+                            let line_x0 = gx + gw + 6.0 * s;
+                            let line_x1 = hdr.right() - 8.0 * s;
+                            if line_x1 > line_x0 + 8.0 * s {
+                                ui.painter().hline(
+                                    line_x0..=line_x1,
+                                    hdr.center().y,
+                                    Stroke::new((1.0 * s).max(1.0), theme.danger_soft),
+                                );
+                            }
+                        }
+                        for &index in &missed_ordered {
+                            let (row, _) = ui.allocate_exact_size(
+                                Vec2::new(list_w, ROW_HEIGHT * s),
+                                Sense::hover(),
+                            );
+                            let item = &body.daily.todos[index];
+                            let is_menu_open = matches!(
+                                self.todo_composer,
+                                TodoComposer::Menu { index: i } if i == index
+                            );
+                            if is_menu_open {
+                                let visible_row = row.intersect(content_rect);
+                                menu_row_rect = visible_row.is_positive().then_some(visible_row);
+                            }
+                            if let Some(row_act) = render_task_row(
+                                ui,
+                                row,
+                                index,
+                                item,
+                                date,
+                                &today,
+                                now_minutes,
+                                true,
+                                is_menu_open,
+                                editing_target_idx == Some(index),
+                                reduce_motion,
+                                theme,
+                                s,
+                            ) {
+                                if action.is_none() {
+                                    action = Some(row_act);
+                                }
+                            }
+                        }
+                    }
+
+                    if !upcoming_dated_ordered.is_empty() {
+                        let (hdr, _) = ui.allocate_exact_size(
+                            Vec2::new(list_w, SECTION_HEADER_HEIGHT * s),
+                            Sense::hover(),
+                        );
+                        if ui.is_rect_visible(hdr) {
+                            let g = ui.painter().layout_no_wrap(
+                                format!("即将（{}）", upcoming_dated_ordered.len()),
+                                tfont(Surface::Panel, TypeRole::Caption, s),
+                                theme.muted,
+                            );
+                            let gx = hdr.left() + 8.0 * s;
+                            let gw = g.size().x;
+                            paint_crisp_galley(
+                                ui.painter(),
+                                Pos2::new(gx, hdr.center().y - g.size().y * 0.5),
+                                g,
+                                theme.muted,
+                            );
+                            let line_x0 = gx + gw + 6.0 * s;
+                            let line_x1 = hdr.right() - 8.0 * s;
+                            if line_x1 > line_x0 + 8.0 * s {
+                                ui.painter().hline(
+                                    line_x0..=line_x1,
+                                    hdr.center().y,
+                                    Stroke::new((1.0 * s).max(1.0), theme.row_hover_border),
+                                );
+                            }
+                        }
+                        for &index in &upcoming_dated_ordered {
+                            let (row, _) = ui.allocate_exact_size(
+                                Vec2::new(list_w, ROW_HEIGHT * s),
+                                Sense::hover(),
+                            );
+                            let item = &body.daily.todos[index];
+                            let is_menu_open = matches!(
+                                self.todo_composer,
+                                TodoComposer::Menu { index: i } if i == index
+                            );
+                            if is_menu_open {
+                                let visible_row = row.intersect(content_rect);
+                                menu_row_rect = visible_row.is_positive().then_some(visible_row);
+                            }
+                            if let Some(row_act) = render_task_row(
+                                ui,
+                                row,
+                                index,
+                                item,
+                                date,
+                                &today,
+                                now_minutes,
+                                false,
+                                is_menu_open,
+                                editing_target_idx == Some(index),
+                                reduce_motion,
+                                theme,
+                                s,
+                            ) {
+                                if action.is_none() {
+                                    action = Some(row_act);
+                                }
                             }
                         }
                     }
@@ -449,7 +612,7 @@ impl PawPanelState {
         // 点击行外区域或按 Esc 关闭行内菜单
         if matches!(self.todo_composer, TodoComposer::Menu { .. }) && action.is_none() {
             let clicked_outside = ui.input(|i| i.pointer.primary_clicked())
-                && menu_row_rect.map_or(true, |r| !ui.rect_contains_pointer(r));
+                && menu_row_rect.is_none_or(|r| !ui.rect_contains_pointer(r));
             let pressed_esc = !ime_active
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
             if clicked_outside || pressed_esc {

@@ -3,6 +3,7 @@
 use super::super::*;
 use crate::assist::ai_quota::{AiDisplayMode, AiProvider};
 use crate::ui::theme::{linear_premul, linear_scale_alpha, tfont_w};
+use chrono::Timelike;
 
 pub(super) const AI_SESSION_COMPLETED_RECENT_SECS: i64 = crate::assist::ai_sessions::COMPLETED_RECENT_SECS;
 const AI_SESSION_MAX_VISIBLE_ORBS: usize = 2;
@@ -578,6 +579,9 @@ pub(super) fn paint_ai_quota_session_overlay(
     }
 }
 
+pub(super) type AiSessionOrbHit = (Rect, Option<crate::assist::ai_sessions::AgentProvider>);
+pub(super) type AiSessionCapsuleStripHit = (Rect, Vec<AiSessionOrbHit>);
+
 /// 异品牌或未开额度环时的独立右侧微标：圆角药丸 `[品牌图标 + 活体波形/状态标]`，与左侧进度圆环造型彻底区隔。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_ai_session_capsule_strip(
@@ -590,10 +594,7 @@ pub(super) fn paint_ai_session_capsule_strip(
     interact_pos: Option<Pos2>,
     detail_alpha: f32,
     s: f32,
-) -> Option<(
-    Rect,
-    Vec<(Rect, Option<crate::assist::ai_sessions::AgentProvider>)>,
-)> {
+) -> Option<AiSessionCapsuleStripHit> {
     let strip_w = ai_session_capsule_strip_width(strip, s);
     let pill_h = 19.5 * s;
     if strip_w <= 0.0 || right_limit - strip_w < content_start + 22.0 * s {
@@ -791,15 +792,16 @@ pub(super) fn paint_ai_session_capsule_strip(
 pub(super) struct CapsuleAiQuotaRing {
     pub(super) account_id: String,
     pub(super) frac: f32,
+    pub(super) extra_rings: Vec<f32>,
     pub(super) arc_col: Color32,
     pub(super) provider: AiProvider,
     pub(super) show_alert_dot: bool,
     pub(super) critical_low: bool,
 }
 
-pub(super) fn pick_capsule_ai_quota_accounts<'a>(
-    settings: &'a Settings,
-) -> Vec<&'a crate::assist::ai_quota::AiAccount> {
+pub(super) fn pick_capsule_ai_quota_accounts(
+    settings: &Settings,
+) -> Vec<&crate::assist::ai_quota::AiAccount> {
     if !settings.capsule_show_ai_quota || !settings.ai_quota.enabled {
         return Vec::new();
     }
@@ -879,11 +881,41 @@ pub(super) fn capsule_ai_quota_rings(
                 AiDisplayMode::Remaining => rem_pct / 100.0,
                 AiDisplayMode::Used => used_pct / 100.0,
             };
-            let arc_col =
-                super::super::ai_quota_tab::quota_semantic_color(used_pct, acc.effective_rgb(), skin);
+            let extra_rings = if settings.ai_quota.capsule_multi_ring {
+                acc_snap
+                    .map(|s| {
+                        let mut wins: Vec<&crate::assist::ai_quota::AiQuotaWindow> =
+                            s.windows.iter().collect();
+                        wins.sort_by_key(|w| w.window_secs.unwrap_or(i64::MAX));
+                        wins.into_iter()
+                            .skip(1)
+                            .take(2)
+                            .map(|w| {
+                                (w.display_pct(settings.ai_quota.display_mode) / 100.0)
+                                    .clamp(0.0, 1.0)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let now_local = chrono::Local::now();
+            let in_offpeak =
+                settings.ai_quota.is_in_offpeak_at(now_local.hour(), now_local.minute());
+            let arc_col = if in_offpeak && !critical_low && used_pct < 80.0 {
+                skin.sage
+            } else {
+                super::super::ai_quota_tab::quota_semantic_color(
+                    used_pct,
+                    acc.effective_rgb(),
+                    skin,
+                )
+            };
             CapsuleAiQuotaRing {
                 account_id: acc.id.clone(),
                 frac: frac.clamp(0.0, 1.0),
+                extra_rings,
                 arc_col,
                 provider: acc.provider,
                 show_alert_dot,

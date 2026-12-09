@@ -98,9 +98,19 @@ fn paw_settings_defaults_validation_and_backward_compat() {
     assert_eq!(s.paw_music_bar_mode, PawMusicBarMode::LyricOrTitle);
     assert_eq!(s.paw_default_tab, PawTab::Music);
     assert_eq!(s.paw_enabled_tabs, Settings::default_paw_enabled_tabs());
-    assert_eq!(s.paw_enabled_tabs.len(), 10);
+    assert_eq!(s.paw_enabled_tabs.len(), 11);
+    assert!(s.paw_enabled_tabs.contains(&PawTab::Perf));
     assert!(s.paw_enabled_tabs.contains(&PawTab::Toolbox));
     assert!(s.paw_treasure_bag_events);
+    assert!(!s.island_sound.enabled, "岛上提示音默认必须关闭");
+    assert_eq!(s.island_sound.volume_pct, 70);
+    assert!(s.island_sound.categories.health);
+    assert!(s.island_sound.categories.todo);
+    assert!(s.island_sound.categories.mail_otp);
+    assert!(s.island_sound.categories.calendar);
+    assert!(!s.island_sound.categories.system_status);
+    assert!(!s.island_sound.categories.messenger);
+    assert!(!s.island_sound.categories.other);
     assert!(!s.paw_reduce_motion);
     assert!(s.lyrics_network_enabled);
     assert!(!s.calendar_enabled);
@@ -198,7 +208,7 @@ fn paw_settings_defaults_validation_and_backward_compat() {
         DesktopSkinPreset::LiquidGlass
     );
     assert_eq!(DesktopSkinPreset::FollowDaylight.label(), "晨昏自动");
-    assert_eq!(PawTab::ALL.len(), 15);
+    assert_eq!(PawTab::ALL.len(), 16);
     assert_eq!(
         serde_json::from_str::<PawTab>(r#""AiQuota""#).unwrap(),
         PawTab::AiQuota
@@ -230,7 +240,8 @@ fn paw_settings_defaults_validation_and_backward_compat() {
     assert!(s.paw_capsule_hover_expand);
     assert_eq!(PawTab::Music.prev(), PawTab::Toolbox);
     assert_eq!(PawTab::Wireless.next(), PawTab::Stock);
-    assert_eq!(PawTab::Stock.next(), PawTab::Toolbox);
+    assert_eq!(PawTab::Stock.next(), PawTab::Perf);
+    assert_eq!(PawTab::Perf.next(), PawTab::Toolbox);
     assert_eq!(PawTab::Toolbox.next(), PawTab::Music);
     assert_eq!(s.effective_capsule_order(), CapsuleWidget::DEFAULT_ORDER.to_vec());
     assert!(s.capsule_show_clock);
@@ -291,42 +302,44 @@ fn paw_settings_defaults_validation_and_backward_compat() {
     assert_eq!(parsed.lyrics_offset_ms, 15_000);
     assert_eq!(parsed.calendar_remind_mins, 60);
 
-    let mut d = DailyState::default();
-    d.reminders = vec![
-        PersistedReminder {
-            id: "valid-water".into(),
-            kind: PersistedReminderKind::Water,
-            state: PersistedReminderState::Pending,
-            summary: "喝水".into(),
-            created_unix: 1000,
-            expires_unix: 2000,
-            snooze_until_unix: None,
-            care_task_id: None,
-            todo_id: None,
-        },
-        PersistedReminder {
-            id: "expired-water".into(),
-            kind: PersistedReminderKind::Water,
-            state: PersistedReminderState::Pending,
-            summary: "过期".into(),
-            created_unix: 1000,
-            expires_unix: 1400,
-            snooze_until_unix: None,
-            care_task_id: None,
-            todo_id: None,
-        },
-        PersistedReminder {
-            id: "dismissed-sit".into(),
-            kind: PersistedReminderKind::Sedentary,
-            state: PersistedReminderState::Dismissed,
-            summary: "忽略".into(),
-            created_unix: 1000,
-            expires_unix: 3000,
-            snooze_until_unix: None,
-            care_task_id: None,
-            todo_id: None,
-        },
-    ];
+    let mut d = DailyState {
+        reminders: vec![
+            PersistedReminder {
+                id: "valid-water".into(),
+                kind: PersistedReminderKind::Water,
+                state: PersistedReminderState::Pending,
+                summary: "喝水".into(),
+                created_unix: 1000,
+                expires_unix: 2000,
+                snooze_until_unix: None,
+                care_task_id: None,
+                todo_id: None,
+            },
+            PersistedReminder {
+                id: "expired-water".into(),
+                kind: PersistedReminderKind::Water,
+                state: PersistedReminderState::Pending,
+                summary: "过期".into(),
+                created_unix: 1000,
+                expires_unix: 1400,
+                snooze_until_unix: None,
+                care_task_id: None,
+                todo_id: None,
+            },
+            PersistedReminder {
+                id: "dismissed-sit".into(),
+                kind: PersistedReminderKind::Sedentary,
+                state: PersistedReminderState::Dismissed,
+                summary: "忽略".into(),
+                created_unix: 1000,
+                expires_unix: 3000,
+                snooze_until_unix: None,
+                care_task_id: None,
+                todo_id: None,
+            },
+        ],
+        ..DailyState::default()
+    };
     d.prune_expired_reminders(1500);
     assert_eq!(d.reminders.len(), 1);
     assert_eq!(d.reminders[0].id, "valid-water");
@@ -366,8 +379,9 @@ fn wireless_tab_migrates_for_full_12_tab_users_and_capsule_order_dedups() {
     let mut s: Settings = serde_json::from_str(legacy_full_12).unwrap();
     assert!(s.migrate_legacy());
     s.sanitize();
-    assert_eq!(s.paw_enabled_tabs.len(), 14);
+    assert_eq!(s.paw_enabled_tabs.len(), 15);
     assert!(s.paw_enabled_tabs.contains(&PawTab::Wireless));
+    assert!(s.paw_enabled_tabs.contains(&PawTab::Perf));
     assert!(s.paw_enabled_tabs.contains(&PawTab::Toolbox));
     let order = s.effective_capsule_order();
     assert_eq!(order.len(), CapsuleWidget::DEFAULT_ORDER.len());
@@ -504,12 +518,14 @@ fn load_from_path_remaps_legacy_peeko_active_petpack_dir_to_pawkit() {
     let pack_new = new_root.join("petpacks").join("siamese-seal-point.petpack");
     std::fs::create_dir_all(&pack_new).unwrap();
 
-    let mut raw = Settings::default();
-    raw.active_petpack_dir = legacy_root
-        .join("petpacks")
-        .join("siamese-seal-point.petpack")
-        .to_string_lossy()
-        .into_owned();
+    let raw = Settings {
+        active_petpack_dir: legacy_root
+            .join("petpacks")
+            .join("siamese-seal-point.petpack")
+            .to_string_lossy()
+            .into_owned(),
+        ..Settings::default()
+    };
     let settings_path = new_root.join("settings.json");
     std::fs::write(&settings_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
 
@@ -557,9 +573,10 @@ fn first_run_clean_install_defaults_and_once_only_settings_open() {
             PawTab::Shelf,
             PawTab::Clipboard,
             PawTab::Wireless,
+            PawTab::Perf,
             PawTab::Toolbox,
         ],
-        "默认百宝袋页签应固定为精选 10 项（含小工具箱）"
+        "默认百宝袋页签应固定为精选 11 项（含系统性能与小工具箱）"
     );
 
     // 模拟首次启动落盘后再次重启：不应再视为首次运行
@@ -576,19 +593,21 @@ fn first_run_clean_install_defaults_and_once_only_settings_open() {
 
 #[test]
 fn portable_config_export_and_import_round_trip_and_sanitizes_machine_paths() {
-    let mut settings = Settings::default();
-    settings.desktop_skin = DesktopSkinPreset::LiquidGlass;
-    settings.desktop_skin_opacity_pct = Some(72);
-    settings.capsule_clock_show_date = true;
-    settings.capsule_clock_show_tz = true;
-    settings.full_pos = Some([-999.0, 420.0]);
-    settings.compact_pos = Some([1200.0, 800.0]);
-    settings.edge_dock_anchor_px = Some([2.0, 500.0]);
-    settings.paw_top_monitor = Some(2);
-    settings.paw_top_display_id = Some("test-display".into());
-    settings.render_compat_reason = "old gpu driver".into();
-    settings.lyrics_local_dir = r"Z:\definitely-nonexistent-lyrics-dir-pawkit".into();
-    settings.calendar_local_ics_path = r"Z:\definitely-nonexistent.ics".into();
+    let mut settings = Settings {
+        desktop_skin: DesktopSkinPreset::LiquidGlass,
+        desktop_skin_opacity_pct: Some(72),
+        capsule_clock_show_date: true,
+        capsule_clock_show_tz: true,
+        full_pos: Some([-999.0, 420.0]),
+        compact_pos: Some([1200.0, 800.0]),
+        edge_dock_anchor_px: Some([2.0, 500.0]),
+        paw_top_monitor: Some(2),
+        paw_top_display_id: Some("test-display".into()),
+        render_compat_reason: "old gpu driver".into(),
+        lyrics_local_dir: r"Z:\definitely-nonexistent-lyrics-dir-pawkit".into(),
+        calendar_local_ics_path: r"Z:\definitely-nonexistent.ics".into(),
+        ..Settings::default()
+    };
     settings.profile.name = "团子".into();
     settings.enabled_external_plugins.insert("hello-status".into());
 
@@ -1172,4 +1191,346 @@ fn settings_parse_hhmm_normalizes_fullwidth_colon_and_rejects_extra_segments() {
     let rejected = TodoItem::new_scheduled("异常时间".into(), 0, Some("09:30:extra".into()), true);
     assert_eq!(rejected.remind_time, None);
     assert!(!rejected.nag_until_done);
+}
+
+#[test]
+fn external_todo_idempotency_tombstone_per_id_undo_and_disk_failure_rollback() {
+    let dir = std::env::temp_dir().join(format!(
+        "pawkit-ext-todo-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("daily-state.json");
+    let _ = std::fs::remove_file(&path);
+    let now = 1_800_000_000i64;
+
+    let mut daily = DailyState {
+        today: "2026-12-07".into(),
+        ..Default::default()
+    };
+
+    // 1. Add external todo A & B with request keys
+    let a = daily
+        .add_external_todo_checked_at(&path, "核对报价单", Some("Codex / MCP".into()), Some("mcp"), Some("k-a"), now)
+        .expect("add A");
+    assert_eq!(a.state, "saved");
+    let b = daily
+        .add_external_todo_checked_at(&path, "整理评审纪要", Some("Codex / MCP".into()), Some("mcp"), Some("k-b"), now + 1)
+        .expect("add B");
+    assert_eq!(b.state, "saved");
+    assert_eq!(daily.todos.len(), 2);
+
+    // 2. Replay same key + same text -> returns original ID, no duplicate
+    let a_replay = daily
+        .add_external_todo_checked_at(&path, "核对报价单", Some("Codex / MCP".into()), Some("mcp"), Some("k-a"), now + 2)
+        .expect("replay A");
+    assert_eq!(a_replay.state, "replayed");
+    assert_eq!(a_replay.id, a.id);
+    assert_eq!(daily.todos.len(), 2);
+
+    // 3. Same key + different text -> KEY_CONFLICT
+    let conflict = daily
+        .add_external_todo_checked_at(&path, "不同内容", Some("Codex / MCP".into()), Some("mcp"), Some("k-a"), now + 3)
+        .unwrap_err();
+    assert_eq!(conflict.code(), "KEY_CONFLICT");
+
+    // 4. Per-ID undo on A removes ONLY A (never accidentally removes newer B) and writes tombstone
+    let undo_a = daily
+        .undo_external_todo_by_id_at(&path, &a.id, now + 4)
+        .expect("undo A");
+    assert!(matches!(undo_a, UndoExternalTodoOutcome::Removed { ref id, .. } if id == &a.id));
+    assert_eq!(daily.todos.len(), 1);
+    assert_eq!(daily.todos[0].id, b.id);
+
+    // 5. Replaying k-a after deletion MUST NOT resurrect A
+    let a_after_del = daily
+        .add_external_todo_checked_at(&path, "核对报价单", Some("Codex / MCP".into()), Some("mcp"), Some("k-a"), now + 5)
+        .expect("tombstone replay");
+    assert_eq!(a_after_del.state, "deleted");
+    assert_eq!(daily.todos.len(), 1);
+
+    // 6. User-modified todo B is protected against silent external undo
+    daily.todos[0].user_modified = true;
+    let undo_b = daily
+        .undo_external_todo_by_id_at(&path, &b.id, now + 6)
+        .expect("undo B checked");
+    assert!(matches!(undo_b, UndoExternalTodoOutcome::UserModified { .. }));
+    assert_eq!(daily.todos.len(), 1);
+
+    // 7. Disk save failure rolls back in-memory mutation completely
+    let bad_path = dir.clone(); // directory path cannot be written as file
+    let save_err = daily
+        .add_external_todo_checked_at(&bad_path, "写盘失败测试", Some("Codex / MCP".into()), Some("mcp"), None, now + 7)
+        .unwrap_err();
+    assert_eq!(save_err.code(), "SAVE_FAILED");
+    assert_eq!(daily.todos.len(), 1, "failed disk save must not leave half-written todo in memory");
+
+    // 8. Legacy rollback readability: saved daily-state.json parses into legacy DailyState struct
+    #[derive(serde::Deserialize)]
+    struct LegacyTodoItem {
+        id: String,
+        text: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyDailyState {
+        today: String,
+        todos: Vec<LegacyTodoItem>,
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let legacy: LegacyDailyState =
+        serde_json::from_slice(&bytes).expect("legacy binary must cleanly parse daily-state.json");
+    assert_eq!(legacy.today, "2026-12-07");
+    assert_eq!(legacy.todos.len(), 1);
+    assert_eq!(legacy.todos[0].id, b.id);
+    assert_eq!(legacy.todos[0].text, "整理评审纪要");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stage2_todo_due_date_upcoming_missed_anti_duplicate_batch_pagination_and_undo_boundaries() {
+    let dir = std::env::temp_dir().join(format!(
+        "pawkit-stage2-todo-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("daily-state.json");
+    let _ = std::fs::remove_file(&path);
+    let now = 1_800_000_000i64;
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+    let today_str = "2026-12-07";
+
+    let mut daily = DailyState {
+        today: today_str.into(),
+        ..Default::default()
+    };
+
+    // 1. Invalid due_date / remind_time rejected cleanly
+    let bad_date = daily
+        .add_external_todo_with_schedule_at(
+            &path,
+            ExternalTodoInput {
+                title: "错日期".into(),
+                due_date: Some("2026-99-99".into()),
+                remind_time: None,
+            },
+            Some("Codex / MCP".into()),
+            Some("mcp"),
+            None,
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(bad_date.code(), "INVALID_ARGUMENT");
+
+    // 2. Dated one-shot todos across yesterday (missed), today, tomorrow (upcoming)
+    let missed_past = daily
+        .add_external_todo_with_schedule_at(
+            &path,
+            ExternalTodoInput {
+                title: "昨日遗留待办".into(),
+                due_date: Some("2026-12-06".into()),
+                remind_time: Some("10:00".into()),
+            },
+            Some("Codex / MCP".into()),
+            Some("mcp"),
+            Some("s2-past"),
+            now,
+        )
+        .expect("add past-due todo");
+    let due_today = daily
+        .add_external_todo_with_schedule_at(
+            &path,
+            ExternalTodoInput {
+                title: "今日定时待办".into(),
+                due_date: Some("2026-12-07".into()),
+                remind_time: Some("16:00".into()),
+            },
+            Some("Codex / MCP".into()),
+            Some("mcp"),
+            Some("s2-today"),
+            now + 1,
+        )
+        .expect("add today todo");
+    let upcoming = daily
+        .add_external_todo_with_schedule_at(
+            &path,
+            ExternalTodoInput {
+                title: "明日即将待办".into(),
+                due_date: Some("2026-12-08".into()),
+                remind_time: Some("09:30".into()),
+            },
+            Some("Codex / MCP".into()),
+            Some("mcp"),
+            Some("s2-upcoming"),
+            now + 2,
+        )
+        .expect("add upcoming todo");
+
+    // Same-day sleep miss check at 16:30 vs on-time at 15:50
+    let page_on_time = daily
+        .list_todos_paginated(today, today_str, 15 * 60 + 50, "all", 0, 20)
+        .expect("list on time");
+    assert_eq!(page_on_time.counts.missed, 1);
+    assert_eq!(page_on_time.counts.today, 1);
+    assert_eq!(page_on_time.counts.upcoming, 1);
+    let page_after_sleep = daily
+        .list_todos_paginated(today, today_str, 16 * 60 + 30, "missed", 0, 20)
+        .expect("list missed after sleep");
+    assert_eq!(page_after_sleep.total, 2, "past-due + today >15m late should both be missed");
+
+    // 3. Anti-duplicate fired_todo_slots persistence
+    assert!(!daily.has_fired_todo_slot(&due_today.id, today_str, "16:00"));
+    assert!(daily.record_fired_todo_slot(&due_today.id, today_str, "16:00"));
+    assert!(!daily.record_fired_todo_slot(&due_today.id, today_str, "16:00"));
+    assert!(daily.has_fired_todo_slot(&due_today.id, today_str, "16:00"));
+
+    // 4. Batch add: empty rejected, >20 rejected, valid batch atomic + idempotent + disk rollback
+    let err_empty = daily
+        .add_external_todo_batch_checked_at(&path, &[], Some("Codex / MCP".into()), Some("mcp"), None, now + 3)
+        .unwrap_err();
+    assert_eq!(err_empty.code(), "INVALID_ARGUMENT");
+
+    let too_many: Vec<ExternalTodoInput> = (0..21)
+        .map(|i| ExternalTodoInput {
+            title: format!("任务 {i}"),
+            due_date: None,
+            remind_time: None,
+        })
+        .collect();
+    let err_over = daily
+        .add_external_todo_batch_checked_at(&path, &too_many, Some("Codex / MCP".into()), Some("mcp"), None, now + 4)
+        .unwrap_err();
+    assert_eq!(err_over.code(), "UNSUPPORTED_VALUE");
+
+    let batch_inputs = vec![
+        ExternalTodoInput {
+            title: "批次项 A".into(),
+            due_date: Some("2026-12-07".into()),
+            remind_time: None,
+        },
+        ExternalTodoInput {
+            title: "批次项 B".into(),
+            due_date: Some("2026-12-09".into()),
+            remind_time: Some("11:00".into()),
+        },
+        ExternalTodoInput {
+            title: "批次项 C".into(),
+            due_date: None,
+            remind_time: None,
+        },
+    ];
+    let batch = daily
+        .add_external_todo_batch_checked_at(
+            &path,
+            &batch_inputs,
+            Some("Codex / MCP".into()),
+            Some("named:codex"),
+            Some("batch-rk-1"),
+            now + 5,
+        )
+        .expect("batch add");
+    assert_eq!(batch.state, "saved");
+    assert_eq!(batch.items.len(), 3);
+    let count_after_batch = daily.todos.len();
+
+    // Replay same batch request_key -> same batch_id, no duplicates
+    let batch_replay = daily
+        .add_external_todo_batch_checked_at(
+            &path,
+            &batch_inputs,
+            Some("Codex / MCP".into()),
+            Some("named:codex"),
+            Some("batch-rk-1"),
+            now + 6,
+        )
+        .expect("batch replay");
+    assert_eq!(batch_replay.state, "replayed");
+    assert_eq!(batch_replay.batch_id, batch.batch_id);
+    assert_eq!(daily.todos.len(), count_after_batch);
+
+    // Same batch request_key with different content -> KEY_CONFLICT
+    let conflict = daily
+        .add_external_todo_batch_checked_at(
+            &path,
+            &batch_inputs[..2],
+            Some("Codex / MCP".into()),
+            Some("named:codex"),
+            Some("batch-rk-1"),
+            now + 7,
+        )
+        .unwrap_err();
+    assert_eq!(conflict.code(), "KEY_CONFLICT");
+
+    // Disk failure on batch rolls back ALL items atomically
+    let bad_path = dir.clone();
+    let batch_save_err = daily
+        .add_external_todo_batch_checked_at(
+            &bad_path,
+            &batch_inputs,
+            Some("Codex / MCP".into()),
+            Some("named:codex"),
+            None,
+            now + 8,
+        )
+        .unwrap_err();
+    assert_eq!(batch_save_err.code(), "SAVE_FAILED");
+    assert_eq!(daily.todos.len(), count_after_batch);
+
+    // 5. Pagination + complete_todo_by_id_checked_at
+    let p1 = daily
+        .list_todos_paginated(today, today_str, 10 * 60, "all", 0, 2)
+        .expect("page 1");
+    assert_eq!(p1.items.len(), 2);
+    assert!(p1.has_more);
+    assert_eq!(p1.total, 6);
+
+    let comp = daily
+        .complete_todo_by_id_checked_at(&path, &missed_past.id, today_str)
+        .expect("complete past todo");
+    assert!(!comp.already_done);
+    let comp_missing = daily
+        .complete_todo_by_id_checked_at(&path, "nonexistent-id", today_str)
+        .unwrap_err();
+    assert_eq!(comp_missing.code(), "NOT_FOUND");
+
+    // 6. Batch undo respects BOTH token ownership and user_modified protection
+    let other_tok_undo = daily
+        .undo_external_todo_batch_checked_at(&path, &batch.batch_id, "named:other", now + 9)
+        .expect("undo by other token");
+    assert!(other_tok_undo.removed_ids.is_empty());
+    assert_eq!(other_tok_undo.skipped_other_token_count, 3);
+
+    // User manually edits batch item B -> undo removes only A and C, preserves B
+    let item_b_id = batch.items[1].id.clone();
+    daily
+        .todos
+        .iter_mut()
+        .find(|t| t.id == item_b_id)
+        .unwrap()
+        .user_modified = true;
+    let same_tok_undo = daily
+        .undo_external_todo_batch_checked_at(&path, &batch.batch_id, "named:codex", now + 10)
+        .expect("undo by owner token");
+    assert_eq!(same_tok_undo.removed_ids.len(), 2);
+    assert_eq!(same_tok_undo.skipped_user_modified_ids, vec![item_b_id.clone()]);
+
+    // Force-undo after explicit user confirmation removes B
+    let forced = daily
+        .force_undo_external_todo_by_id_at(&path, &item_b_id, now + 11)
+        .expect("force undo B");
+    assert!(matches!(forced, UndoExternalTodoOutcome::Removed { ref id, .. } if id == &item_b_id));
+
+    // Verify upcoming still intact and legacy JSON readable
+    assert!(daily.todos.iter().any(|t| t.id == upcoming.id));
+    #[derive(serde::Deserialize)]
+    struct LegacyDaily {
+        today: String,
+        todos: Vec<serde_json::Value>,
+    }
+    let raw_bytes = std::fs::read(&path).unwrap();
+    let legacy: LegacyDaily = serde_json::from_slice(&raw_bytes).expect("legacy parse");
+    assert_eq!(legacy.today, today_str);
+    assert_eq!(legacy.todos.len(), 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

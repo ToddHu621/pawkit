@@ -18,7 +18,7 @@ fn is_entry_component_char(c: u8) -> bool {
 }
 
 enum EntryParseStage<'a> {
-    PrivateShared(usize),
+    PrivateShared(#[allow(dead_code)] usize),
     Admin(usize),
     VendorComment(usize),
     Path(usize),

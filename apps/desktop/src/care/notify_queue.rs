@@ -43,6 +43,7 @@ pub enum NotifyCategory {
     FileShelf,
     Plugin,
     AiSession,
+    ContextSuggestion,
     System,
 }
 
@@ -61,6 +62,7 @@ impl NotifyCategory {
             | Self::UsbDevice
             | Self::DisplayChange => Some(Duration::from_secs(6)),
             Self::Bluetooth => Some(Duration::from_secs(8)),
+            Self::ContextSuggestion => Some(Duration::from_secs(9)),
             _ => None,
         }
     }
@@ -90,7 +92,8 @@ impl NotifyCategory {
             | Self::Weather
             | Self::OffWork
             | Self::Plugin
-            | Self::AiSession => Some(ReminderGroup::Other),
+            | Self::AiSession
+            | Self::ContextSuggestion => Some(ReminderGroup::Other),
             Self::Greeting | Self::FileShelf | Self::System => None,
         }
     }
@@ -125,6 +128,7 @@ pub enum NotifyAction {
         thread_id: String,
     },
     OpenAiQuota,
+    ContextAction(crate::shell::context_actions::ContextAction),
 }
 
 /// 入队提醒条目。
@@ -232,13 +236,32 @@ impl NotifyQueue {
         self.snoozed.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn debug_items(&self) -> Vec<&NotifyItem> {
+        let mut out = Vec::new();
+        if let Some(a) = &self.active {
+            out.push(&a.item);
+        }
+        out.extend(self.pending.iter().map(|e| &e.item));
+        out.extend(self.snoozed.iter().map(|e| &e.item));
+        out
+    }
+
     /// 推送新提醒。若当前已有同优先级或更高优先级的气泡在展示，新提醒会安全进入队列而非覆盖前者；
     /// 若新提醒优先级严格更高，会把当前气泡压回队列保存剩余时长并立即展示高优先级提醒。
     pub fn push(&mut self, item: NotifyItem) -> bool {
         self.push_at(item, Instant::now())
     }
 
-    pub fn push_at(&mut self, mut item: NotifyItem, now: Instant) -> bool {
+    pub(crate) fn push_with_active_held(&mut self, item: NotifyItem, active_held: bool) -> bool {
+        self.push_with_policy(item, Instant::now(), active_held)
+    }
+
+    pub fn push_at(&mut self, item: NotifyItem, now: Instant) -> bool {
+        self.push_with_policy(item, now, false)
+    }
+
+    fn push_with_policy(&mut self, mut item: NotifyItem, now: Instant, active_held: bool) -> bool {
         item.duration_secs = item.duration_secs.max(1.0);
         self.prune_cooldowns(now);
         self.prune_transient(now);
@@ -298,7 +321,7 @@ impl NotifyQueue {
 
         // 若新提醒优先级严格高于当前活跃气泡：保留原 seq 压回队列保存剩余时长并立即展示高优先级提醒
         if let Some(current) = self.active.take() {
-            if item.priority > current.item.priority {
+            if item.priority > current.item.priority && !active_held {
                 let preempted_seq = self.active_seq;
                 if current.item.category.transient_timeout().is_none() {
                     self.pending.push_front(QueuedEntry {

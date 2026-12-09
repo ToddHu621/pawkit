@@ -240,8 +240,8 @@ const SHA256_K: [u32; 64] = [
 
 fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (slot, chunk) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
-        *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (slot, &chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+        *slot = u32::from_be_bytes(chunk);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -288,12 +288,10 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
 /// 标准 FIPS 180-4 SHA-256，返回 64 位小写十六进制摘要。
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     let mut state = SHA256_H0;
-    let mut chunks = data.chunks_exact(64);
-    for chunk in chunks.by_ref() {
-        let block: &[u8; 64] = chunk.try_into().expect("chunks_exact(64)");
+    let (chunks, rem) = data.as_chunks::<64>();
+    for block in chunks {
         sha256_compress(&mut state, block);
     }
-    let rem = chunks.remainder();
     let mut final_block = [0u8; 64];
     final_block[..rem.len()].copy_from_slice(rem);
     final_block[rem.len()] = 0x80;
@@ -1405,6 +1403,7 @@ mod tests {
 
     #[test]
     fn download_and_install_petpack_over_local_http_verifies_sha256_and_supports_removal() {
+        let _data_dir_guard = crate::config::TestDataDirGuard::new("petpack-http");
         let (override_url, is_override) = resolve_download_url_from(
             "https://example.invalid/default.zip",
             "local-http-cat.pawpet.zip",

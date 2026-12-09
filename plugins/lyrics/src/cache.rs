@@ -167,8 +167,10 @@ fn read_kugou_local_krc(title: &str, artist: &str, duration: f64) -> Option<Lyri
             let text = if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
                 String::from_utf16(
                     &rest
-                        .chunks_exact(2)
-                        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| u16::from_le_bytes(b))
                         .collect::<Vec<_>>(),
                 )
                 .ok()?
@@ -217,7 +219,7 @@ pub(crate) fn read_kugou_directory(root: &Path, title: &str, artist: &str, durat
                 .then_some((meta.modified().ok(), path))
         })
         .collect::<Vec<_>>();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     for (_, path) in files {
         let mut bytes = Vec::new();

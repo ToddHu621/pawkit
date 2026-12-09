@@ -426,6 +426,13 @@ impl TrailScene {
         self.contact = None;
     }
 
+    /// 窗沿漫步因瞬时遮挡或临时全屏截图暂停时，续期当前正在走的路径，避免同一趟前半段脚印中途提前过期消失。
+    pub fn touch_active_path(&mut self, now: f64) {
+        if let Some(contact) = self.contact.filter(|_| now.is_finite()) {
+            self.prints[contact.surface.index()].touch_path(contact.path, now);
+        }
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }

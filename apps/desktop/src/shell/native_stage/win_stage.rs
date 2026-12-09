@@ -3,14 +3,17 @@
 mod aim_overlay;
 mod region;
 mod top_paw;
+mod virtual_desktop;
 
 pub use aim_overlay::AimOverlayStage;
 pub(super) use region::refresh_regions_for_ole_drag;
 pub use top_paw::TopPawStage;
+pub use virtual_desktop::{notify_taskbar_created, set_pin_across_virtual_desktops};
+use virtual_desktop::{pin_across_virtual_desktops_enabled, taskbar_generation, VirtualDesktopPin};
 
 use self::region::{empty_region, set_stage_region, CaptionButtons, StageRegion};
 use super::geometry::{
-    clamp_stage_rect_to_work_area, resolve_desktop_placement_with_surface, StageViewport,
+    clamp_stage_rect_to_work_area, resolve_desktop_placement_with_surface,
     COMPACT_STAGE_W, COMPACT_X_OFFSET, PEEK_DEFAULT_ALONG_SIDE, WORLD_GROUND_Y,
 };
 use super::hit_test::{hit_state, top_paw_hit_state, HitSnapshot};
@@ -21,7 +24,7 @@ use eframe::egui::{self, Pos2, Rect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmEnableBlurBehindWindow, DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_BB_BLURREGION,
     DWM_BB_ENABLE, DWM_BLURBEHIND,
@@ -49,9 +52,15 @@ static OUTSIDE_DISMISS: AtomicBool = AtomicBool::new(false);
 static ESCAPE_DISMISS: AtomicBool = AtomicBool::new(false);
 static MAIN_STAGE_HWND: AtomicIsize = AtomicIsize::new(0);
 static MAIN_STAGE_KEEP_TOPMOST: AtomicBool = AtomicBool::new(false);
+static CAPTION_YIELDING: AtomicBool = AtomicBool::new(false);
 static TOP_PAW_HWND: AtomicIsize = AtomicIsize::new(0);
 pub(super) static TOP_PAW_KEEP_TOPMOST: AtomicBool = AtomicBool::new(false);
 pub(super) static TOP_PAW_KEEP_ABOVE_TASKBAR: AtomicBool = AtomicBool::new(false);
+pub(super) static TOP_PAW_CLICK_THROUGH: AtomicBool = AtomicBool::new(false);
+
+pub fn set_top_paw_click_through(enabled: bool) {
+    TOP_PAW_CLICK_THROUGH.store(enabled, Ordering::Relaxed);
+}
 static REGION_GENERATION: AtomicU64 = AtomicU64::new(0);
 static LAST_EXTERNAL_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -231,7 +240,7 @@ unsafe extern "system" fn on_foreground_event(
                 }
                 _ => perch::record_support_change(hwnd.0 as isize, SupportChange::Withdrawn),
             };
-            if wake {
+            if wake || CAPTION_YIELDING.load(Ordering::Relaxed) {
                 wake_perch();
             }
         }
@@ -256,7 +265,7 @@ unsafe extern "system" fn on_foreground_event(
     if pid != 0 && pid != GetCurrentProcessId() {
         LAST_EXTERNAL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         FG_CHANGED.store(true, Ordering::Relaxed);
-        if perch::record_foreground_change() {
+        if perch::record_foreground_change() || CAPTION_YIELDING.load(Ordering::Relaxed) {
             wake_perch();
         }
         if TOP_PAW_KEEP_TOPMOST.load(Ordering::Relaxed) {
@@ -283,18 +292,92 @@ unsafe extern "system" fn on_foreground_event(
     }
 }
 
+pub(super) unsafe fn remove_from_taskbar(hwnd: HWND) {
+    if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    // 绝不在主 UI STA 线程上直接做跨进程 Shell COM RPC，否则 combase 的
+    // CoWaitForMultipleHandles 会吞掉任务栏点击发来的 WM_SYSCOMMAND(SC_RESTORE)。
+    virtual_desktop::schedule_remove_from_taskbar(hwnd);
+}
+
+pub(super) fn find_process_window_by_title(title: &str) -> Option<HWND> {
+    struct Search<'a> {
+        pid: u32,
+        target: Vec<u16>,
+        found: Option<HWND>,
+        _marker: std::marker::PhantomData<&'a ()>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let st = &mut *(lp.0 as *mut Search<'_>);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != st.pid {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 && &buf[..len as usize] == st.target.as_slice() {
+            st.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let target: Vec<u16> = title.encode_utf16().collect();
+    let mut st = Search {
+        pid: unsafe { GetCurrentProcessId() },
+        target,
+        found: None,
+        _marker: std::marker::PhantomData,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut st as *mut Search<'_> as isize));
+    }
+    st.found
+}
+
+pub fn focus_process_window_by_title(title: &str) -> bool {
+    let Some(hwnd) = find_process_window_by_title(title) else {
+        return false;
+    };
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
 unsafe fn apply_window_style(hwnd: HWND, editing: bool, topmost: bool, force_z: bool) {
     let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     let want_style = (style | WS_POPUP.0 as isize)
         & !((WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)
             as isize);
+
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let taskbar_style_changed = (ex & WS_EX_TOOLWINDOW.0 as isize) == 0
+        || (ex & WS_EX_APPWINDOW.0 as isize) != 0;
+    let was_visible = taskbar_style_changed && IsWindowVisible(hwnd).as_bool();
+    if was_visible {
+        // Windows Shell keeps an existing taskbar tab when WS_EX_TOOLWINDOW / !WS_EX_APPWINDOW
+        // is applied to an already-visible window; hide across the style transition so Explorer
+        // drops the tab on both primary and secondary monitors.
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+
     let mut frame_changed = false;
     if want_style != style {
         SetWindowLongPtrW(hwnd, GWL_STYLE, want_style);
         frame_changed = true;
     }
 
-    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     let mut want_ex = (ex | WS_EX_TOOLWINDOW.0 as isize)
         & !(WS_EX_APPWINDOW.0 as isize)
         & !(WS_EX_ACCEPTFILES.0 as isize);
@@ -320,6 +403,13 @@ unsafe fn apply_window_style(hwnd: HWND, editing: bool, topmost: bool, force_z: 
             HWND_NOTOPMOST
         };
         let _ = SetWindowPos(hwnd, z, 0, 0, 0, 0, flags);
+    }
+    if was_visible {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = enable_alpha_composition(hwnd);
+    }
+    if taskbar_style_changed {
+        remove_from_taskbar(hwnd);
     }
     // The click that opened an editor can arrive while WM_MOUSEACTIVATE is still
     // non-activating. Give its editor keyboard input on the transition only.
@@ -579,6 +669,9 @@ pub struct NativeStage {
     backdrop: Option<crate::shell::backdrop::GlassBackdrop>,
     backdrop_failed: bool,
     backdrop_active: bool,
+    vd_pin: VirtualDesktopPin,
+    seen_taskbar_gen: u64,
+    last_taskbar_monitor: isize,
 }
 
 impl NativeStage {
@@ -650,7 +743,26 @@ impl NativeStage {
             backdrop: None,
             backdrop_failed: false,
             backdrop_active: false,
+            vd_pin: VirtualDesktopPin::default(),
+            seen_taskbar_gen: taskbar_generation(),
+            last_taskbar_monitor: 0,
         })
+    }
+
+    pub fn wake_show(&self, topmost: bool) {
+        unsafe {
+            if !IsWindow(self.hwnd).as_bool() {
+                return;
+            }
+            if IsIconic(self.hwnd).as_bool() || !IsWindowVisible(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = enable_alpha_composition(self.hwnd);
+            }
+            if topmost {
+                let _ = ensure_topmost_if_buried(self.hwnd, false);
+            }
+            remove_from_taskbar(self.hwnd);
+        }
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -825,7 +937,7 @@ impl NativeStage {
         has_drawer: bool,
         ppp: f32,
         saved_origin: Option<[f32; 2]>,
-    ) -> Option<([f32; 2], StageViewport, (i32, i32, i32, i32), bool)> {
+    ) -> Option<super::DesktopViewportSync> {
         self.sync_desktop_viewport_with_extra(
             cat_stage_x,
             compact,
@@ -852,7 +964,7 @@ impl NativeStage {
         saved_origin: Option<[f32; 2]>,
         current_work_area: Option<(i32, i32, i32, i32)>,
         carry_surface: bool,
-    ) -> Option<([f32; 2], StageViewport, (i32, i32, i32, i32), bool)> {
+    ) -> Option<super::DesktopViewportSync> {
         unsafe {
             let wa = current_work_area.unwrap_or_else(|| {
                 let base_ox = if compact { COMPACT_X_OFFSET } else { 0.0 };
@@ -1075,8 +1187,14 @@ impl NativeStage {
         topmost: bool,
         hide_in_fullscreen: bool,
         user_hidden: bool,
+        dragging: bool,
     ) -> bool {
-        if self.last_fs_check.elapsed() >= Duration::from_millis(500) {
+        let fs_recheck_interval = if self.fullscreen_hidden {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_millis(500)
+        };
+        if self.last_fs_check.elapsed() >= fs_recheck_interval {
             self.last_fs_check = Instant::now();
             self.fullscreen_hidden =
                 hide_in_fullscreen && crate::shell::env_sense::fullscreen_covering_stage(self.hwnd);
@@ -1088,7 +1206,12 @@ impl NativeStage {
         snapshot.hidden = effective_hidden;
 
         unsafe {
-            snapshot.caption_buttons_px = self.caption_buttons.overlap(self.hwnd, &snapshot);
+            let (cap_rect, cap_yield) =
+                self.caption_buttons
+                    .resolve(self.hwnd, &snapshot, dragging || editing);
+            snapshot.caption_buttons_px = cap_rect;
+            snapshot.caption_yield = cap_yield;
+            CAPTION_YIELDING.store(cap_yield && !effective_hidden, Ordering::Relaxed);
             self.region.sync(self.hwnd, &snapshot);
 
             let keep_topmost = topmost && !effective_hidden;
@@ -1096,8 +1219,19 @@ impl NativeStage {
             let force_z = self.applied_topmost != Some(topmost);
             self.applied_topmost = Some(topmost);
             apply_window_style(self.hwnd, editing && !effective_hidden, topmost, force_z);
+            let tb_gen = taskbar_generation();
+            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST).0 as isize;
+            if tb_gen != self.seen_taskbar_gen || mon != self.last_taskbar_monitor {
+                self.seen_taskbar_gen = tb_gen;
+                self.last_taskbar_monitor = mon;
+                remove_from_taskbar(self.hwnd);
+            }
             if keep_topmost {
                 let _ = ensure_topmost_if_buried(self.hwnd, false);
+            }
+            if !effective_hidden {
+                self.vd_pin
+                    .sync(self.hwnd, pin_across_virtual_desktops_enabled());
             }
         }
 
@@ -1308,6 +1442,100 @@ mod topmost_guard_tests {
             let _ = DestroyWindow(peer_topmost);
             let _ = DestroyWindow(normal_app);
             let _ = DestroyWindow(paw);
+        }
+    }
+
+    #[test]
+    fn apply_window_style_strips_appwindow_and_sets_toolwindow_on_visible_window() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_APPWINDOW,
+                windows::core::w!("STATIC"),
+                windows::core::w!("PawkitTaskbarStyleTest"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                -3200,
+                -3200,
+                64,
+                32,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create visible appwindow test hwnd");
+
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert_ne!(
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_APPWINDOW.0 as isize,
+                0
+            );
+            assert_eq!(
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize,
+                0
+            );
+
+            apply_window_style(hwnd, false, true, true);
+
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            assert!(
+                IsWindowVisible(hwnd).as_bool(),
+                "window must remain visible after hide/style/re-show transition"
+            );
+            assert_ne!(
+                ex & WS_EX_TOOLWINDOW.0 as isize,
+                0,
+                "overlay window must hold WS_EX_TOOLWINDOW"
+            );
+            assert_eq!(
+                ex & WS_EX_APPWINDOW.0 as isize,
+                0,
+                "overlay window must clear WS_EX_APPWINDOW"
+            );
+            assert_ne!(
+                ex & WS_EX_NOACTIVATE.0 as isize,
+                0,
+                "non-editing overlay window must hold WS_EX_NOACTIVATE"
+            );
+            assert_ne!(
+                ex & WS_EX_TOPMOST.0 as isize,
+                0,
+                "topmost overlay window must retain WS_EX_TOPMOST"
+            );
+
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn focus_process_window_by_title_restores_minimized_window() {
+        unsafe {
+            let title = format!("PawkitRestoreTest-{}", std::process::id());
+            let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::PCWSTR(wide.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                -3200,
+                -3200,
+                120,
+                80,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create restorable test window");
+
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            assert!(IsIconic(hwnd).as_bool());
+            assert!(focus_process_window_by_title(&title));
+            assert!(
+                !IsIconic(hwnd).as_bool(),
+                "focus_process_window_by_title must restore minimized settings window"
+            );
+
+            let _ = DestroyWindow(hwnd);
         }
     }
 }

@@ -298,7 +298,7 @@ mod windows_input {
                     return None;
                 }
                 // Traditional Edit fields can signal password protection directly.
-                if GetWindowLongW(info.hwndFocus, GWL_STYLE) & ES_PASSWORD as i32 != 0 {
+                if GetWindowLongW(info.hwndFocus, GWL_STYLE) & ES_PASSWORD != 0 {
                     let mut class = [0u16; 16];
                     let count = GetClassNameW(info.hwndFocus, &mut class);
                     if count == 4 && class[..4].iter().copied().eq("Edit".encode_utf16()) {

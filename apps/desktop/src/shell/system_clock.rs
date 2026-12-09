@@ -23,6 +23,7 @@ mod win_clock {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[derive(Default)]
     struct TimeZoneInformation {
         bias: i32,
         standard_name: [u16; 32],
@@ -33,19 +34,7 @@ mod win_clock {
         daylight_bias: i32,
     }
 
-    impl Default for TimeZoneInformation {
-        fn default() -> Self {
-            Self {
-                bias: 0,
-                standard_name: [0; 32],
-                standard_date: SystemTime::default(),
-                standard_bias: 0,
-                daylight_name: [0; 32],
-                daylight_date: SystemTime::default(),
-                daylight_bias: 0,
-            }
-        }
-    }
+    
 
     const TIME_ZONE_ID_STANDARD: u32 = 1;
     const TIME_ZONE_ID_DAYLIGHT: u32 = 2;

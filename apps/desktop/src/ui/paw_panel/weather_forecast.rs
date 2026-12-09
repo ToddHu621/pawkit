@@ -1,9 +1,9 @@
 use super::weather_theme::WeatherPageTheme;
 use super::paint_droplet_glyph;
-use crate::care::WeatherDay;
+use crate::care::{HourlyForecastPoint, WeatherDay};
 use crate::ui::island_paint;
 use crate::ui::theme::{active_drawer_scale, paint_crisp_galley, tfont, tfont_w, Surface, TypeRole, Weight};
-use chrono::{Datelike, Days, NaiveDate};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, Timelike};
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
 const DAYS_PER_FORECAST: usize = 7;
@@ -101,16 +101,12 @@ fn sample_monotone_curve(points: &[Pos2], steps_per_segment: usize) -> Vec<Pos2>
     }
 
     // 限制端点切线斜率避免首尾翘起
-    if tangents[0].signum() != slopes[0].signum() {
-        tangents[0] = 0.0;
-    } else if slopes[0].abs() < 1e-6 {
+    if tangents[0].signum() != slopes[0].signum() || slopes[0].abs() < 1e-6 {
         tangents[0] = 0.0;
     } else if (tangents[0] / slopes[0]).abs() > 3.0 {
         tangents[0] = 3.0 * slopes[0];
     }
-    if tangents[n - 1].signum() != slopes[n - 2].signum() {
-        tangents[n - 1] = 0.0;
-    } else if slopes[n - 2].abs() < 1e-6 {
+    if tangents[n - 1].signum() != slopes[n - 2].signum() || slopes[n - 2].abs() < 1e-6 {
         tangents[n - 1] = 0.0;
     } else if (tangents[n - 1] / slopes[n - 2]).abs() > 3.0 {
         tangents[n - 1] = 3.0 * slopes[n - 2];
@@ -397,6 +393,186 @@ pub(super) fn render_week_forecast(
     }
 }
 
+fn format_hourly_label(unix_ts: i64, tz_name: Option<&str>, is_first: bool) -> String {
+    if is_first {
+        return "现在".into();
+    }
+    let Some(utc_dt) = DateTime::from_timestamp(unix_ts, 0) else {
+        return "--".into();
+    };
+    let hour = tz_name
+        .and_then(|z| z.parse::<chrono_tz::Tz>().ok())
+        .map(|zone| utc_dt.with_timezone(&zone).hour())
+        .unwrap_or_else(|| utc_dt.with_timezone(&Local).hour());
+    format!("{hour:02}时")
+}
+
+/// 未来 12 小时逐小时预报（与 7 日预报严格复用同一 `SECTION_HEIGHT * s` 高度槽，支持平滑温度曲线、降水概率、风速提示）。
+pub(super) fn render_hourly_forecast(
+    ui: &mut egui::Ui,
+    hourly: &[HourlyForecastPoint],
+    tz_name: Option<&str>,
+    theme: WeatherPageTheme,
+) {
+    let s = active_drawer_scale(ui.ctx());
+    let total_h = SECTION_HEIGHT * s;
+    let avail_w = ui.available_width().max(120.0);
+    if hourly.is_empty() {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
+        ui.painter().line_segment(
+            [rect.left_top(), rect.right_top()],
+            Stroke::new(s, theme.divider),
+        );
+        let loc = crate::ui::i18n::active_locale(ui.ctx());
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::WeatherHourlyEmpty),
+            tfont(Surface::Panel, TypeRole::Callout, s),
+            theme.secondary,
+        );
+        return;
+    }
+
+    let count = hourly.len().min(12);
+    let points = &hourly[..count];
+    let col_w = (avail_w / 6.0).max(46.0 * s);
+    let content_w = (col_w * count as f32).max(avail_w);
+
+    egui::ScrollArea::horizontal()
+        .id_salt("pawkit_weather_hourly_12h")
+        .max_width(avail_w)
+        .max_height(total_h)
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .show(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(content_w, total_h), Sense::hover());
+            let painter = ui.painter();
+            painter.line_segment(
+                [rect.left_top(), rect.right_top()],
+                Stroke::new(s, theme.divider),
+            );
+
+            let now_card = Rect::from_min_max(
+                rect.left_top() + Vec2::new(1.5 * s, 4.0 * s),
+                Pos2::new(rect.left() + col_w - 1.5 * s, rect.bottom() - 4.0 * s),
+            );
+            painter.rect(
+                now_card,
+                6.5 * s,
+                theme.today_bg,
+                Stroke::new(s, theme.today_border),
+                StrokeKind::Inside,
+            );
+
+            let (min_t, max_t) = points.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.temp_c), hi.max(p.temp_c))
+            });
+            let plot_top = rect.top() + 67.0 * s;
+            let plot_bottom = rect.top() + 88.0 * s;
+            let temp_y = |t: f32| {
+                let raw_span = (max_t - min_t).max(0.0);
+                let (lo, span) = if raw_span < 3.0 {
+                    let mid = (min_t + max_t) * 0.5;
+                    (mid - 1.5, 3.0)
+                } else {
+                    (min_t, raw_span)
+                };
+                let ratio = ((t - lo) / span).clamp(0.0, 1.0);
+                plot_bottom - ratio * (plot_bottom - plot_top)
+            };
+
+            let coords: Vec<Pos2> = points
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let cx = rect.left() + col_w * (i as f32 + 0.5);
+                    Pos2::new(cx, temp_y(p.temp_c))
+                })
+                .collect();
+
+            if coords.len() >= 2 {
+                let curve = sample_monotone_curve(&coords, CURVE_STEPS_PER_SEGMENT);
+                let top_col = with_alpha(theme.high, if theme.is_dark { 40 } else { 28 });
+                let bot_col = with_alpha(theme.high, 4);
+                let mut mesh = egui::Mesh::default();
+                for pt in &curve {
+                    mesh.colored_vertex(*pt, top_col);
+                    mesh.colored_vertex(Pos2::new(pt.x, plot_bottom + 4.0 * s), bot_col);
+                }
+                for i in 0..curve.len() - 1 {
+                    let b = (i * 2) as u32;
+                    mesh.add_triangle(b, b + 2, b + 1);
+                    mesh.add_triangle(b + 1, b + 2, b + 3);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+                painter.add(egui::Shape::line(
+                    curve,
+                    Stroke::new((1.8 * s).max(1.2), theme.high),
+                ));
+            }
+
+            let hr_font = tfont(Surface::Panel, TypeRole::Caption, s);
+            let temp_font = tfont_w(Surface::Panel, TypeRole::Axis, Weight::Medium, s);
+            for (i, (pt, dot)) in points.iter().zip(coords.iter()).enumerate() {
+                let cx = dot.x;
+                let col_r = Rect::from_min_max(
+                    Pos2::new(rect.left() + col_w * i as f32, rect.top()),
+                    Pos2::new(rect.left() + col_w * (i + 1) as f32, rect.bottom()),
+                );
+                let resp = ui.interact(
+                    col_r,
+                    ui.id().with(("weather_hr_col", i)),
+                    Sense::hover(),
+                );
+                let col_hovered = resp.hovered();
+                if col_hovered && i > 0 {
+                    painter.rect_filled(col_r.shrink2(Vec2::new(1.5 * s, 4.0 * s)), 6.0 * s, theme.today_bg);
+                }
+                let top_lbl = if col_hovered {
+                    pt.wind_kmh
+                        .map(|w| format!("{w:.0}km/h"))
+                        .unwrap_or_else(|| format_hourly_label(pt.unix_ts, tz_name, i == 0))
+                } else {
+                    format_hourly_label(pt.unix_ts, tz_name, i == 0)
+                };
+                painter.text(
+                    Pos2::new(cx, rect.top() + 14.0 * s),
+                    Align2::CENTER_CENTER,
+                    top_lbl,
+                    hr_font.clone(),
+                    if i == 0 || col_hovered { theme.accent } else { theme.primary },
+                );
+                island_paint::paint_weather_illustration(
+                    painter,
+                    Pos2::new(cx, rect.top() + 31.0 * s),
+                    15.0 * s,
+                    pt.wmo_code,
+                    true,
+                    !theme.is_dark,
+                );
+                paint_daily_precipitation(
+                    ui,
+                    Pos2::new(cx, rect.top() + 45.0 * s),
+                    pt.rain_pct,
+                    theme,
+                    s,
+                );
+                let halo_bg = if i == 0 { theme.today_bg } else { theme.surface };
+                let r = if i == 0 { 2.8 * s } else { 2.3 * s };
+                painter.circle_filled(*dot, r + 1.0 * s, halo_bg);
+                painter.circle_filled(*dot, r, theme.high);
+                painter.text(
+                    *dot - Vec2::new(0.0, 8.2 * s),
+                    Align2::CENTER_CENTER,
+                    format!("{}°", pt.temp_c.round() as i32),
+                    temp_font.clone(),
+                    theme.high,
+                );
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,5 +701,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hourly_forecast_renders_12_hours_within_section_height() {
+        let base_ts = 1_796_400_000_i64;
+        let hourly: Vec<HourlyForecastPoint> = (0..12)
+            .map(|i| HourlyForecastPoint {
+                unix_ts: base_ts + i * 3600,
+                temp_c: 16.0 + (i as f32 * 0.5).sin() * 4.0,
+                wmo_code: if i % 3 == 0 { 61 } else { 2 },
+                rain_pct: Some(((i * 8) % 90) as u8),
+                wind_kmh: Some(11.0),
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts_and_theme(&ctx);
+        let skin = DesktopSkinPalette::resolve(DesktopSkinPreset::WarmPorcelain, 570, false);
+        let theme = weather_page_theme(DesktopSkinPreset::WarmPorcelain, skin);
+        let mut measured_h = 0.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(396.0, 140.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                set_active_drawer_scale(ctx, 1.0);
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let before = ui.cursor().top();
+                        render_hourly_forecast(ui, &hourly, Some("Asia/Shanghai"), theme);
+                        measured_h = ui.cursor().top() - before;
+                    });
+            },
+        );
+        assert!(
+            measured_h <= SECTION_HEIGHT + 8.0,
+            "12 小时预报高度 {measured_h} 超出统一槽位 {SECTION_HEIGHT}"
+        );
     }
 }

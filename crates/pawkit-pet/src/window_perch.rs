@@ -165,6 +165,7 @@ pub struct WindowPerch {
     pause_on_rail: bool,
     fall_angle: Option<WallAngle>,
     outward_hop: bool,
+    safe_x: Option<[f64; 2]>,
     pub landed: bool,
 }
 
@@ -217,8 +218,27 @@ impl WindowPerch {
             pause_on_rail: false,
             fall_angle: None,
             outward_hop: false,
+            safe_x: None,
             landed: false,
         }
+    }
+    pub fn with_safe_x(mut self, safe_x: Option<[f64; 2]>) -> Self {
+        self.set_safe_x(safe_x);
+        self
+    }
+    pub fn set_safe_x(&mut self, safe_x: Option<[f64; 2]>) {
+        self.safe_x = safe_x.filter(|[lo, hi]| lo.is_finite() && hi.is_finite());
+    }
+    fn clamp_safe_x(&self, x: f64) -> f64 {
+        match self.safe_x {
+            Some([lo, hi]) if lo <= hi => x.clamp(lo, hi),
+            Some([lo, hi]) => (lo + hi) * 0.5,
+            None => x,
+        }
+    }
+    fn outward_hop_end(&self, launch_x: f64) -> f64 {
+        let sign = if self.travel_left { -1.0 } else { 1.0 };
+        self.clamp_safe_x(launch_x + sign * EXIT_TRAVEL)
     }
     fn dir(&self) -> f64 {
         if self.left {
@@ -400,8 +420,28 @@ impl WindowPerch {
     }
     fn enter(&mut self, phase: PerchPhase) {
         if phase == PerchPhase::Turn {
-            // Face the outside of the end just reached, including a return stroll.
-            self.travel_left = self.left != self.rail_back;
+            // Face the outside of the end just reached, unless the monitor edge blocks hopping
+            // outward — in which case turn inward so the exit arc stays inside the screen.
+            let outward_left = self.left != self.rail_back;
+            if let Some([lo, hi]) = self.safe_x.filter(|[lo, hi]| lo <= hi) {
+                let outward_room = if outward_left {
+                    (self.offset[0] - lo).max(0.0)
+                } else {
+                    (hi - self.offset[0]).max(0.0)
+                };
+                let inward_room = if outward_left {
+                    (hi - self.offset[0]).max(0.0)
+                } else {
+                    (self.offset[0] - lo).max(0.0)
+                };
+                self.travel_left = if outward_room < 48.0 && inward_room > outward_room {
+                    !outward_left
+                } else {
+                    outward_left
+                };
+            } else {
+                self.travel_left = outward_left;
+            }
         }
         if phase == PerchPhase::Drop {
             self.fall_angle = self.bank();
@@ -493,13 +533,26 @@ impl WindowPerch {
         Some((distance / 1.25).round() as i16)
     }
 
+    /// During `PerchPhase::Crest`, returns the hind paw's vertical distance below the window's top
+    /// lip (`> 0` while still climbing up the side edge toward the corner, `0` once it reaches the
+    /// corner). Matches `Climb`'s `offset[1] + STANCE - rail.rest[1]` at `t = 0` with zero seam.
+    pub fn crest_wall_drop(&self) -> Option<f64> {
+        if self.phase != PerchPhase::Crest {
+            return None;
+        }
+        let t = (self.time / CREST_SECS).min(1.0);
+        let reach = STANCE + 12.0;
+        let along = mix(-reach, (self.rail.entry_x - self.origin[0]) * self.dir(), ease(t));
+        Some((STANCE - along).max(0.0))
+    }
+
     pub fn airborne_hop(&self) -> bool {
         self.phase == PerchPhase::Spring || (self.phase == PerchPhase::Drop && self.outward_hop && self.time < EXIT_RISE_TIME)
     }
     pub fn travel_extents(&self) -> ([f64; 2], [f64; 2]) {
         if self.phase == PerchPhase::Turn || (self.phase == PerchPhase::Drop && self.outward_hop) {
             let launch = if self.phase == PerchPhase::Turn { self.offset } else { self.origin };
-            let end = launch[0] + if self.travel_left { -EXIT_TRAVEL } else { EXIT_TRAVEL };
+            let end = self.outward_hop_end(launch[0]);
             return (
                 [0.0_f64.min(launch[0]).min(end), launch[1].min(0.) - LIP_CLEARANCE],
                 [0.0_f64.max(launch[0]).max(end), launch[1].max(0.)],
@@ -718,13 +771,13 @@ impl WindowPerch {
             }
             Drop if self.outward_hop => {
                 // The feet clear the outside edge before crossing below title-bar height.
-                // The lateral push eases out as gravity takes over.
+                // The lateral push eases out as gravity takes over, clamped to screen-safe X.
                 let duration = EXIT_RISE_TIME * (1. + ((self.origin[1].abs() + LIP_CLEARANCE) / LIP_CLEARANCE).sqrt());
                 let t = (self.time / duration).min(1.);
                 let across = (self.time / (2. * EXIT_RISE_TIME)).min(1.);
-                let sign = if self.travel_left { -1. } else { 1. };
+                let travel = self.outward_hop_end(self.origin[0]) - self.origin[0];
                 self.offset = [
-                    self.origin[0] + sign * EXIT_TRAVEL * across * (2. - across),
+                    self.origin[0] + travel * across * (2. - across),
                     bound(self.origin[1], 0., t, LIP_CLEARANCE),
                 ];
                 if t >= 1. { self.enter(Land); }
@@ -732,10 +785,10 @@ impl WindowPerch {
             Drop => {
                 let t =
                     (self.time / (0.30 + self.origin[1].abs() / 740.0).clamp(0.34, 1.2)).min(1.0);
-                let x = self.origin[0] - self.origin[0].clamp(-64.0, 64.0);
+                let x = self.clamp_safe_x(self.origin[0] - self.origin[0].clamp(-64.0, 64.0));
                 // A disappearing support gives no upward impulse.
                 self.offset = [
-                    mix(self.origin[0], x, ease(t)),
+                    self.clamp_safe_x(mix(self.origin[0], x, ease(t))),
                     mix(self.origin[1], 0.0, t * t),
                 ];
                 if t >= 1.0 {
@@ -1206,6 +1259,46 @@ mod tests {
             let (lo, hi) = p.travel_extents();
             assert!(lo[1] <= -246. - LIP_CLEARANCE && hi[1] >= 0.);
             assert!(lo[0] <= 0.0_f64.min(410. * sign) && hi[0] >= 0.0_f64.max(410. * sign));
+        }
+    }
+
+    #[test]
+    fn departure_from_screen_edge_turns_inward_and_stays_inside_safe_x() {
+        for (left, safe_x, rail) in [
+            (
+                true,
+                [-520.0, 200.0],
+                Rail { entry_x: -120.0, rest: [-520.0, -240.0], base_gap: 0.0 },
+            ),
+            (
+                false,
+                [-200.0, 520.0],
+                Rail { entry_x: 120.0, rest: [520.0, -240.0], base_gap: 0.0 },
+            ),
+        ] {
+            let mut p = WindowPerch::on_window(
+                rail,
+                left,
+                Approach::Jump { from_x: if left { -60.0 } else { 60.0 } },
+            )
+            .with_safe_x(Some(safe_x));
+            until(&mut p, Rest);
+            assert_eq!(p.offset(), rail.rest);
+            p.leave();
+            until(&mut p, Turn);
+            // Sitting right at the screen boundary must flip inward instead of leaping off-screen.
+            assert_eq!(p.travel_left, !left);
+            let (lo, hi) = p.travel_extents();
+            assert!(lo[0] >= safe_x[0] - 0.01 && hi[0] <= safe_x[1] + 0.01);
+            while p.advance(1.0 / 120.0) {
+                let x = p.offset()[0];
+                assert!(
+                    x >= safe_x[0] - 0.01 && x <= safe_x[1] + 0.01,
+                    "offset x={x} escaped safe_x={safe_x:?} in phase {:?}",
+                    p.phase()
+                );
+            }
+            assert_eq!(p.offset(), [0.0, 0.0]);
         }
     }
 }

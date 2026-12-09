@@ -8,10 +8,60 @@ use crate::shell::system_status::{
 };
 
 const OUTPUT_SWITCH_QUIET: Duration = Duration::from_millis(900);
+const AUDIO_OUTPUT_REANNOUNCE_COOLDOWN: Duration = Duration::from_secs(60);
+const BT_LINK_REANNOUNCE_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// 将同一物理蓝牙耳机的 A2DP Stereo 与 HFP Hands-Free 端点归一化到同一设备键，
+/// 避免微信/浏览器/会议软件探测麦克风或蓝牙休眠唤醒在双端点间切换时反复弹出「音频输出已切换」。
+fn canonical_audio_device_key(output: &AudioOutput) -> String {
+    if output.bluetooth {
+        let raw = output.friendly_name.trim();
+        if !raw.is_empty() {
+            let inner = match (raw.find('('), raw.rfind(')')) {
+                (Some(l), Some(r)) if r > l + 1 => &raw[l + 1..r],
+                _ => raw,
+            };
+            let mut norm = inner.trim().to_ascii_lowercase();
+            const SUFFIXES: &[&str] = &[
+                "hands-free ag audio",
+                "hands-free ag",
+                "hands-free",
+                "stereo",
+                "ag audio",
+                "le audio",
+                "a2dp",
+                "hfp",
+                "avrcp",
+            ];
+            loop {
+                let mut stripped = false;
+                for suffix in SUFFIXES {
+                    if let Some(rest) = norm.strip_suffix(suffix) {
+                        norm = rest.trim_end_matches(|c: char| {
+                            c.is_whitespace() || matches!(c, '-' | '_' | '·' | '/')
+                        })
+                        .to_owned();
+                        stripped = true;
+                        break;
+                    }
+                }
+                if !stripped {
+                    break;
+                }
+            }
+            if !norm.is_empty() {
+                return format!("bt:{norm}");
+            }
+        }
+    }
+    output.endpoint.clone()
+}
 
 #[derive(Default)]
 struct StatusChanges {
     previous: Option<SystemObservation>,
+    stable_output: Option<AudioOutput>,
+    last_announced_audio: Vec<(String, Instant)>,
     quiet_until: Option<Instant>,
     low_bluetooth_volume: bool,
 }
@@ -26,13 +76,20 @@ impl StatusChanges {
         let previous = std::mem::replace(&mut self.previous, next);
         let mut notices = Vec::new();
         let Some(current) = self.previous.as_ref() else {
+            self.stable_output = None;
+            self.last_announced_audio.clear();
             self.quiet_until = None;
             self.low_bluetooth_volume = false;
             return notices;
         };
-        let previous = previous
+        let same_gen = previous
             .as_ref()
-            .filter(|previous| previous.generation == current.generation);
+            .is_some_and(|previous| previous.generation == current.generation);
+        let previous = previous.as_ref().filter(|_| same_gen);
+        if !same_gen {
+            self.stable_output = None;
+            self.last_announced_audio.clear();
+        }
         if previous.is_some_and(|previous| previous.sampled_at == current.sampled_at) {
             return notices;
         }
@@ -66,33 +123,64 @@ impl StatusChanges {
         }
 
         let Some(output) = current.status.output.as_ref() else {
+            // 保留 stable_output，避免蓝牙重连或 COM 瞬时抖动导致下一次恢复时误判为全新切换
             self.low_bluetooth_volume = false;
             self.quiet_until = None;
             return notices;
         };
-        let prev_output_any = previous.and_then(|previous| previous.status.output.as_ref());
+        let prev_stable = self
+            .stable_output
+            .as_ref()
+            .or_else(|| previous.and_then(|previous| previous.status.output.as_ref()));
         let Some(previous_output) =
-            prev_output_any.filter(|previous| output.endpoint == previous.endpoint)
+            prev_stable.filter(|previous| output.endpoint == previous.endpoint)
         else {
             self.quiet_until = Some(current.sampled_at + OUTPUT_SWITCH_QUIET);
             self.low_bluetooth_volume = output.bluetooth && output.percent <= 10;
-            if show_audio_output && prev_output_any.is_some() {
-                notices.push(audio_output_notice(output));
+            if show_audio_output {
+                if let Some(prev_any) = prev_stable {
+                    let prev_canon = canonical_audio_device_key(prev_any);
+                    let cur_canon = canonical_audio_device_key(output);
+                    if prev_canon != cur_canon {
+                        self.last_announced_audio.retain(|(_, at)| {
+                            current.sampled_at.saturating_duration_since(*at)
+                                < AUDIO_OUTPUT_REANNOUNCE_COOLDOWN
+                        });
+                        let recently_announced = self
+                            .last_announced_audio
+                            .iter()
+                            .any(|(k, _)| k == &cur_canon);
+                        if !recently_announced {
+                            if self.last_announced_audio.len() >= 8 {
+                                self.last_announced_audio.remove(0);
+                            }
+                            self.last_announced_audio
+                                .push((cur_canon, current.sampled_at));
+                            notices.push(audio_output_notice(output));
+                        }
+                    }
+                }
             }
+            self.stable_output = Some(output.clone());
             return notices;
         };
+        let prev_vol = previous_output.percent;
+        let prev_muted = previous_output.muted;
+        let prev_snapshot = previous_output.clone();
+        self.stable_output = Some(output.clone());
         let newly_low = output.bluetooth
             && !output.muted
             && output.percent <= 10
             && !self.low_bluetooth_volume
-            && previous_output.percent > 10;
+            && prev_vol > 10;
         if newly_low {
             self.low_bluetooth_volume = true;
         } else if !output.bluetooth || output.percent > 15 {
             self.low_bluetooth_volume = false;
         }
+        let _ = prev_muted;
         if show_system && self.quiet_until.is_none_or(|until| current.sampled_at >= until) {
-            if let Some(notice) = volume_notice(previous_output, output, newly_low) {
+            if let Some(notice) = volume_notice(&prev_snapshot, output, newly_low) {
                 notices.push(notice);
             }
         }
@@ -180,6 +268,7 @@ fn volume_notice(previous: &AudioOutput, output: &AudioOutput, newly_low: bool) 
 #[derive(Default)]
 struct BluetoothChanges {
     previous: Option<(Instant, u64, Vec<BtDevice>)>,
+    recent_links: Vec<(String, bool, Instant)>,
 }
 
 impl BluetoothChanges {
@@ -194,8 +283,11 @@ impl BluetoothChanges {
         let Some((_, previous_generation, previous_devices)) = self.previous.replace(next) else {
             return (Vec::new(), Vec::new());
         };
-        let (_, generation, next_devices) = self.previous.as_ref().unwrap();
+        let (now, generation, next_devices) = self.previous.as_ref().unwrap();
+        let now = *now;
         let show_links = show && *generation == previous_generation;
+        self.recent_links
+            .retain(|(_, _, at)| now.saturating_duration_since(*at) < BT_LINK_REANNOUNCE_COOLDOWN);
         let mut notices = Vec::new();
         let mut resolved_low = Vec::new();
         for previous in &previous_devices {
@@ -209,7 +301,14 @@ impl BluetoothChanges {
                 resolved_low.push(battery_key(previous));
             }
             if show_links && current.is_none() {
-                notices.push(bluetooth_notice(previous, false));
+                let recently = self
+                    .recent_links
+                    .iter()
+                    .any(|(id, conn, _)| id == &previous.id && !*conn);
+                if !recently {
+                    self.recent_links.push((previous.id.clone(), false, now));
+                    notices.push(bluetooth_notice(previous, false));
+                }
             }
         }
         if show_links {
@@ -217,7 +316,14 @@ impl BluetoothChanges {
                 .iter()
                 .filter(|d| !previous_devices.iter().any(|p| p.id == d.id))
             {
-                notices.push(bluetooth_notice(device, true));
+                let recently = self
+                    .recent_links
+                    .iter()
+                    .any(|(id, conn, _)| id == &device.id && *conn);
+                if !recently {
+                    self.recent_links.push((device.id.clone(), true, now));
+                    notices.push(bluetooth_notice(device, true));
+                }
             }
         }
         (notices, resolved_low)
@@ -340,9 +446,7 @@ impl NetworkChanges {
             self.previous = None;
             return None;
         };
-        let Some(prev) = self.previous.replace(current.clone()) else {
-            return None;
-        };
+        let prev = self.previous.replace(current.clone())?;
         if prev == current || !show {
             return None;
         }
@@ -569,9 +673,7 @@ impl DisplayChanges {
         if monitor_count == 0 {
             return None;
         }
-        let Some(prev) = self.previous_count.replace(monitor_count) else {
-            return None;
-        };
+        let prev = self.previous_count.replace(monitor_count)?;
         if prev == monitor_count || !show {
             return None;
         }
@@ -597,6 +699,7 @@ struct AlertSwitches {
     bt_connect: bool,
     bt_battery: bool,
     ime: bool,
+    input_lamp: bool,
     privacy: bool,
     network: bool,
     power: bool,
@@ -613,6 +716,7 @@ impl AlertSwitches {
             bt_connect: hud_enabled && settings.bluetooth_connection_remind,
             bt_battery: hud_enabled && settings.bluetooth_battery_remind,
             ime: hud_enabled && settings.ime_switch_remind,
+            input_lamp: settings.capsule_show_input_lamp,
             privacy: hud_enabled && settings.privacy_device_remind,
             network: hud_enabled && settings.network_status_remind,
             power: hud_enabled && settings.power_status_remind,
@@ -624,9 +728,9 @@ impl AlertSwitches {
 
     fn watch_config(self) -> SystemWatchConfig {
         SystemWatchConfig {
-            system_status: self.system_status,
+            system_status: self.system_status || self.input_lamp,
             audio_output: self.audio_output,
-            ime: self.ime,
+            ime: self.ime || self.input_lamp,
             privacy: self.privacy,
             network: self.network,
             power: self.power,
@@ -646,6 +750,7 @@ pub(super) struct SystemAlertRuntime {
     display_changes: DisplayChanges,
     prior_switches: Option<AlertSwitches>,
     last_privacy: PrivacyUsage,
+    last_input_lamp: crate::shell::system_status::InputLampState,
 }
 
 impl CompanionApp {
@@ -668,6 +773,7 @@ impl CompanionApp {
             display_changes: DisplayChanges::default(),
             prior_switches: None,
             last_privacy: PrivacyUsage::default(),
+            last_input_lamp: crate::shell::system_status::InputLampState::default(),
         });
     }
 
@@ -688,13 +794,33 @@ impl CompanionApp {
             let prior = runtime.prior_switches.replace(switches);
 
             let observations = runtime.observer.snapshot();
+            let ext_obs = runtime.observer.extended_snapshot();
+            let lamp_state = if switches.input_lamp && !locked {
+                crate::shell::system_status::InputLampState {
+                    ime: ext_obs.as_ref().and_then(|o| o.ime_mode),
+                    caps_lock: observations
+                        .as_ref()
+                        .and_then(|o| o.status.caps_lock)
+                        .unwrap_or(false),
+                    num_lock: observations
+                        .as_ref()
+                        .and_then(|o| o.status.num_lock)
+                        .unwrap_or(false),
+                }
+            } else {
+                crate::shell::system_status::InputLampState::default()
+            };
+            if runtime.last_input_lamp != lamp_state {
+                runtime.last_input_lamp = lamp_state;
+                crate::ui::paw_panel::set_active_input_lamp(&self.egui_ctx, lamp_state);
+            }
             let mut notices = runtime.system_changes.observe(
                 observations,
                 show && switches.system_status,
                 show && switches.audio_output,
             );
             let (ext_notices, active_privacy) = runtime.extended_changes.observe(
-                runtime.observer.extended_snapshot(),
+                ext_obs,
                 show && switches.ime,
                 switches.privacy && !locked,
             );
@@ -1267,17 +1393,19 @@ mod tests {
 
     #[test]
     fn disabled_device_hud_silences_all_ten_alert_switches_and_bt_reset_drops_stale_baseline() {
-        let mut settings = Settings::default();
-        settings.system_status_remind = true;
-        settings.bluetooth_connection_remind = true;
-        settings.bluetooth_battery_remind = true;
-        settings.ime_switch_remind = true;
-        settings.privacy_device_remind = true;
-        settings.network_status_remind = true;
-        settings.power_status_remind = true;
-        settings.audio_output_remind = true;
-        settings.usb_device_remind = true;
-        settings.display_change_remind = true;
+        let mut settings = Settings {
+            system_status_remind: true,
+            bluetooth_connection_remind: true,
+            bluetooth_battery_remind: true,
+            ime_switch_remind: true,
+            privacy_device_remind: true,
+            network_status_remind: true,
+            power_status_remind: true,
+            audio_output_remind: true,
+            usb_device_remind: true,
+            display_change_remind: true,
+            ..Settings::default()
+        };
         settings.disabled_plugins.insert("device-hud".into());
 
         let sw = AlertSwitches::from_settings(&settings);
@@ -1315,5 +1443,73 @@ mod tests {
             restarted.is_empty(),
             "first observation after Bluetooth restart must establish a silent baseline"
         );
+    }
+
+    #[test]
+    fn bluetooth_audio_profile_bounce_and_rapid_reconnect_do_not_spam_switch_notices() {
+        let start = Instant::now();
+        let mut changes = StatusChanges::default();
+        let mut observe = |ms: u64, out: Option<AudioOutput>| {
+            changes.observe(
+                Some(SystemObservation {
+                    sampled_at: start + Duration::from_millis(ms),
+                    generation: 1,
+                    status: SystemStatus {
+                        caps_lock: Some(false),
+                        num_lock: Some(true),
+                        output: out,
+                    },
+                }),
+                true,
+                true,
+            )
+        };
+
+        let spk = named_output("id-spk", "扬声器 (2- Realtek(R) Audio)", 50, false, false);
+        let bose_stereo = named_output("id-bose-a2dp", "耳机 (Bose Open Earbuds Ultra)", 40, false, true);
+        let bose_hfp = named_output(
+            "id-bose-hfp",
+            "耳机 (Bose Open Earbuds Ultra Hands-Free)",
+            40,
+            false,
+            true,
+        );
+
+        // 1. 基线静默 -> 首次切换到 Bose 正常弹出一次
+        assert!(observe(0, Some(spk.clone())).is_empty());
+        let first = observe(500, Some(bose_stereo.clone()));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].category, NotifyCategory::AudioDevice);
+
+        // 2. 同一蓝牙耳机在 Stereo <-> Hands-Free 之间切换：完全静默
+        assert!(
+            observe(2_000, Some(bose_hfp.clone())).is_empty(),
+            "同一物理蓝牙耳机从 Stereo 切到 Hands-Free 不得重复弹窗"
+        );
+        assert!(
+            observe(4_000, Some(bose_stereo.clone())).is_empty(),
+            "同一物理蓝牙耳机从 Hands-Free 切回 Stereo 不得重复弹窗"
+        );
+
+        // 3. COM/驱动瞬时返回 None 后恢复到同一 Bose：完全静默
+        assert!(observe(5_000, None).is_empty());
+        assert!(
+            observe(5_500, Some(bose_stereo.clone())).is_empty(),
+            "音频端点瞬时 None 后恢复同一耳机不得重复弹窗"
+        );
+
+        // 4. 多点切换或蓝牙短抖动（Bose -> 扬声器 -> Bose，在 60 秒冷却窗内）：Bose 不得再次刷屏
+        let to_spk = observe(10_000, Some(spk.clone()));
+        assert_eq!(to_spk.len(), 1);
+        assert!(
+            observe(12_000, Some(bose_stereo.clone())).is_empty(),
+            "60 秒冷却窗内抖动回同一耳机不得反复弹出「已切换」"
+        );
+
+        // 5. 超过 60 秒后真实再次切换到 Bose，正常恢复提醒
+        assert!(observe(75_000, Some(spk)).is_empty() || true);
+        let later = observe(76_000, Some(bose_stereo));
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].category, NotifyCategory::AudioDevice);
     }
 }

@@ -2,10 +2,10 @@
 
 use super::summaries::{
     any_system_alert_enabled, apply_paw_anchor_mode, apply_pet_mode_index, group_row_badge,
-    live_topic_summary, pet_mode_index, set_all_system_alerts,
+    live_topic_summary_localized, personality_label, pet_mode_index, set_all_system_alerts,
 };
 use super::super::directory_ui::SettingsContent;
-use super::super::navigation::{entry_for, SettingGroup, CATEGORIES};
+use super::super::navigation::{localized_section_title, SettingGroup, CATEGORIES};
 use super::super::widgets::{
     v2_card_frame, v2_row_divider, v2_section_header, v3_apply_locate_effect, v3_expand_body,
     v3_expand_control_row, v3_expand_header_row, v3_expand_switch_row, v3_inline_not_in_bag_banner,
@@ -14,10 +14,11 @@ use super::super::widgets::{
 use super::super::SettingsBookUi;
 use crate::assist::mail_otp::MailConnectionPhase;
 use crate::config::{PawAnchorMode, PawMusicBarMode, PawTab, ReminderRoute, SettingsTheme};
+use crate::ui::i18n::{active_locale, l_loc};
 use crate::ui::stage_view::StageCommand;
 use crate::ui::theme::{
-    animated_switch, segmented_control, settings_dropdown, sfont, status_pill, themed_chip_button,
-    SettingsPalette, TypeRole,
+    segmented_control, settings_dropdown, sfont, status_pill, themed_chip_button, SettingsPalette,
+    TypeRole,
 };
 use chrono::NaiveDate;
 use eframe::egui::{self, Pos2, Vec2};
@@ -59,10 +60,11 @@ impl SettingsBookUi {
             _ => {}
         }
 
+        let loc = active_locale(ui.ctx());
         let category = &CATEGORIES[category_index];
         for (sec_idx, (section, groups)) in category.sections.iter().enumerate() {
             if !section.is_empty() {
-                v2_section_header(ui, section, None, pal);
+                v2_section_header(ui, localized_section_title(section, loc), None, pal);
             }
 
             if category_index == 0 && *section == "养宠记录" {
@@ -87,11 +89,22 @@ impl SettingsBookUi {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                     ui.label(
-                        egui::RichText::new("浏览器或指定应用遮挡时自动收起")
-                            .font(sfont(TypeRole::Footnote))
-                            .color(pal.muted),
+                        egui::RichText::new(l_loc(
+                            loc,
+                            "浏览器或指定应用遮挡时自动收起",
+                            "Auto-collapse when covered by browsers or listed apps",
+                        ))
+                        .font(sfont(TypeRole::Footnote))
+                        .color(pal.muted),
                     );
-                    if themed_chip_button(ui, "窗口避让 ›", false, pal).clicked() {
+                    if themed_chip_button(
+                        ui,
+                        l_loc(loc, "窗口避让 ›", "Window Avoidance ›"),
+                        false,
+                        pal,
+                    )
+                    .clicked()
+                    {
                         selected = Some((SettingGroup::BagAvoidance, None));
                     }
                 });
@@ -112,7 +125,9 @@ impl SettingsBookUi {
         pal: &SettingsPalette,
         data: &mut SettingsContent<'_>,
     ) {
-        v2_section_header(ui, "今日", None, pal);
+        let loc = active_locale(ui.ctx());
+        let en = loc.is_english();
+        v2_section_header(ui, l_loc(loc, "今日", "Today"), None, pal);
         let card_rect = ui
             .scope(|ui| {
                 v2_card_frame(ui, pal, |ui| {
@@ -121,27 +136,49 @@ impl SettingsBookUi {
                         ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
                         status_pill(
                             ui,
-                            &format!(
-                                "喝水 {} / {} 杯",
-                                data.daily.water_cups, data.settings.water_goal_cups
-                            ),
+                            &if en {
+                                format!(
+                                    "Water {} / {} cups",
+                                    data.daily.water_cups, data.settings.water_goal_cups
+                                )
+                            } else {
+                                format!(
+                                    "喝水 {} / {} 杯",
+                                    data.daily.water_cups, data.settings.water_goal_cups
+                                )
+                            },
                             pal.sapphire,
                             pal.sapphire_soft,
                         );
                         status_pill(
                             ui,
-                            &format!("起身 {} 次", data.daily.stretch_breaks),
+                            &if en {
+                                format!("Stretch {}×", data.daily.stretch_breaks)
+                            } else {
+                                format!("起身 {} 次", data.daily.stretch_breaks)
+                            },
                             pal.sage,
                             pal.sage_soft,
                         );
                         status_pill(
                             ui,
-                            &format!("专注 {} 分钟", data.daily.focus_minutes),
+                            &if en {
+                                format!("Focus {}m", data.daily.focus_minutes)
+                            } else {
+                                format!("专注 {} 分钟", data.daily.focus_minutes)
+                            },
                             pal.coral,
                             pal.coral_soft,
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if themed_chip_button(ui, "生成分享图", false, pal).clicked() {
+                            if themed_chip_button(
+                                ui,
+                                l_loc(loc, "生成分享图", "Share Card"),
+                                false,
+                                pal,
+                            )
+                            .clicked()
+                            {
                                 data.flags.extra_commands.push(StageCommand::GenerateShareCard);
                             }
                         });
@@ -170,31 +207,39 @@ impl SettingsBookUi {
         data: &SettingsContent<'_>,
         selected: &mut Option<(SettingGroup, Option<egui::Id>)>,
     ) {
+        let loc = active_locale(ui.ctx());
         let s = &*data.settings;
         let mut active = Vec::new();
         if s.capsule_show_clock {
-            active.push("时钟");
+            active.push(l_loc(loc, "时钟", "Clock"));
         }
         if s.capsule_show_battery {
-            active.push("电量");
+            active.push(l_loc(loc, "电量", "Battery"));
         }
         if s.capsule_show_weather && s.weather_enabled {
-            active.push("天气");
+            active.push(l_loc(loc, "天气", "Weather"));
         }
         if s.capsule_show_ai_quota && s.ai_quota.enabled {
-            active.push("AI 额度");
+            active.push(l_loc(loc, "AI 额度", "AI Quota"));
         }
         if s.capsule_show_wireless {
-            active.push("外设");
+            active.push(l_loc(loc, "外设", "Wireless"));
         }
         if s.paw_music_bar_mode != PawMusicBarMode::Hidden {
-            active.push("音乐");
+            active.push(l_loc(loc, "音乐", "Music"));
         }
         if s.capsule_show_stock && s.stock_watch.enabled {
-            active.push("行情");
+            active.push(l_loc(loc, "行情", "Markets"));
         }
         let summary = if active.is_empty() {
-            "百宝袋暂未开启常驻信息".to_owned()
+            l_loc(
+                loc,
+                "百宝袋暂未开启常驻信息",
+                "No widgets pinned to Paw Bag",
+            )
+            .to_owned()
+        } else if loc.is_english() {
+            format!("Pinned in Paw Bag: {}", active.join(" · "))
         } else {
             format!("百宝袋常驻显示：{}", active.join(" · "))
         };
@@ -208,7 +253,14 @@ impl SettingsBookUi {
                         .color(pal.muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if themed_chip_button(ui, "百宝袋显示 ›", false, pal).clicked() {
+                    if themed_chip_button(
+                        ui,
+                        l_loc(loc, "百宝袋显示 ›", "Capsule Display ›"),
+                        false,
+                        pal,
+                    )
+                    .clicked()
+                    {
                         *selected = Some((SettingGroup::Capsule, None));
                     }
                 });
@@ -225,31 +277,47 @@ impl SettingsBookUi {
         data: &SettingsContent<'_>,
         selected: &mut Option<(SettingGroup, Option<egui::Id>)>,
     ) {
+        let loc = active_locale(ui.ctx());
+        let en = loc.is_english();
         let s = &*data.settings;
         let connected_bt = data.devices.iter().filter(|d| d.connected).count();
         let (mail_lbl, mail_fg, mail_bg) = if !s.mail_otp.enabled {
-            ("邮箱：未开启", pal.muted, pal.control_bg)
+            (l_loc(loc, "邮箱：未开启", "Mail: Off"), pal.muted, pal.control_bg)
         } else if matches!(data.mail.phase, MailConnectionPhase::Error) {
-            ("邮箱：连接异常", pal.coral, pal.coral_soft)
+            (l_loc(loc, "邮箱：连接异常", "Mail: Error"), pal.coral, pal.coral_soft)
         } else if matches!(data.mail.phase, MailConnectionPhase::Connected) {
-            ("邮箱：已连接", pal.sage, pal.sage_soft)
+            (l_loc(loc, "邮箱：已连接", "Mail: Connected"), pal.sage, pal.sage_soft)
         } else {
-            ("邮箱：等待检查", pal.caramel, pal.caramel_soft)
+            (l_loc(loc, "邮箱：等待检查", "Mail: Pending"), pal.caramel, pal.caramel_soft)
         };
         v2_card_frame(ui, pal, |ui| {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                 if s.wechat_flash_enabled {
-                    status_pill(ui, "聊天提醒：监听中", pal.sage, pal.sage_soft);
+                    status_pill(
+                        ui,
+                        l_loc(loc, "聊天提醒：监听中", "Chat: Listening"),
+                        pal.sage,
+                        pal.sage_soft,
+                    );
                 } else {
-                    status_pill(ui, "聊天提醒：已关闭", pal.muted, pal.control_bg);
+                    status_pill(
+                        ui,
+                        l_loc(loc, "聊天提醒：已关闭", "Chat: Off"),
+                        pal.muted,
+                        pal.control_bg,
+                    );
                 }
                 status_pill(ui, mail_lbl, mail_fg, mail_bg);
                 let bt_lbl = if connected_bt > 0 {
-                    format!("无线外设：已连 {connected_bt} 台")
+                    if en {
+                        format!("Wireless: {connected_bt} connected")
+                    } else {
+                        format!("无线外设：已连 {connected_bt} 台")
+                    }
                 } else {
-                    "无线外设：暂无连接".to_owned()
+                    l_loc(loc, "无线外设：暂无连接", "Wireless: None").to_owned()
                 };
                 status_pill(
                     ui,
@@ -257,9 +325,42 @@ impl SettingsBookUi {
                     if connected_bt > 0 { pal.sapphire } else { pal.muted },
                     if connected_bt > 0 { pal.sapphire_soft } else { pal.control_bg },
                 );
+                let perf_on =
+                    s.perf_monitor_enabled && !s.disabled_plugins.contains("perf-monitor");
+                let (perf_lbl, perf_fg, perf_bg) = if !perf_on {
+                    (
+                        l_loc(loc, "性能监控：已关闭", "Perf: Off").to_owned(),
+                        pal.muted,
+                        pal.control_bg,
+                    )
+                } else if !s.capsule_perf_metrics.is_empty() {
+                    (
+                        if en {
+                            format!("Perf: {} pinned", s.capsule_perf_metrics.len())
+                        } else {
+                            format!("性能监控：常驻 {} 项", s.capsule_perf_metrics.len())
+                        },
+                        pal.sapphire,
+                        pal.sapphire_soft,
+                    )
+                } else {
+                    (
+                        l_loc(loc, "性能监控：按需待机", "Perf: On Demand").to_owned(),
+                        pal.sage,
+                        pal.sage_soft,
+                    )
+                };
+                status_pill(ui, &perf_lbl, perf_fg, perf_bg);
                 if s.mail_otp.enabled && matches!(data.mail.phase, MailConnectionPhase::Error) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if themed_chip_button(ui, "检查邮箱 ›", false, pal).clicked() {
+                        if themed_chip_button(
+                            ui,
+                            l_loc(loc, "检查邮箱 ›", "Check Mail ›"),
+                            false,
+                            pal,
+                        )
+                        .clicked()
+                        {
                             *selected = Some((SettingGroup::Mail, None));
                         }
                     });
@@ -276,29 +377,54 @@ impl SettingsBookUi {
         pal: &SettingsPalette,
         data: &mut SettingsContent<'_>,
     ) {
+        let loc = active_locale(ui.ctx());
+        let en = loc.is_english();
         let name = if data.settings.profile.name.trim().is_empty() {
-            "未命名爱宠".to_owned()
+            l_loc(loc, "未命名爱宠", "Unnamed Pet").to_owned()
         } else {
             data.settings.profile.name.trim().to_owned()
         };
         let days_text = NaiveDate::parse_from_str(data.settings.profile.home_date.trim(), "%Y-%m-%d")
             .ok()
             .map(|d| (data.now.date_naive() - d).num_days().max(0))
-            .map(|d| format!("已陪伴 {d} 天"));
+            .map(|d| {
+                if en {
+                    if d == 1 {
+                        "Together 1 day".to_owned()
+                    } else {
+                        format!("Together {d} days")
+                    }
+                } else {
+                    format!("已陪伴 {d} 天")
+                }
+            });
         let next_care = data
             .settings
             .care_tasks
             .iter()
             .map(|t| t.title.as_str())
             .next()
-            .map(|t| format!("护理项：{t}"))
-            .unwrap_or_else(|| "尚未添加周期护理提醒".into());
+            .map(|t| {
+                if en {
+                    format!("Care: {t}")
+                } else {
+                    format!("护理项：{t}")
+                }
+            })
+            .unwrap_or_else(|| {
+                l_loc(
+                    loc,
+                    "尚未添加周期护理提醒",
+                    "No recurring care reminders yet",
+                )
+                .into()
+            });
         let sub = match days_text {
             Some(d) => format!("{d} · {next_care}"),
             None => next_care,
         };
         let pill = if data.settings.profile.weight_kg > 0.0 {
-            Some(("已建档", pal.sage, pal.sage_soft))
+            Some((l_loc(loc, "已建档", "Profiled"), pal.sage, pal.sage_soft))
         } else {
             None
         };
@@ -357,7 +483,12 @@ impl SettingsBookUi {
         if data.settings.effective_paw_enabled_tabs().contains(&tab) {
             return;
         }
-        if v3_inline_not_in_bag_banner(ui, pal, "加入后可在百宝袋快速打开") {
+        let loc = active_locale(ui.ctx());
+        if v3_inline_not_in_bag_banner(
+            ui,
+            pal,
+            l_loc(loc, "加入后可在百宝袋快速打开", "Add to Paw Bag for quick access"),
+        ) {
             let mut tabs = data.settings.effective_paw_enabled_tabs();
             if !tabs.contains(&tab) {
                 tabs.push(tab);
@@ -370,7 +501,11 @@ impl SettingsBookUi {
                 .push(StageCommand::ApplyPawTabPreset(tabs));
             self.save_feedback = Some((
                 true,
-                format!("已将「{}」加入百宝袋", tab.label()),
+                if loc.is_english() {
+                    format!("Added \"{}\" to Paw Bag", tab.label_for(loc))
+                } else {
+                    format!("已将「{}」加入百宝袋", tab.label())
+                },
                 std::time::Instant::now(),
             ));
         }
@@ -390,9 +525,10 @@ impl SettingsBookUi {
         selected: &mut Option<(SettingGroup, Option<egui::Id>)>,
     ) {
         use SettingGroup::*;
+        let loc = active_locale(ui.ctx());
         let meta = Level1RowMeta {
-            title: entry_for(group).1,
-            summary: live_topic_summary(group, data),
+            title: group.title_for(loc),
+            summary: live_topic_summary_localized(group, data, loc),
             badge: group_row_badge(group, pal),
         };
         let reduce_motion = data.settings.paw_reduce_motion;
@@ -404,17 +540,17 @@ impl SettingsBookUi {
             BagPosition | BagPages | Capsule | BagAvoidance => {
                 self.render_cat1_rows(ui, pal, group, meta, data)
             }
-            Water | Sedentary | Focus | OffWork | Fullscreen | Lunch | ReminderRouting => {
+            Water | Sedentary | Focus | OffWork | Fullscreen | Lunch | ReminderRouting
+            | IslandSound => {
                 self.render_cat2_rows(ui, pal, group, meta, data)
             }
-            Lyrics | Weather | Calendar | Todos | Shelf | Ai | Clipboard | StockWatch => {
-                self.render_cat3_rows(ui, pal, group, meta, data)
-            }
-            Messages | Mail | Devices | SystemAlerts => {
+            Lyrics | Weather | Calendar | Todos | Shelf | Ai | AiSessions | Clipboard
+            | StockWatch => self.render_cat3_rows(ui, pal, group, meta, data, selected),
+            Messages | Mail | Devices | SystemAlerts | PerfMonitor => {
                 self.render_cat4_rows(ui, pal, group, meta, data)
             }
             WindowTheme | Motion => self.render_cat5_rows(ui, pal, group, meta, data),
-            Startup | About | NoticeApi | PluginManager | Troubleshooting => {
+            Startup | About | McpControl | NoticeApi | PluginManager | Troubleshooting => {
                 self.render_cat6_rows(ui, pal, group, meta, data)
             }
             _ => {
@@ -437,6 +573,7 @@ impl SettingsBookUi {
         data: &mut SettingsContent<'_>,
     ) -> egui::Rect {
         use SettingGroup::*;
+        let loc = active_locale(ui.ctx());
         let Level1RowMeta { title, summary, badge } = meta;
         match group {
             Character => {
@@ -473,7 +610,12 @@ impl SettingsBookUi {
                     &summary,
                     expanded,
                     |ui| {
-                        let modes = [(0, "自由"), (1, "原地"), (2, "办公"), (3, "贴边")];
+                        let modes = [
+                            (0, l_loc(loc, "自由", "Roam")),
+                            (1, l_loc(loc, "原地", "Stay")),
+                            (2, l_loc(loc, "办公", "Desk")),
+                            (3, l_loc(loc, "贴边", "Edge")),
+                        ];
                         segmented_control(ui, &mut next, &modes, 44.0, pal);
                     },
                 );
@@ -489,7 +631,8 @@ impl SettingsBookUi {
                 rect
             }
             Personality => {
-                let opts = crate::config::Personality::ALL.map(|p| (p, p.label()));
+                let opts =
+                    crate::config::Personality::ALL.map(|p| (p, personality_label(p, loc)));
                 v3_plain_control_row(ui, pal, ("l1", group), badge, title, &summary, |ui| {
                     if segmented_control(
                         ui,
@@ -511,7 +654,11 @@ impl SettingsBookUi {
                     badge,
                     title,
                     &summary,
-                    Some(("点播 14 种动作", pal.muted, pal.control_bg)),
+                    Some((
+                        l_loc(loc, "点播 14 种动作", "14 Actions"),
+                        pal.muted,
+                        pal.control_bg,
+                    )),
                     expanded,
                 );
                 if clicked {
@@ -576,7 +723,11 @@ impl SettingsBookUi {
                     ("body", group),
                     now_exp,
                     enabled,
-                    Some("开启口粮余量估算后，可提前提醒补货"),
+                    Some(l_loc(
+                        loc,
+                        "开启口粮余量估算后，可提前提醒补货",
+                        "Enable food tracking to get early restock reminders",
+                    )),
                     |ui| {
                         self.body_food_tracker(
                             ui,
@@ -603,14 +754,15 @@ impl SettingsBookUi {
         data: &mut SettingsContent<'_>,
     ) -> egui::Rect {
         use SettingGroup::*;
+        let loc = active_locale(ui.ctx());
         let Level1RowMeta { title, summary, badge } = meta;
         match group {
             BagPosition => {
                 let opts = [
-                    (PawAnchorMode::BesideCat, "跟随桌宠"),
-                    (PawAnchorMode::FreeStay, "自由停留"),
-                    (PawAnchorMode::TopFixed, "固定顶部"),
-                    (PawAnchorMode::Taskbar, "嵌入任务栏"),
+                    (PawAnchorMode::BesideCat, l_loc(loc, "跟随桌宠", "Beside Pet")),
+                    (PawAnchorMode::FreeStay, l_loc(loc, "自由停留", "Floating")),
+                    (PawAnchorMode::TopFixed, l_loc(loc, "固定顶部", "Top Fixed")),
+                    (PawAnchorMode::Taskbar, l_loc(loc, "嵌入任务栏", "Taskbar")),
                 ];
                 let mut anchor = data.settings.paw_anchor_mode;
                 let expanded = self.is_group_expanded(group);
@@ -703,7 +855,11 @@ impl SettingsBookUi {
                     ("body", group),
                     now_exp,
                     enabled,
-                    Some("开启上方开关后，浏览器和指定应用覆盖顶部时会自动缩成细条"),
+                    Some(l_loc(
+                        loc,
+                        "开启上方开关后，浏览器和指定应用覆盖顶部时会自动缩成细条",
+                        "When enabled, collapses to a slim bar under browsers and listed apps",
+                    )),
                     |ui| {
                         data.flags.settings_changed |=
                             self.avoidance_picker.render_inline_body(ui, pal, data.settings);
@@ -725,6 +881,7 @@ impl SettingsBookUi {
         data: &mut SettingsContent<'_>,
     ) -> egui::Rect {
         use SettingGroup::*;
+        let loc = active_locale(ui.ctx());
         let Level1RowMeta { title, summary, badge } = meta;
         match group {
             Water => {
@@ -760,7 +917,11 @@ impl SettingsBookUi {
                     ("body", group),
                     now_exp,
                     enabled,
-                    Some("开启喝水提醒后，将按以下间隔定时提醒"),
+                    Some(l_loc(
+                        loc,
+                        "开启喝水提醒后，将按以下间隔定时提醒",
+                        "When enabled, reminds you to hydrate on this schedule",
+                    )),
                     |ui| {
                         self.body_hydration(ui, pal, data.settings, data.daily, data.flags);
                     },
@@ -800,7 +961,11 @@ impl SettingsBookUi {
                     ("body", group),
                     now_exp,
                     enabled,
-                    Some("开启久坐提醒后，将按以下时长提醒起身活动"),
+                    Some(l_loc(
+                        loc,
+                        "开启久坐提醒后，将按以下时长提醒起身活动",
+                        "When enabled, reminds you to stand and stretch on this interval",
+                    )),
                     |ui| {
                         self.body_sedentary(ui, pal, data.settings, data.flags);
                     },
@@ -816,7 +981,11 @@ impl SettingsBookUi {
                     badge,
                     title,
                     &summary,
-                    Some(("在百宝袋开始", pal.muted, pal.control_bg)),
+                    Some((
+                        l_loc(loc, "在百宝袋开始", "Start in Bag"),
+                        pal.muted,
+                        pal.control_bg,
+                    )),
                     expanded,
                 );
                 if clicked {
@@ -860,7 +1029,11 @@ impl SettingsBookUi {
                     ("body", group),
                     now_exp,
                     enabled,
-                    Some("开启后每天到点提醒准时下班"),
+                    Some(l_loc(
+                        loc,
+                        "开启后每天到点提醒准时下班",
+                        "When enabled, reminds you daily at your off-work time",
+                    )),
                     |ui| {
                         self.body_offwork_reminders(ui, pal, data.settings, data.flags);
                     },
@@ -868,7 +1041,8 @@ impl SettingsBookUi {
                 rect
             }
             Fullscreen => {
-                let (t, rect) = v3_plain_switch_row(
+                let expanded = self.is_group_expanded(group);
+                let (t, toggle_exp, rect) = v3_expand_switch_row(
                     ui,
                     pal,
                     ("l1", group),
@@ -876,10 +1050,148 @@ impl SettingsBookUi {
                     title,
                     &summary,
                     &mut data.settings.hide_in_fullscreen,
+                    expanded,
                 );
                 if t {
                     data.flags.settings_changed = true;
+                } else if toggle_exp {
+                    self.toggle_group_expanded(group);
                 }
+                let now_exp = self.is_group_expanded(group);
+                v3_expand_body(ui, pal, ("body", group), now_exp, true, None, |ui| {
+                    use crate::shell::quick_trigger::{DoubleTapAction, DoubleTapModifier};
+                    let (t_gm, _) = v3_plain_switch_row(
+                        ui,
+                        pal,
+                        "l1_dnd_game_mode",
+                        None,
+                        l_loc(loc, "游戏 / 勿扰模式", "Game / DND Mode"),
+                        l_loc(
+                            loc,
+                            "手动开启后静默全部全局热键与非紧急灵动岛气泡",
+                            "Silences global hotkeys and non-urgent island popups",
+                        ),
+                        &mut data.settings.game_mode_enabled,
+                    );
+                    if t_gm {
+                        data.flags.settings_changed = true;
+                    }
+                    v2_row_divider(ui, pal);
+                    let (t_fs_hk, _) = v3_plain_switch_row(
+                        ui,
+                        pal,
+                        "l1_dnd_fs_hk",
+                        None,
+                        l_loc(loc, "全屏时静默全局热键", "Ignore Hotkeys in Fullscreen"),
+                        l_loc(
+                            loc,
+                            "全屏游戏、电影或演示时自动忽略截图与双击修饰键（已排除桌面外壳）",
+                            "Ignores hotkeys during fullscreen apps while excluding desktop shell",
+                        ),
+                        &mut data.settings.ignore_hotkeys_on_fullscreen,
+                    );
+                    if t_fs_hk {
+                        data.flags.settings_changed = true;
+                    }
+                    v2_row_divider(ui, pal);
+                    let (t_ctx, _) = v3_plain_switch_row(
+                        ui,
+                        pal,
+                        "l1_context_capsule",
+                        None,
+                        l_loc(loc, "灵动岛上下文建议胶囊", "Context-Aware Island Suggestions"),
+                        l_loc(
+                            loc,
+                            "复制网址、本地目录、HEX 色值或英文段落时轻弹快捷动作胶囊",
+                            "Suggests quick actions in the island for copied URLs, paths, colors, or English text",
+                        ),
+                        &mut data.settings.context_capsule_enabled,
+                    );
+                    if t_ctx {
+                        data.flags.settings_changed = true;
+                    }
+                    v2_row_divider(ui, pal);
+                    let mod_opts = [
+                        (DoubleTapModifier::Off, l_loc(loc, "关闭", "Off")),
+                        (DoubleTapModifier::Ctrl, "Ctrl"),
+                        (DoubleTapModifier::Alt, "Alt"),
+                        (DoubleTapModifier::Shift, "Shift"),
+                    ];
+                    let _ = v3_plain_control_row(
+                        ui,
+                        pal,
+                        "l1_double_tap_mod",
+                        None,
+                        l_loc(loc, "双击修饰键唤起", "Double-Tap Modifier"),
+                        l_loc(
+                            loc,
+                            "连续轻按两次纯修饰键触发动作，按组合键不会误触",
+                            "Double-tap a bare modifier key to trigger an action",
+                        ),
+                        |ui| {
+                            if segmented_control(
+                                ui,
+                                &mut data.settings.double_tap_modifier,
+                                &mod_opts,
+                                42.0,
+                                pal,
+                            ) {
+                                data.flags.settings_changed = true;
+                            }
+                        },
+                    );
+                    if data.settings.double_tap_modifier != DoubleTapModifier::Off {
+                        v2_row_divider(ui, pal);
+                        let act_opts = [
+                            (
+                                DoubleTapAction::SmartSelectionOrPanel,
+                                l_loc(loc, "划词/百宝袋", "Select/Bag"),
+                            ),
+                            (DoubleTapAction::Screenshot, l_loc(loc, "截图", "Shot")),
+                            (DoubleTapAction::TogglePawPanel, l_loc(loc, "百宝袋", "Bag")),
+                        ];
+                        let _ = v3_plain_control_row(
+                            ui,
+                            pal,
+                            "l1_double_tap_act",
+                            None,
+                            l_loc(loc, "双击触发动作", "Double-Tap Action"),
+                            l_loc(
+                                loc,
+                                "划词模式会先等待修饰键抬起再安全取词翻译，无选中则展开百宝袋",
+                                "Waits for modifiers to release before grabbing selected text",
+                            ),
+                            |ui| {
+                                if segmented_control(
+                                    ui,
+                                    &mut data.settings.double_tap_action,
+                                    &act_opts,
+                                    58.0,
+                                    pal,
+                                ) {
+                                    data.flags.settings_changed = true;
+                                }
+                            },
+                        );
+                    }
+                    v2_row_divider(ui, pal);
+                    let (t_dbg, _) = v3_plain_switch_row(
+                        ui,
+                        pal,
+                        "l1_debug_log",
+                        None,
+                        l_loc(loc, "详细诊断日志落盘", "Verbose Diagnostic Disk Logs"),
+                        l_loc(
+                            loc,
+                            "默认关闭避免日常写盘；仅排查故障时开启（崩溃自愈记录始终保留）",
+                            "Off by default to keep disk clean; crash recovery logs stay enabled",
+                        ),
+                        &mut data.settings.debug_logging_enabled,
+                    );
+                    if t_dbg {
+                        data.flags.settings_changed = true;
+                    }
+                });
                 rect
             }
             Lunch => {
@@ -911,7 +1223,11 @@ impl SettingsBookUi {
                     ("body", group),
                     now_exp,
                     enabled,
-                    Some("开启后在以下午休时段暂停喝水和久坐提醒"),
+                    Some(l_loc(
+                        loc,
+                        "开启后在以下午休时段暂停喝水和久坐提醒",
+                        "When enabled, pauses water and stretch reminders during this window",
+                    )),
                     |ui| {
                         self.body_lunch(ui, pal, data.settings, data.flags);
                     },
@@ -920,10 +1236,10 @@ impl SettingsBookUi {
             }
             ReminderRouting => {
                 let opts = [
-                    (ReminderRoute::Recommended, "推荐"),
-                    (ReminderRoute::Bag, "百宝袋"),
-                    (ReminderRoute::Pet, "桌宠"),
-                    (ReminderRoute::Both, "都要"),
+                    (ReminderRoute::Recommended, l_loc(loc, "推荐", "Smart")),
+                    (ReminderRoute::Bag, l_loc(loc, "百宝袋", "Bag")),
+                    (ReminderRoute::Pet, l_loc(loc, "桌宠", "Pet")),
+                    (ReminderRoute::Both, l_loc(loc, "都要", "Both")),
                 ];
                 let expanded = self.is_group_expanded(group);
                 let (toggle_exp, rect) = v3_expand_control_row(
@@ -955,6 +1271,33 @@ impl SettingsBookUi {
                 });
                 rect
             }
+            IslandSound => {
+                let was_on = data.settings.island_sound.enabled;
+                let expanded = self.is_group_expanded(group);
+                let (t, toggle_exp, rect) = v3_expand_switch_row(
+                    ui,
+                    pal,
+                    ("l1", group),
+                    badge,
+                    title,
+                    &summary,
+                    &mut data.settings.island_sound.enabled,
+                    expanded,
+                );
+                if t {
+                    data.flags.settings_changed = true;
+                    if !was_on && data.settings.island_sound.enabled {
+                        self.expand_group(group);
+                    }
+                } else if toggle_exp {
+                    self.toggle_group_expanded(group);
+                }
+                let now_exp = self.is_group_expanded(group);
+                v3_expand_body(ui, pal, ("body", group), now_exp, true, None, |ui| {
+                    self.body_island_sound(ui, pal, data.settings, data.flags);
+                });
+                rect
+            }
             _ => egui::Rect::NOTHING,
         }
     }
@@ -967,8 +1310,10 @@ impl SettingsBookUi {
         group: SettingGroup,
         meta: Level1RowMeta,
         data: &mut SettingsContent<'_>,
+        selected: &mut Option<(SettingGroup, Option<egui::Id>)>,
     ) -> egui::Rect {
         use SettingGroup::*;
+        let loc = active_locale(ui.ctx());
         let Level1RowMeta { title, summary, badge } = meta;
         match group {
             Lyrics => {
@@ -1004,7 +1349,11 @@ impl SettingsBookUi {
                     ("body", group),
                     now_exp,
                     enabled,
-                    Some("开启歌词后，联网匹配、翻译与时间偏移会同步生效"),
+                    Some(l_loc(
+                        loc,
+                        "开启歌词后，联网匹配、翻译与时间偏移会同步生效",
+                        "When enabled, online lyrics, translations, and timing offset apply",
+                    )),
                     |ui| {
                         self.body_lyrics(ui, pal, data.settings, data.flags);
                     },
@@ -1044,7 +1393,11 @@ impl SettingsBookUi {
                     ("body", group),
                     now_exp,
                     enabled,
-                    Some("开启天气后，将按以下城市更新实况与预警"),
+                    Some(l_loc(
+                        loc,
+                        "开启天气后，将按以下城市更新实况与预警",
+                        "When enabled, updates live weather and alerts for these cities",
+                    )),
                     |ui| {
                         self.body_dual_weather(
                             ui,
@@ -1090,7 +1443,11 @@ impl SettingsBookUi {
                     ("body", group),
                     now_exp,
                     enabled,
-                    Some("开启日历后，本地日程、订阅与会前提醒将自动同步"),
+                    Some(l_loc(
+                        loc,
+                        "开启日历后，本地日程、订阅与会前提醒将自动同步",
+                        "When enabled, local events, subscriptions, and meeting alerts stay synced",
+                    )),
                     |ui| {
                         self.body_calendar(ui, pal, data.settings, data.flags);
                     },
@@ -1146,12 +1503,9 @@ impl SettingsBookUi {
                 rect
             }
             Ai => {
-                let ai_quota_active =
+                let was_on =
                     crate::app::plugins::plugin_enabled_in_settings(data.settings, "ai-quota");
-                let ai_sessions_active =
-                    crate::app::plugins::plugin_enabled_in_settings(data.settings, "ai-sessions");
-                let was_on = ai_quota_active || ai_sessions_active;
-                let mut any_ai_on = was_on;
+                let mut quota_on = was_on;
                 let expanded = self.is_group_expanded(group);
                 let (t, toggle_exp, rect) = v3_expand_switch_row(
                     ui,
@@ -1160,40 +1514,115 @@ impl SettingsBookUi {
                     badge,
                     title,
                     &summary,
-                    &mut any_ai_on,
+                    &mut quota_on,
                     expanded,
                 );
                 if t {
-                    if any_ai_on {
-                        crate::app::plugins::set_plugin_enabled_in_settings(
-                            data.settings,
-                            "ai-quota",
-                            true,
-                        );
-                        data.flags.ai_quota_changed = true;
-                        if !was_on {
-                            self.expand_group(group);
-                        }
-                    } else {
-                        if ai_quota_active {
-                            crate::app::plugins::set_plugin_enabled_in_settings(
-                                data.settings,
-                                "ai-quota",
-                                false,
-                            );
-                            data.flags.ai_quota_changed = true;
-                        }
-                        if ai_sessions_active {
-                            crate::app::plugins::set_plugin_enabled_in_settings(
-                                data.settings,
-                                "ai-sessions",
-                                false,
-                            );
-                            data.flags.ai_sessions_changed = true;
-                        }
-                    }
+                    crate::app::plugins::set_plugin_enabled_in_settings(
+                        data.settings,
+                        "ai-quota",
+                        quota_on,
+                    );
+                    data.flags.ai_quota_changed = true;
                     data.flags.plugins_changed = true;
                     data.flags.settings_changed = true;
+                    if !was_on && quota_on {
+                        self.expand_group(group);
+                    }
+                } else if toggle_exp {
+                    self.toggle_group_expanded(group);
+                }
+                let now_exp = self.is_group_expanded(group);
+                if now_exp {
+                    self.maybe_render_inline_bag_banner(ui, pal, group, data);
+                }
+                let mut jump_to: Option<SettingGroup> = None;
+                v3_expand_body(ui, pal, ("body", group), now_exp, true, None, |ui| {
+                    self.body_ai_quota(ui, pal, data.settings, data.flags, &mut jump_to);
+                });
+                if let Some(target) = jump_to {
+                    *selected = Some((target, None));
+                }
+                rect
+            }
+            AiSessions => {
+                let was_on =
+                    crate::app::plugins::plugin_enabled_in_settings(data.settings, "ai-sessions");
+                let mut sessions_on = was_on;
+                let expanded = self.is_group_expanded(group);
+                let (t, toggle_exp, rect) = v3_expand_switch_row(
+                    ui,
+                    pal,
+                    ("l1", group),
+                    badge,
+                    title,
+                    &summary,
+                    &mut sessions_on,
+                    expanded,
+                );
+                if t {
+                    crate::app::plugins::set_plugin_enabled_in_settings(
+                        data.settings,
+                        "ai-sessions",
+                        sessions_on,
+                    );
+                    if sessions_on
+                        && !data
+                            .settings
+                            .effective_paw_enabled_tabs()
+                            .contains(&PawTab::AiQuota)
+                    {
+                        data.settings.paw_enabled_tabs.push(PawTab::AiQuota);
+                        data.settings.sanitize();
+                    }
+                    data.flags.ai_sessions_changed = true;
+                    data.flags.plugins_changed = true;
+                    data.flags.settings_changed = true;
+                    if !was_on && sessions_on {
+                        self.expand_group(group);
+                    }
+                } else if toggle_exp {
+                    self.toggle_group_expanded(group);
+                }
+                let now_exp = self.is_group_expanded(group);
+                let sessions_active =
+                    crate::app::plugins::plugin_enabled_in_settings(data.settings, "ai-sessions");
+                v3_expand_body(
+                    ui,
+                    pal,
+                    ("body", group),
+                    now_exp,
+                    sessions_active,
+                    Some(l_loc(
+                        loc,
+                        "开启 AI 会话提醒后，可配置工具来源、原文预览、结论行提取与 Hook 接入",
+                        "When enabled, configure AI tools, previews, summary lines, and hooks",
+                    )),
+                    |ui| {
+                        self.body_ai_sessions(ui, pal, data.settings, data.flags);
+                    },
+                );
+                rect
+            }
+            Clipboard => {
+                let was_on = data.settings.safe_clipboard_enabled;
+                let expanded = self.is_group_expanded(group);
+                let (t, toggle_exp, rect) = v3_expand_switch_row(
+                    ui,
+                    pal,
+                    ("l1", group),
+                    badge,
+                    title,
+                    &summary,
+                    &mut data.settings.safe_clipboard_enabled,
+                    expanded,
+                );
+                if t {
+                    data.flags.settings_changed = true;
+                    data.flags.clipboard_changed = true;
+                    if !was_on && data.settings.safe_clipboard_enabled {
+                        self.expand_group(group);
+                    }
                 } else if toggle_exp {
                     self.toggle_group_expanded(group);
                 }
@@ -1202,40 +1631,8 @@ impl SettingsBookUi {
                     self.maybe_render_inline_bag_banner(ui, pal, group, data);
                 }
                 v3_expand_body(ui, pal, ("body", group), now_exp, true, None, |ui| {
-                    self.body_ai_quota(ui, pal, data.settings, data.flags);
+                    self.body_clipboard(ui, pal, data.settings, data.clip_svc, data.flags);
                 });
-                rect
-            }
-            Clipboard => {
-                let count = data.clip_svc.lock().items.len();
-                let mut clear_now = false;
-                let rect =
-                    v3_plain_control_row(ui, pal, ("l1", group), badge, title, &summary, |ui| {
-                        if animated_switch(
-                            ui,
-                            "l1_safe_clipboard_sw",
-                            &mut data.settings.safe_clipboard_enabled,
-                            pal.caramel,
-                            pal,
-                        ) {
-                            data.flags.settings_changed = true;
-                            data.flags.clipboard_changed = true;
-                        }
-                        if count > 0
-                            && self.confirm_danger_chip(
-                                ui,
-                                "l1-clip-clear-recent",
-                                "清空非常用记录",
-                                "确认清空？",
-                                pal,
-                            )
-                        {
-                            clear_now = true;
-                        }
-                    });
-                if clear_now {
-                    data.clip_svc.lock().clear_recent();
-                }
                 rect
             }
             StockWatch => {
@@ -1275,7 +1672,11 @@ impl SettingsBookUi {
                     ("body", group),
                     now_exp,
                     enabled,
-                    Some("开启今日行情后，以下常驻行情标的配置会自动生效"),
+                    Some(l_loc(
+                        loc,
+                        "开启今日行情后，以下常驻行情标的配置会自动生效",
+                        "When enabled, your pinned market symbols and quotes stay live",
+                    )),
                     |ui| {
                         self.body_stock_watch(ui, pal, data.settings, data.flags);
                     },
@@ -1296,6 +1697,7 @@ impl SettingsBookUi {
         data: &mut SettingsContent<'_>,
     ) -> egui::Rect {
         use SettingGroup::*;
+        let loc = active_locale(ui.ctx());
         let Level1RowMeta { title, summary, badge } = meta;
         match group {
             Messages => {
@@ -1327,7 +1729,11 @@ impl SettingsBookUi {
                     ("body", group),
                     now_exp,
                     enabled,
-                    Some("开启聊天消息提醒后，可选择监听应用、提醒位置与微信唤起方式"),
+                    Some(l_loc(
+                        loc,
+                        "开启聊天消息提醒后，可选择监听应用、提醒位置与微信唤起方式",
+                        "When enabled, choose monitored chat apps, alert placement, and wake shortcut",
+                    )),
                     |ui| {
                         self.body_messenger_alerts(ui, pal, data.settings, data.flags);
                     },
@@ -1367,7 +1773,11 @@ impl SettingsBookUi {
                         badge,
                         title,
                         &summary,
-                        Some(("去连接", pal.caramel, pal.caramel_soft)),
+                        Some((
+                            l_loc(loc, "去连接", "Connect"),
+                            pal.caramel,
+                            pal.caramel_soft,
+                        )),
                         expanded,
                     );
                     if clicked {
@@ -1387,7 +1797,7 @@ impl SettingsBookUi {
             Devices => {
                 let conn = data.devices.iter().filter(|d| d.connected).count();
                 let pill = if conn > 0 {
-                    Some(("已连接", pal.sage, pal.sage_soft))
+                    Some((l_loc(loc, "已连接", "Connected"), pal.sage, pal.sage_soft))
                 } else {
                     None
                 };
@@ -1449,6 +1859,45 @@ impl SettingsBookUi {
                 });
                 rect
             }
+            PerfMonitor => {
+                let was_on = data.settings.perf_monitor_enabled
+                    && !data.settings.disabled_plugins.contains("perf-monitor");
+                let mut perf_on = was_on;
+                let expanded = self.is_group_expanded(group);
+                let (t, toggle_exp, rect) = v3_expand_switch_row(
+                    ui,
+                    pal,
+                    ("l1", group),
+                    badge,
+                    title,
+                    &summary,
+                    &mut perf_on,
+                    expanded,
+                );
+                if t {
+                    crate::app::plugins::set_plugin_enabled_in_settings(
+                        data.settings,
+                        "perf-monitor",
+                        perf_on,
+                    );
+                    data.flags.extra_commands.push(StageCommand::SetPluginEnabled {
+                        plugin_id: "perf-monitor".into(),
+                        enabled: perf_on,
+                    });
+                    data.flags.plugins_changed = true;
+                    data.flags.settings_changed = true;
+                    if !was_on && perf_on {
+                        self.expand_group(group);
+                    }
+                } else if toggle_exp {
+                    self.toggle_group_expanded(group);
+                }
+                let now_exp = self.is_group_expanded(group);
+                v3_expand_body(ui, pal, ("body", group), now_exp, true, None, |ui| {
+                    self.body_perf_monitor(ui, pal, data.settings, data.flags);
+                });
+                rect
+            }
             _ => egui::Rect::NOTHING,
         }
     }
@@ -1463,13 +1912,14 @@ impl SettingsBookUi {
         data: &mut SettingsContent<'_>,
     ) -> egui::Rect {
         use SettingGroup::*;
+        let loc = active_locale(ui.ctx());
         let Level1RowMeta { title, summary, badge } = meta;
         match group {
             WindowTheme => {
                 let opts = [
-                    (SettingsTheme::CreamLight, "浅色"),
-                    (SettingsTheme::MochaDark, "深色"),
-                    (SettingsTheme::System, "跟随系统"),
+                    (SettingsTheme::CreamLight, l_loc(loc, "浅色", "Light")),
+                    (SettingsTheme::MochaDark, l_loc(loc, "深色", "Dark")),
+                    (SettingsTheme::System, l_loc(loc, "跟随系统", "System")),
                 ];
                 v3_plain_control_row(ui, pal, ("l1", group), badge, title, &summary, |ui| {
                     if segmented_control(
@@ -1512,6 +1962,8 @@ impl SettingsBookUi {
         data: &mut SettingsContent<'_>,
     ) -> egui::Rect {
         use SettingGroup::*;
+        let loc = active_locale(ui.ctx());
+        let en = loc.is_english();
         let Level1RowMeta { title, summary, badge } = meta;
         match group {
             Startup => {
@@ -1528,6 +1980,47 @@ impl SettingsBookUi {
                 if t {
                     data.flags.toggle_autostart = Some(auto);
                 }
+                super::super::widgets::v2_row_divider(ui, pal);
+                let lang_loc = data.settings.locale;
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.label(
+                        egui::RichText::new(crate::ui::i18n::tr(
+                            lang_loc,
+                            crate::ui::i18n::TextKey::SettingsLanguageTitle,
+                        ))
+                        .font(crate::ui::theme::sfont_w(
+                            TypeRole::Body,
+                            crate::ui::theme::Weight::Medium,
+                        ))
+                        .color(pal.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(14.0);
+                        let opts = [
+                            (
+                                crate::ui::i18n::AppLocale::ZhCn,
+                                crate::ui::i18n::AppLocale::ZhCn.label(),
+                            ),
+                            (
+                                crate::ui::i18n::AppLocale::EnUs,
+                                crate::ui::i18n::AppLocale::EnUs.label(),
+                            ),
+                        ];
+                        if crate::ui::theme::segmented_control(
+                            ui,
+                            &mut data.settings.locale,
+                            &opts,
+                            70.0,
+                            pal,
+                        ) {
+                            crate::ui::i18n::set_active_locale(ui.ctx(), data.settings.locale);
+                            data.flags.settings_changed = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
                 rect
             }
             About => {
@@ -1536,31 +2029,50 @@ impl SettingsBookUi {
                 let has_dot = self.update_snap.has_unignored_update(ignored);
                 let pill_owned: Option<(String, egui::Color32, egui::Color32)> =
                     match &self.update_snap.phase {
-                    crate::app::updater::UpdateUiPhase::Available(info) if has_dot => Some((
-                        format!("有新版本 v{}", info.version),
-                        pal.coral,
-                        pal.coral_soft,
-                    )),
-                    crate::app::updater::UpdateUiPhase::Downloading { verifying, .. } => Some((
-                        if *verifying { "校验中" } else { "下载中" }.to_owned(),
-                        pal.caramel,
-                        pal.caramel_soft,
-                    )),
-                    crate::app::updater::UpdateUiPhase::ReadyToInstall(_) => {
-                        Some(("可安装".to_owned(), pal.sage, pal.sage_soft))
-                    }
-                    _ => None,
-                };
+                        crate::app::updater::UpdateUiPhase::Available(info) if has_dot => Some((
+                            if en {
+                                format!("Update v{}", info.version)
+                            } else {
+                                format!("有新版本 v{}", info.version)
+                            },
+                            pal.coral,
+                            pal.coral_soft,
+                        )),
+                        crate::app::updater::UpdateUiPhase::Downloading { verifying, .. } => Some((
+                            if *verifying {
+                                l_loc(loc, "校验中", "Verifying")
+                            } else {
+                                l_loc(loc, "下载中", "Downloading")
+                            }
+                            .to_owned(),
+                            pal.caramel,
+                            pal.caramel_soft,
+                        )),
+                        crate::app::updater::UpdateUiPhase::ReadyToInstall(_) => Some((
+                            l_loc(loc, "可安装", "Ready").to_owned(),
+                            pal.sage,
+                            pal.sage_soft,
+                        )),
+                        _ => None,
+                    };
                 let pill_ref = pill_owned
                     .as_ref()
                     .map(|(text, fg, bg)| (text.as_str(), *fg, *bg));
                 let row_summary =
                     if let Some(ver) = self.update_snap.unignored_available_version(ignored) {
-                        format!(
-                            "当前 v{} · 发现新版本 v{}，点击展开更新",
-                            env!("CARGO_PKG_VERSION"),
-                            ver
-                        )
+                        if en {
+                            format!(
+                                "Current v{} · v{} available — expand to update",
+                                env!("CARGO_PKG_VERSION"),
+                                ver
+                            )
+                        } else {
+                            format!(
+                                "当前 v{} · 发现新版本 v{}，点击展开更新",
+                                env!("CARGO_PKG_VERSION"),
+                                ver
+                            )
+                        }
                     } else {
                         summary.clone()
                     };
@@ -1587,6 +2099,46 @@ impl SettingsBookUi {
                 v3_expand_body(ui, pal, ("body", group), now_exp, true, None, |ui| {
                     self.body_about_and_reset(ui, pal, data.settings, data.flags);
                 });
+                rect
+            }
+            McpControl => {
+                let was_on = data.settings.mcp_enabled;
+                let expanded = self.is_group_expanded(group);
+                let (t, toggle_exp, rect) = v3_expand_switch_row(
+                    ui,
+                    pal,
+                    ("l1", group),
+                    badge,
+                    title,
+                    &summary,
+                    &mut data.settings.mcp_enabled,
+                    expanded,
+                );
+                if t {
+                    data.flags.settings_changed = true;
+                    if !was_on && data.settings.mcp_enabled {
+                        self.expand_group(group);
+                    }
+                } else if toggle_exp {
+                    self.toggle_group_expanded(group);
+                }
+                let now_exp = self.is_group_expanded(group);
+                let enabled = data.settings.mcp_enabled;
+                v3_expand_body(
+                    ui,
+                    pal,
+                    ("body", group),
+                    now_exp,
+                    enabled,
+                    Some(l_loc(
+                        loc,
+                        "开启本机 MCP 后，可按能力勾选写入权限并复制 Codex 配置",
+                        "When enabled, configure MCP write permissions and copy Codex client configs",
+                    )),
+                    |ui| {
+                        self.body_mcp_control(ui, pal, data.settings, data.flags);
+                    },
+                );
                 rect
             }
             NoticeApi => {
@@ -1618,7 +2170,11 @@ impl SettingsBookUi {
                     ("body", group),
                     now_exp,
                     enabled,
-                    Some("开启本机通知接口后，外部脚本即可通过以下令牌推送轻提醒"),
+                    Some(l_loc(
+                        loc,
+                        "开启 CLI 与本机接口后，可使用 pawkit-ctl 命令行与外部脚本令牌零 Token 推送",
+                        "When enabled, use pawkit-ctl CLI and local script tokens for zero-token automation",
+                    )),
                     |ui| {
                         self.body_notice_api(ui, pal, data.settings, data.flags);
                     },

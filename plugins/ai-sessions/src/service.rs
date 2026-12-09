@@ -7,7 +7,7 @@
 
 use crate::antigravity::{default_antigravity_roots, AntigravitySessionEngine};
 use crate::claude_code::{count_completed_recent, ClaudeCodeSessionEngine};
-use crate::codex::{CodexSessionEngine, PersistedEngineCache};
+use crate::codex::{CodexSessionEngine, PersistedEngineCache, WPN_BLOCKED_TTL_SECS};
 use crate::extra_agents::{ExtraAgentsEngine, ExtraAgentsRoots};
 use crate::kiro::{default_kiro_sessions_dir, KiroSessionEngine};
 use crate::model::{
@@ -34,16 +34,19 @@ const SQLITE_EXTRA_POLL_IDLE: Duration = Duration::from_secs(15);
 const STALE_TICK_INTERVAL: Duration = Duration::from_secs(15);
 const CACHE_DIRTY_THROTTLE: Duration = Duration::from_secs(30);
 const MAX_QUEUED_TRANSITIONS: usize = 64;
-const WPN_TRANSITION_DEDUP_SECS: i64 = 15;
+const WPN_SUPPRESS_AFTER_NATIVE_SECS: i64 = 15;
 const NON_WPN_TRANSITION_DEDUP_SECS: i64 = 8;
 const WPN_SESSION_SHADOW_SECS: i64 = 90;
+/// 原生会话在 WPN 提问通知发出后超过该宽限秒数再有新进展/完成，即视为该 WPN 提问已被处理。
+const WPN_NATIVE_SUPERSEDE_GRACE_SECS: i64 = 5;
 
 static NEXT_AI_SESSIONS_GEN: AtomicU64 = AtomicU64::new(1);
 
 enum ServiceCmd {
     UpdateConfig(AiSessionsConfig),
-    IngestHook(SessionHookEvent),
+    IngestHook(Box<SessionHookEvent>),
     RefreshNow,
+    WindowsNotificationAccess(bool),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -192,7 +195,7 @@ impl AiSessionService {
         let wpn_control = control.clone();
 
         let handle = AI_SESSIONS.spawn(move || {
-            worker_main(
+            worker_main(WorkerContext {
                 config,
                 roots,
                 cache_path,
@@ -201,11 +204,11 @@ impl AiSessionService {
                 cmd_rx,
                 wpn_cmd_tx,
                 wpn_control,
-                snap_bg,
-                trans_bg,
-                notify,
-                writes_bg,
-            );
+                snapshot_slot: snap_bg,
+                transitions_slot: trans_bg,
+                on_change: notify,
+                cache_writes: writes_bg,
+            });
         })?;
 
         Some(Self {
@@ -230,7 +233,7 @@ impl AiSessionService {
     }
 
     pub fn ingest_hook_event(&self, event: SessionHookEvent) {
-        let _ = self.cmd_tx.send(ServiceCmd::IngestHook(event));
+        let _ = self.cmd_tx.send(ServiceCmd::IngestHook(Box::new(event)));
         self.control.wake();
     }
 
@@ -275,6 +278,9 @@ struct AllEngines {
     antigravity: AntigravitySessionEngine,
     kiro: KiroSessionEngine,
     extra: ExtraAgentsEngine,
+    hook_event_providers: Vec<AgentProvider>,
+    system_notice_providers: Vec<AgentProvider>,
+    windows_notifications_allowed: Option<bool>,
 }
 
 impl AllEngines {
@@ -285,6 +291,9 @@ impl AllEngines {
             antigravity: AntigravitySessionEngine::new(),
             kiro: KiroSessionEngine::new(),
             extra: ExtraAgentsEngine::new(),
+            hook_event_providers: Vec::new(),
+            system_notice_providers: Vec::new(),
+            windows_notifications_allowed: None,
         }
     }
 
@@ -296,6 +305,10 @@ impl AllEngines {
             || self.extra.has_running_sessions()
     }
 
+    fn has_stale_watch_sessions(&self) -> bool {
+        self.has_running_sessions() || self.codex.has_wpn_blocked_sessions()
+    }
+
     fn any_extra_root_present(&self) -> bool {
         self.antigravity.root_present()
             || self.kiro.root_present()
@@ -305,67 +318,60 @@ impl AllEngines {
 
 #[derive(Default)]
 struct TransitionDeduper {
-    recent: VecDeque<(AgentProvider, SessionPhase, String, String, bool, i64)>,
+    recent: VecDeque<(SessionKey, SessionPhase, i64)>,
+    recent_native: VecDeque<(AgentProvider, SessionPhase, i64)>,
 }
 
 impl TransitionDeduper {
     fn clear_session(&mut self, key: &SessionKey) {
-        self.recent
-            .retain(|(prov, _, tid, _, _, _)| !(*prov == key.provider && *tid == key.thread_id));
+        self.recent.retain(|(session, _, _)| session != key);
     }
 
-    /// 跃迁去重规则：
-    /// 1. WPN Toast 与同平台原生引擎在 15 秒窗口内产生相同目标阶段跃迁时无条件去重（即使 Kiro Toast 标题为泛化 `"Agent Execution Complete"`）；
-    /// 2. 两条非 WPN 跃迁（例如外部 TCP Hook 与原生 JSONL 引擎）在 8 秒窗口内同平台同阶段且 `thread_id` 相同或标题重叠时去重；
-    /// 3. 不同标题、不同 `thread_id` 的独立并发原生会话绝不互相吞掉。
+    fn record_native(&mut self, tr: &SessionTransition) {
+        self.recent_native.retain(|(_, _, ts)| {
+            tr.timestamp_ts.abs_diff(*ts) <= WPN_SUPPRESS_AFTER_NATIVE_SECS as u64
+        });
+        if self.recent_native.len() >= 32 {
+            self.recent_native.pop_front();
+        }
+        self.recent_native
+            .push_back((tr.key.provider, tr.to, tr.timestamp_ts));
+    }
+
     fn should_emit(&mut self, tr: &SessionTransition) -> bool {
-        let now_ts = tr.timestamp_ts;
-        while let Some(front) = self.recent.front() {
-            if now_ts.saturating_sub(front.5) > WPN_TRANSITION_DEDUP_SECS {
-                self.recent.pop_front();
-            } else {
-                break;
-            }
-        }
         let is_wpn = is_wpn_thread_id(&tr.key.thread_id);
-        let norm_title = tr.title.trim().to_ascii_lowercase();
-        let provider_label = tr.key.provider.label().to_ascii_lowercase();
-
-        for (prov, phase, prev_tid, prev_title, prev_is_wpn, prev_ts) in &self.recent {
-            if *prov != tr.key.provider || *phase != tr.to {
-                continue;
-            }
-            let dt = now_ts.abs_diff(*prev_ts);
-            if *prev_is_wpn != is_wpn {
-                if dt <= WPN_TRANSITION_DEDUP_SECS as u64 {
-                    return false;
-                }
-            } else if dt <= NON_WPN_TRANSITION_DEDUP_SECS as u64 {
-                let same_thread = *prev_tid == tr.key.thread_id;
-                let titles_overlap = !norm_title.is_empty()
-                    && !prev_title.is_empty()
-                    && (norm_title == *prev_title
-                        || norm_title.contains(prev_title.as_str())
-                        || prev_title.contains(norm_title.as_str())
-                        || norm_title == provider_label
-                        || *prev_title == provider_label);
-                if same_thread || titles_overlap {
-                    return false;
-                }
+        self.recent_native.retain(|(_, _, ts)| {
+            tr.timestamp_ts.abs_diff(*ts) <= WPN_SUPPRESS_AFTER_NATIVE_SECS as u64
+        });
+        if is_wpn {
+            // Native session events never get suppressed by WPN, but once a native event has
+            // already fired for the same (provider, phase), drop the redundant WPN toast shadow.
+            if self
+                .recent_native
+                .iter()
+                .any(|(provider, phase, _)| *provider == tr.key.provider && *phase == tr.to)
+            {
+                return false;
             }
         }
-
+        // The card owns exact identity and can accept late text without replaying its banner.
+        if tr.notice.as_ref().is_some_and(|notice| notice.has_identity()) {
+            if !is_wpn {
+                self.record_native(tr);
+            }
+            return true;
+        }
+        self.recent.retain(|(_, _, ts)| tr.timestamp_ts.abs_diff(*ts) <= NON_WPN_TRANSITION_DEDUP_SECS as u64);
+        if self.recent.iter().any(|(key, phase, _)| key == &tr.key && *phase == tr.to) {
+            return false;
+        }
         if self.recent.len() >= 32 {
             self.recent.pop_front();
         }
-        self.recent.push_back((
-            tr.key.provider,
-            tr.to,
-            tr.key.thread_id.clone(),
-            norm_title,
-            is_wpn,
-            now_ts,
-        ));
+        self.recent.push_back((tr.key.clone(), tr.to, tr.timestamp_ts));
+        if !is_wpn {
+            self.record_native(tr);
+        }
         true
     }
 }
@@ -374,75 +380,12 @@ fn is_wpn_thread_id(thread_id: &str) -> bool {
     thread_id.starts_with("wpn-")
 }
 
-fn is_generic_wpn_title(provider: AgentProvider, title: &str) -> bool {
-    let lower = title.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower == provider.label().to_ascii_lowercase() {
-        return true;
-    }
-    matches!(
-        lower.as_str(),
-        "agent execution complete"
-            | "task completed"
-            | "cascade finished"
-            | "response ready"
-            | "agent finished"
-            | "approval required"
-            | "waiting for input"
-            | "waiting for your input"
-            | "需要你的输入以继续"
-            | "任务已完成"
-    )
-}
-
-fn enrich_wpn_hook_event(ev: &mut SessionHookEvent, engines: &AllEngines) {
-    if !is_wpn_thread_id(&ev.key.thread_id) {
-        return;
-    }
-    let provider = ev.key.provider;
-    let mut candidates: Vec<AgentSession> = Vec::new();
-    for batch in [
-        engines.claude.sessions_vec(),
-        engines.antigravity.sessions_vec(),
-        engines.kiro.sessions_vec(),
-        engines.extra.sessions_vec(),
-    ] {
-        for s in batch {
-            if s.key.provider == provider && !is_wpn_thread_id(&s.key.thread_id) {
-                candidates.push(s);
-            }
-        }
-    }
-    candidates.sort_by(|a, b| {
-        let a_active = matches!(a.phase, SessionPhase::Blocked | SessionPhase::Running);
-        let b_active = matches!(b.phase, SessionPhase::Blocked | SessionPhase::Running);
-        b_active
-            .cmp(&a_active)
-            .then_with(|| b.updated_at_ts.cmp(&a.updated_at_ts))
-    });
-    if let Some(best) = candidates.into_iter().find(|s| {
-        matches!(s.phase, SessionPhase::Blocked | SessionPhase::Running)
-            || ev.timestamp_ts.abs_diff(s.updated_at_ts) <= WPN_SESSION_SHADOW_SECS as u64
-    }) {
-        if ev.cwd.is_none() && best.cwd.is_some() {
-            ev.cwd = best.cwd;
-        }
-        let needs_title = ev
-            .title
-            .as_deref()
-            .is_none_or(|t| is_generic_wpn_title(provider, t));
-        if needs_title && !best.title.trim().is_empty() {
-            ev.title = Some(best.title);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn worker_main(
-    mut config: AiSessionsConfig,
+struct WorkerContext {
+    config: AiSessionsConfig,
     roots: ServiceRoots,
     cache_path: PathBuf,
     generation: u64,
-    mut watcher: DirWatcher,
+    watcher: DirWatcher,
     cmd_rx: mpsc::Receiver<ServiceCmd>,
     wpn_cmd_tx: mpsc::Sender<ServiceCmd>,
     wpn_control: WatcherControl,
@@ -450,7 +393,23 @@ fn worker_main(
     transitions_slot: Arc<Mutex<VecDeque<SessionTransition>>>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     cache_writes: Arc<AtomicU64>,
-) {
+}
+
+fn worker_main(ctx: WorkerContext) {
+    let WorkerContext {
+        mut config,
+        roots,
+        cache_path,
+        generation,
+        mut watcher,
+        cmd_rx,
+        wpn_cmd_tx,
+        wpn_control,
+        snapshot_slot,
+        transitions_slot,
+        on_change,
+        cache_writes,
+    } = ctx;
     let mut engines = AllEngines::new();
     let mut deduper = TransitionDeduper::default();
     let mut cold_scanned = false;
@@ -459,10 +418,19 @@ fn worker_main(
 
     // 仅在生产模式 `try_start` 中启用 Windows WPN AI Toast 兜底监听
     let wpn_watcher = if roots.enable_wpn_toasts {
-        Some(WpnAiToastWatcher::start(config.enabled, move |ev| {
-            let _ = wpn_cmd_tx.send(ServiceCmd::IngestHook(ev));
-            wpn_control.wake();
-        }))
+        let access_tx = wpn_cmd_tx.clone();
+        let access_control = wpn_control.clone();
+        Some(WpnAiToastWatcher::start(
+            config.enabled,
+            move |ev| {
+                let _ = wpn_cmd_tx.send(ServiceCmd::IngestHook(Box::new(ev)));
+                wpn_control.wake();
+            },
+            move |allowed| {
+                let _ = access_tx.send(ServiceCmd::WindowsNotificationAccess(allowed));
+                access_control.wake();
+            },
+        ))
     } else {
         None
     };
@@ -531,6 +499,10 @@ fn worker_main(
                     let was_enabled = config.enabled;
                     let changed = config != new_cfg;
                     config = new_cfg;
+                    if changed {
+                        let mut queue = transitions_slot.lock().unwrap_or_else(|err| err.into_inner());
+                        queue.retain_mut(|transition| prepare_transition(&config, transition));
+                    }
                     if let Some(ref wpn) = wpn_watcher {
                         wpn.set_enabled(config.enabled);
                     }
@@ -545,13 +517,44 @@ fn worker_main(
                         fs_dirty_since = None;
                     }
                 }
-                ServiceCmd::IngestHook(mut ev) => {
+                ServiceCmd::IngestHook(ev) => {
+                    let mut ev = *ev;
                     let is_cold = !cold_scanned;
                     let is_wpn = is_wpn_thread_id(&ev.key.thread_id);
-                    if is_wpn {
-                        enrich_wpn_hook_event(&mut ev, &engines);
-                    } else if ev.kind == crate::model::SessionHookKind::TurnStarted {
+                    if !config.enabled {
+                        continue;
+                    }
+                    let received = if is_wpn {
+                        &mut engines.system_notice_providers
+                    } else {
+                        &mut engines.hook_event_providers
+                    };
+                    if !received.contains(&ev.key.provider) {
+                        received.push(ev.key.provider);
+                        snap_dirty = true;
+                    }
+                    if let Some(notice) = &mut ev.notice {
+                        if !config.permits_preview(ev.key.provider) {
+                            notice.clear_text();
+                        }
+                        if !config.permits_explicit_summary() {
+                            notice.clear_explicit_summary();
+                        }
+                    }
+                    if !is_wpn && ev.kind == crate::model::SessionHookKind::TurnStarted {
                         deduper.clear_session(&ev.key);
+                    }
+                    if matches!(
+                        ev.kind,
+                        crate::model::SessionHookKind::TurnComplete
+                            | crate::model::SessionHookKind::TurnAborted
+                            | crate::model::SessionHookKind::TurnStarted
+                            | crate::model::SessionHookKind::RequestResolved
+                    ) && engines
+                        .codex
+                        .clear_stale_wpn_blocked(ev.key.provider, ev.timestamp_ts)
+                    {
+                        snap_dirty = true;
                     }
                     let (tr, phase_changed, state_changed) =
                         engines.codex.apply_hook_event_detailed(ev, is_cold);
@@ -580,6 +583,10 @@ fn worker_main(
                         scan_is_cold = !cold_scanned;
                         fs_dirty_since = None;
                     }
+                }
+                ServiceCmd::WindowsNotificationAccess(allowed) => {
+                    engines.windows_notifications_allowed = Some(allowed);
+                    snap_dirty = true;
                 }
             }
         }
@@ -662,6 +669,9 @@ fn worker_main(
             ) {
                 snap_dirty = true;
             }
+            if clear_superseded_wpn_blocked(&mut engines) {
+                snap_dirty = true;
+            }
 
             cold_scanned = true;
             last_reconcile = Instant::now();
@@ -688,9 +698,12 @@ fn worker_main(
             ) {
                 snap_dirty = true;
             }
+            if clear_superseded_wpn_blocked(&mut engines) {
+                snap_dirty = true;
+            }
             last_extra_poll = Instant::now();
         } else if config.enabled
-            && engines.has_running_sessions()
+            && engines.has_stale_watch_sessions()
             && now_inst.saturating_duration_since(last_stale_check) >= STALE_TICK_INTERVAL
         {
             let now_ts = Utc::now().timestamp();
@@ -737,7 +750,7 @@ fn worker_main(
             roots.has_multi_platform_roots(),
             extra_interval,
             last_stale_check,
-            engines.has_running_sessions(),
+            engines.has_stale_watch_sessions(),
             cache_dirty,
             last_cache_write,
         );
@@ -858,18 +871,52 @@ fn compute_next_wait(
     wait.max(Duration::from_millis(10))
 }
 
+/// 当原生引擎已观测到某平台更新的会话进展时，物理清理内存里已被越过的旧 `wpn-*` `Blocked` 影子卡。
+fn clear_superseded_wpn_blocked(engines: &mut AllEngines) -> bool {
+    if !engines.codex.has_wpn_blocked_sessions() {
+        return false;
+    }
+    let mut latest_by_provider: HashMap<AgentProvider, i64> = HashMap::new();
+    for batch in [
+        engines.claude.sessions_vec(),
+        engines.antigravity.sessions_vec(),
+        engines.kiro.sessions_vec(),
+        engines.extra.sessions_vec(),
+    ] {
+        for s in batch {
+            latest_by_provider
+                .entry(s.key.provider)
+                .and_modify(|ts| *ts = (*ts).max(s.updated_at_ts))
+                .or_insert(s.updated_at_ts);
+        }
+    }
+    let mut changed = false;
+    for (provider, max_nat_ts) in latest_by_provider {
+        let cutoff = max_nat_ts.saturating_sub(WPN_NATIVE_SUPERSEDE_GRACE_SECS + 1);
+        if engines.codex.clear_stale_wpn_blocked(provider, cutoff) {
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn reconcile_completed_recent_dirty(
     slot: &RwLock<Arc<AgentSessionSnapshot>>,
     engines: &AllEngines,
     config: &AiSessionsConfig,
     now_ts: i64,
 ) -> bool {
-    let prev = slot
+    let (prev_completed, prev_blocked, prev_len) = slot
         .read()
-        .map(|g| g.completed_recent_count)
-        .unwrap_or_else(|e| e.into_inner().completed_recent_count);
+        .map(|g| (g.completed_recent_count, g.blocked_count, g.sessions.len()))
+        .unwrap_or_else(|e| {
+            let g = e.into_inner();
+            (g.completed_recent_count, g.blocked_count, g.sessions.len())
+        });
     let merged = build_merged_snapshot(engines, config, now_ts, 0);
-    merged.completed_recent_count != prev
+    merged.completed_recent_count != prev_completed
+        || merged.blocked_count != prev_blocked
+        || merged.sessions.len() != prev_len
 }
 
 fn build_merged_snapshot(
@@ -921,35 +968,6 @@ fn build_merged_snapshot(
         }
     }
 
-    // 提取最近的 WPN 标题/工作目录提示，回填尚未拿到明确标题的同平台原生会话，同时遮蔽与原生会话重叠的 WPN 影子卡片
-    let wpn_hints: Vec<(AgentProvider, String, Option<String>, i64)> = by_key
-        .values()
-        .filter(|s| is_wpn_thread_id(&s.key.thread_id))
-        .map(|s| (s.key.provider, s.title.clone(), s.cwd.clone(), s.updated_at_ts))
-        .collect();
-
-    for sess in by_key.values_mut() {
-        if is_wpn_thread_id(&sess.key.thread_id) {
-            continue;
-        }
-        let default_prefix = format!("{} · ", sess.key.provider.label());
-        let has_fallback_only = sess.title.starts_with(&default_prefix);
-        if has_fallback_only || sess.cwd.is_none() {
-            if let Some((_, w_title, w_cwd, _)) = wpn_hints.iter().find(|(prov, wt, _, wts)| {
-                *prov == sess.key.provider
-                    && sess.updated_at_ts.abs_diff(*wts) <= WPN_SESSION_SHADOW_SECS as u64
-                    && !is_generic_wpn_title(*prov, wt)
-            }) {
-                if has_fallback_only && !w_title.trim().is_empty() {
-                    sess.title = w_title.clone();
-                }
-                if sess.cwd.is_none() && w_cwd.is_some() {
-                    sess.cwd = w_cwd.clone();
-                }
-            }
-        }
-    }
-
     let native_summary: Vec<(AgentProvider, String, SessionPhase, i64)> = by_key
         .values()
         .filter(|s| !is_wpn_thread_id(&s.key.thread_id))
@@ -969,6 +987,11 @@ fn build_merged_snapshot(
             if !is_wpn_thread_id(&s.key.thread_id) {
                 return true;
             }
+            if s.phase == SessionPhase::Blocked
+                && now_ts.saturating_sub(s.updated_at_ts) > WPN_BLOCKED_TTL_SECS
+            {
+                return false;
+            }
             let wpn_title = s.title.to_ascii_lowercase();
             let shadowed =
                 native_summary
@@ -980,7 +1003,11 @@ fn build_merged_snapshot(
                                 || nat_title.contains(&wpn_title)
                                 || wpn_title.contains(nat_title.as_str())
                                 || s.updated_at_ts.abs_diff(*nat_ts)
-                                    <= WPN_SESSION_SHADOW_SECS as u64)
+                                    <= WPN_SESSION_SHADOW_SECS as u64
+                                || (s.phase == SessionPhase::Blocked
+                                    && *nat_ts
+                                        > s.updated_at_ts
+                                            .saturating_add(WPN_NATIVE_SUPERSEDE_GRACE_SECS)))
                     });
             !shadowed
         })
@@ -1032,6 +1059,9 @@ fn build_merged_snapshot(
     snap.any_root_present =
         snap.codex_root_present || snap.claude_root_present || !detected.is_empty();
     snap.detected_providers = detected;
+    snap.hook_event_providers.clone_from(&engines.hook_event_providers);
+    snap.system_notice_providers.clone_from(&engines.system_notice_providers);
+    snap.windows_notifications_allowed = engines.windows_notifications_allowed;
 
     snap
 }
@@ -1048,24 +1078,51 @@ fn publish_snapshot(
     *guard = Arc::new(snap);
 }
 
+fn prepare_transition(config: &AiSessionsConfig, transition: &mut SessionTransition) -> bool {
+    use crate::notice::SessionNoticeKind as Kind;
+    let provider = transition.key.provider;
+    let kind = if let Some(notice) = &mut transition.notice {
+        if !notice.has_identity() || is_wpn_thread_id(&transition.key.thread_id) {
+            notice.clear_all_content();
+        } else {
+            if !config.permits_preview(provider) {
+                notice.clear_text();
+            }
+            if !config.permits_explicit_summary() {
+                notice.clear_explicit_summary();
+            }
+        }
+        notice.kind
+    } else {
+        match transition.to {
+            SessionPhase::Blocked => Kind::Waiting,
+            SessionPhase::Completed => Kind::Completed,
+            _ => return false,
+        }
+    };
+    config.permits_notice(provider, kind)
+}
+
 fn enqueue_transition_if_allowed(
     slot: &Mutex<VecDeque<SessionTransition>>,
     config: &AiSessionsConfig,
-    tr: SessionTransition,
+    mut tr: SessionTransition,
 ) {
-    let allowed = match tr.to {
-        SessionPhase::Completed => config.notify_on_complete,
-        SessionPhase::Blocked => config.notify_on_blocked,
-        _ => false,
-    };
-    if !allowed {
+    if !prepare_transition(config, &mut tr) {
         return;
     }
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= MAX_QUEUED_TRANSITIONS {
-        guard.pop_front();
+    let mut queue = slot.lock().unwrap_or_else(|err| err.into_inner());
+    if queue.len() >= MAX_QUEUED_TRANSITIONS {
+        let replaceable = queue.iter().position(|t| t.to == SessionPhase::Completed);
+        if let Some(index) = replaceable {
+            queue.remove(index);
+        } else if tr.to == SessionPhase::Completed {
+            return;
+        } else {
+            queue.pop_front();
+        }
     }
-    guard.push_back(tr);
+    queue.push_back(tr);
 }
 
 fn load_cache_file(path: &Path) -> Option<PersistedEngineCache> {
@@ -1295,6 +1352,7 @@ mod tests {
             title: Some("后台测试会话".into()),
             cwd: Some("D:/work/demo-app".into()),
             reason: None,
+            notice: None,
             timestamp_ts: now,
         });
         assert!(wait_until(Duration::from_secs(2), || {
@@ -1353,6 +1411,7 @@ mod tests {
                 title: Some("完成待过期会话".into()),
                 cwd: Some("D:/work/pawkit".into()),
                 reason: None,
+                notice: None,
                 timestamp_ts: t0,
             },
             true,
@@ -1413,6 +1472,7 @@ mod tests {
                 title: Some("重构认证".into()),
                 cwd: None,
                 reason: None,
+                notice: None,
                 timestamp_ts: now,
             },
             true,
@@ -1425,6 +1485,7 @@ mod tests {
                 title: Some("Builder 任务完成".into()),
                 cwd: None,
                 reason: None,
+                notice: None,
                 timestamp_ts: now,
             },
             true,
@@ -1453,7 +1514,7 @@ mod tests {
             .any(|s| s.key.provider == AgentProvider::Trae && s.title == "Builder 任务完成"));
 
         // 跃迁去重：
-        // 1) WPN 与原生同平台 15 秒内同阶段无条件去重（即使 Kiro WPN 标题为 "Agent Execution Complete" 而原生为真实任务名）
+        // 1) WPN 与原生事件的身份独立。
         let mut deduper = TransitionDeduper::default();
         let tr_kiro_wpn = SessionTransition {
             key: SessionKey::new(AgentProvider::Kiro, "wpn-kiro-001"),
@@ -1462,6 +1523,7 @@ mod tests {
             from: SessionPhase::Uncertain,
             to: SessionPhase::Completed,
             reason: None,
+            notice: None,
             timestamp_ts: now,
         };
         let tr_kiro_native = SessionTransition {
@@ -1471,15 +1533,35 @@ mod tests {
             from: SessionPhase::Running,
             to: SessionPhase::Completed,
             reason: None,
+            notice: None,
             timestamp_ts: now + 6,
         };
         assert!(deduper.should_emit(&tr_kiro_wpn));
         assert!(
-            !deduper.should_emit(&tr_kiro_native),
-            "WPN + native for same (provider, phase) within 15s must deduplicate unconditionally"
+            deduper.should_emit(&tr_kiro_native),
+            "A system notification must never suppress a different session solely by provider and time"
+        );
+        // Native-first suppresses a redundant WPN toast shadow for the same (provider, phase) within 15s.
+        let tr_kiro_wpn_after = SessionTransition {
+            key: SessionKey::new(AgentProvider::Kiro, "wpn-kiro-002"),
+            title: "Agent Execution Complete".into(),
+            project_name: String::new(),
+            from: SessionPhase::Uncertain,
+            to: SessionPhase::Completed,
+            reason: None,
+            notice: Some(crate::notice::SessionNotice::new(
+                crate::notice::SessionNoticeKind::Completed,
+                Some("wpn-2-100"),
+                None,
+            )),
+            timestamp_ts: now + 9,
+        };
+        assert!(
+            !deduper.should_emit(&tr_kiro_wpn_after),
+            "Redundant WPN toast shadow after a native transition must be suppressed"
         );
 
-        // 2) 两条非 WPN 跃迁（如外部 TCP Hook + 原生 JSONL 引擎）在 8 秒内同 thread_id 或标题重叠时去重
+        // 2) 同名会话的不同 ID 保持独立。
         let tr_claude_hook = SessionTransition {
             key: SessionKey::new(AgentProvider::ClaudeCode, "sess-hook-fallback"),
             title: "修复 SQLite 只读锁".into(),
@@ -1487,6 +1569,7 @@ mod tests {
             from: SessionPhase::Running,
             to: SessionPhase::Completed,
             reason: None,
+            notice: None,
             timestamp_ts: now,
         };
         let tr_claude_jsonl = SessionTransition {
@@ -1496,12 +1579,13 @@ mod tests {
             from: SessionPhase::Running,
             to: SessionPhase::Completed,
             reason: None,
+            notice: None,
             timestamp_ts: now + 3,
         };
         assert!(deduper.should_emit(&tr_claude_hook));
         assert!(
-            !deduper.should_emit(&tr_claude_jsonl),
-            "Hook + native JSONL with overlapping title within 8s must deduplicate"
+            deduper.should_emit(&tr_claude_jsonl),
+            "Matching display titles must not suppress independent sessions"
         );
 
         // 3) 两个独立并发原生会话（不同 thread_id、不同任务标题）绝不互相吞掉
@@ -1512,6 +1596,7 @@ mod tests {
             from: SessionPhase::Running,
             to: SessionPhase::Completed,
             reason: None,
+            notice: None,
             timestamp_ts: now,
         };
         let tr_codex_b = SessionTransition {
@@ -1521,25 +1606,13 @@ mod tests {
             from: SessionPhase::Running,
             to: SessionPhase::Completed,
             reason: None,
+            notice: None,
             timestamp_ts: now + 1,
         };
         assert!(deduper.should_emit(&tr_codex_a));
         assert!(deduper.should_emit(&tr_codex_b));
 
-        // 4) save_cache_file 绝不将临时 wpn-* 会话写入 ai-sessions-v1.json，且 enrich_wpn_hook_event 自动补齐真实标题/目录
-        let mut wpn_ev = SessionHookEvent {
-            key: SessionKey::new(AgentProvider::Kiro, "wpn-kiro-999999"),
-            turn_id: Some("wpn-5-100".into()),
-            kind: SessionHookKind::TurnComplete,
-            title: Some("Agent Execution Complete".into()),
-            cwd: None,
-            reason: None,
-            timestamp_ts: now,
-        };
-        enrich_wpn_hook_event(&mut wpn_ev, &engines);
-        assert_eq!(wpn_ev.title.as_deref(), Some("重构认证"));
-        assert_eq!(wpn_ev.cwd.as_deref(), Some(r"D:\work\pawkit"));
-
+        // WPN shadows never enter the persistent cache.
         let cache_file = env.cache_path();
         let writes = AtomicU64::new(0);
         let _ = engines.codex.apply_hook_event(
@@ -1550,6 +1623,7 @@ mod tests {
                 title: Some("持久化会话".into()),
                 cwd: Some("D:/work/pawkit".into()),
                 reason: None,
+                notice: None,
                 timestamp_ts: now,
             },
             true,
@@ -1567,5 +1641,190 @@ mod tests {
             .sessions
             .iter()
             .any(|r| r.session.key.thread_id == "thread-real-persist"));
+    }
+
+    #[test]
+    fn prepare_transition_keeps_explicit_summary_when_preview_is_off_and_clears_on_wpn_or_toggle() {
+        use crate::notice::{SessionNotice, SessionNoticeKind as Kind};
+        let long_reply = format!("{}\n小兜：发现 2 处告警已修完", "前置详情。".repeat(260));
+        let make_tr = |thread_id: &str| SessionTransition {
+            key: SessionKey::new(AgentProvider::Codex, thread_id),
+            title: "代码审查".into(),
+            project_name: "pawkit".into(),
+            from: SessionPhase::Running,
+            to: SessionPhase::Completed,
+            reason: None,
+            notice: Some(
+                SessionNotice::new(Kind::Completed, Some("turn-1"), None)
+                    .with_completed_reply(Some(&long_reply)),
+            ),
+            timestamp_ts: 1_000,
+        };
+
+        // Preview OFF + conclusion line ON -> text cleared, explicit_summary preserved
+        let mut cfg = AiSessionsConfig {
+            enabled: true,
+            preview_text: false,
+            extract_conclusion_line: true,
+            ..Default::default()
+        };
+        let mut tr = make_tr("real-thread-1");
+        assert!(prepare_transition(&cfg, &mut tr));
+        let n = tr.notice.as_ref().unwrap();
+        assert!(n.text.is_none());
+        assert_eq!(n.explicit_summary.as_deref(), Some("发现 2 处告警已修完"));
+
+        // Conclusion line OFF -> explicit_summary cleared too
+        cfg.extract_conclusion_line = false;
+        let mut tr_off = make_tr("real-thread-2");
+        assert!(prepare_transition(&cfg, &mut tr_off));
+        assert!(tr_off.notice.as_ref().unwrap().explicit_summary.is_none());
+
+        // WPN synthetic thread -> both cleared even when switches are ON
+        cfg.preview_text = true;
+        cfg.extract_conclusion_line = true;
+        let mut tr_wpn = make_tr("wpn-codex-1");
+        assert!(prepare_transition(&cfg, &mut tr_wpn));
+        let n_wpn = tr_wpn.notice.as_ref().unwrap();
+        assert!(n_wpn.text.is_none());
+        assert!(n_wpn.explicit_summary.is_none());
+    }
+
+    #[test]
+    fn wpn_blocked_question_is_cleared_by_later_completion_native_progress_and_ttl() {
+        let t0 = 1_796_780_000i64;
+        let cfg = AiSessionsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+
+        // 1. 复现 Antigravity 真实场景：提问 Toast（标题为问题正文）与原生会话标题完全不同；
+        //    8 分钟后原生会话已完成（超过 90 秒窗口），旧的 wpn-* Blocked 影子卡不得复活为「等待操作」。
+        let mut engines = AllEngines::new();
+        let _ = engines.codex.apply_hook_event(
+            SessionHookEvent {
+                key: SessionKey::new(AgentProvider::Antigravity, "wpn-antigravity-question01"),
+                turn_id: Some("wpn-34862-1".into()),
+                kind: SessionHookKind::QuestionPending,
+                title: Some("你想如何把 D:\\documents\\交易 的抓取与手册联动起来？".into()),
+                cwd: None,
+                reason: None,
+                notice: None,
+                timestamp_ts: t0,
+            },
+            true,
+        );
+        // 同一时刻尚未有任何原生进展或完成通知 -> 仍可作为及时提醒展示
+        let snap_waiting = build_merged_snapshot(&engines, &cfg, t0 + 30, 1);
+        assert_eq!(snap_waiting.blocked_count, 1);
+
+        // 注入一条更晚完成的原生 Antigravity 会话（不同标题，且间隔 > 90s）
+        let _ = engines.codex.apply_hook_event(
+            SessionHookEvent {
+                key: SessionKey::new(AgentProvider::Antigravity, "8f86029c-a81d-4ca0"),
+                turn_id: Some("t-done".into()),
+                kind: SessionHookKind::TurnComplete,
+                title: Some("交易手册网页设计优化方案".into()),
+                cwd: Some("D:\\idea\\trade".into()),
+                reason: None,
+                notice: None,
+                timestamp_ts: t0 + 300,
+            },
+            true,
+        );
+        let snap_after_native = build_merged_snapshot(&engines, &cfg, t0 + 360, 2);
+        assert_eq!(
+            snap_after_native.blocked_count, 0,
+            "native completion strictly after WPN question must supersede stale wpn-* Blocked card"
+        );
+        assert!(
+            !snap_after_native
+                .sessions
+                .iter()
+                .any(|s| s.key.thread_id == "wpn-antigravity-question01"),
+            "stale WPN question shadow must be filtered out: {:?}",
+            snap_after_native.sessions
+        );
+
+        // 2. 纯 WPN 平台（如 Trae，无原生引擎）：提问后收到不同标题的完成 Toast -> clear_stale_wpn_blocked 立即清理旧提问
+        let mut trae_engines = AllEngines::new();
+        let _ = trae_engines.codex.apply_hook_event(
+            SessionHookEvent {
+                key: SessionKey::new(AgentProvider::Trae, "wpn-trae-q1"),
+                turn_id: Some("wpn-1-1".into()),
+                kind: SessionHookKind::QuestionPending,
+                title: Some("是否允许执行迁移脚本？".into()),
+                cwd: None,
+                reason: None,
+                notice: None,
+                timestamp_ts: t0,
+            },
+            true,
+        );
+        assert!(trae_engines.codex.has_wpn_blocked_sessions());
+        assert!(trae_engines
+            .codex
+            .clear_stale_wpn_blocked(AgentProvider::Trae, t0 + 180));
+        let _ = trae_engines.codex.apply_hook_event(
+            SessionHookEvent {
+                key: SessionKey::new(AgentProvider::Trae, "wpn-trae-done1"),
+                turn_id: Some("wpn-2-2".into()),
+                kind: SessionHookKind::TurnComplete,
+                title: Some("Builder 任务完成".into()),
+                cwd: None,
+                reason: None,
+                notice: None,
+                timestamp_ts: t0 + 180,
+            },
+            true,
+        );
+        let snap_trae = build_merged_snapshot(&trae_engines, &cfg, t0 + 190, 3);
+        assert_eq!(snap_trae.blocked_count, 0);
+        assert_eq!(snap_trae.sessions.len(), 1);
+        assert_eq!(snap_trae.sessions[0].phase, SessionPhase::Completed);
+
+        // 3. 孤立无后续的 WPN 提问超过 WPN_BLOCKED_TTL_SECS 自动过期，而真实原生 Blocked 不受影响
+        let mut ttl_engines = AllEngines::new();
+        let _ = ttl_engines.codex.apply_hook_event(
+            SessionHookEvent {
+                key: SessionKey::new(AgentProvider::Trae, "wpn-trae-orphan"),
+                turn_id: Some("wpn-3-1".into()),
+                kind: SessionHookKind::QuestionPending,
+                title: Some("长时间未回复的孤立提问".into()),
+                cwd: None,
+                reason: None,
+                notice: None,
+                timestamp_ts: t0,
+            },
+            true,
+        );
+        let _ = ttl_engines.codex.apply_hook_event(
+            SessionHookEvent {
+                key: SessionKey::new(AgentProvider::Codex, "real-codex-thread"),
+                turn_id: Some("turn-1".into()),
+                kind: SessionHookKind::QuestionPending,
+                title: Some("原生真实等待会话".into()),
+                cwd: Some("D:\\idea\\pawkit".into()),
+                reason: None,
+                notice: None,
+                timestamp_ts: t0,
+            },
+            true,
+        );
+        let expired_now = t0 + WPN_BLOCKED_TTL_SECS + 10;
+        assert!(ttl_engines.codex.tick_stale(expired_now));
+        let snap_ttl = build_merged_snapshot(&ttl_engines, &cfg, expired_now, 4);
+        assert_eq!(
+            snap_ttl.blocked_count, 1,
+            "only real native Blocked session should remain after WPN TTL expires"
+        );
+        assert!(snap_ttl
+            .sessions
+            .iter()
+            .any(|s| s.key.thread_id == "real-codex-thread" && s.phase == SessionPhase::Blocked));
+        assert!(!snap_ttl
+            .sessions
+            .iter()
+            .any(|s| s.key.thread_id == "wpn-trae-orphan"));
     }
 }

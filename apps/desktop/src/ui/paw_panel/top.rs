@@ -43,7 +43,7 @@ struct CapsuleExtras<'a> {
 }
 
 #[derive(Default)]
-struct TopCapsuleZones {
+pub(super) struct TopCapsuleZones {
     paw_orb: Option<Rect>,
     live_action: Option<(Rect, PawBagPendingItem)>,
     live_snooze: Option<(Rect, PawBagPendingItem)>,
@@ -54,10 +54,13 @@ struct TopCapsuleZones {
     notice_slots: Vec<Rect>,
     more_notices: Option<Rect>,
     slot_pill: Option<(Rect, PawTab)>,
-    widget_hits: Vec<(Rect, PawTab, Option<String>)>,
+    pub(super) widget_hits: Vec<(Rect, PawTab, Option<String>)>,
     plugin_hit: Option<(Rect, String)>,
     ai_session_hit: Option<Rect>,
     ai_session_orb_hits: Vec<(Rect, Option<crate::assist::ai_sessions::AgentProvider>)>,
+    ai_notice_summary: Option<Rect>,
+    ai_notice_count: Option<Rect>,
+    ai_notice_dismiss: Option<Rect>,
     music_cover: Option<Rect>,
     music_caption: Option<Rect>,
     marquee_animating: bool,

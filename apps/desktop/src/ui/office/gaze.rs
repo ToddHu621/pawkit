@@ -191,7 +191,7 @@ mod tests {
         let mesh = portrait_mesh(TextureId::Managed(0), sprite, source_size, &eyes, Vec2::X, tint);
         assert!(mesh.is_valid());
         assert!(mesh.vertices.iter().all(|vertex| vertex.color == tint));
-        let area: f32 = mesh.indices.chunks_exact(3).map(|triangle| {
+        let area: f32 = mesh.indices.as_chunks::<3>().0.iter().map(|triangle| {
             let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|i| mesh.vertices[i as usize].pos);
             let (ab, ac) = (b - a, c - a);
             (ab.x * ac.y - ab.y * ac.x).abs() * 0.5

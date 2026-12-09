@@ -3,6 +3,34 @@
 mod netease_native;
 #[cfg(windows)]
 mod smtc;
+pub mod spectrum;
+
+pub use spectrum::{live_spectrum_bands, sync_spectrum_demand};
+
+/// 活跃 SMTC 媒体会话摘要，供百宝袋音乐页多播放器切换与固定控制源使用。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaSourceInfo {
+    pub source: String,
+    pub title: String,
+    pub playing: bool,
+}
+
+/// 检查来源进程 / AppId 是否命中用户音乐忽略名单（大小写不敏感，可省略 `.exe`）。
+pub fn is_ignored_media_source(source: &str, ignored: &[String]) -> bool {
+    let low = source.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    let stem = low.strip_suffix(".exe").unwrap_or(&low);
+    ignored.iter().any(|item| {
+        let c = item.trim().to_ascii_lowercase();
+        if c.is_empty() {
+            return false;
+        }
+        let c_stem = c.strip_suffix(".exe").unwrap_or(&c);
+        low == c || stem == c_stem || low.contains(c_stem)
+    })
+}
 
 #[cfg(windows)]
 use self::smtc::{
@@ -346,10 +374,9 @@ impl MediaMetadataMemory {
                 if media.song_id.is_none() {
                     media.song_id = old.song_id;
                 }
-                if media.duration_secs <= 0.0 && old.duration_secs > 0.0 {
-                    media.duration_secs = old.duration_secs;
-                } else if old.duration_secs > 0.0
-                    && (media.duration_secs - old.duration_secs).abs() <= 1.0
+                if old.duration_secs > 0.0
+                    && (media.duration_secs <= 0.0
+                        || (media.duration_secs - old.duration_secs).abs() <= 1.0)
                 {
                     media.duration_secs = old.duration_secs;
                 }
@@ -521,6 +548,9 @@ fn media_poll_wait(playing: bool, events_active: bool, source: &str) -> Duration
 /// 系统媒体同频感知与免抢焦点播放控制服务（复用缓存 `SessionManager`，零封面拷贝，受 `WINRT_ASYNC` 并发保护）。
 pub struct MediaSenseService {
     current: Arc<Mutex<Option<MediaSnapshot>>>,
+    available_sources: Arc<Mutex<Vec<MediaSourceInfo>>>,
+    pinned_source: Arc<Mutex<Option<String>>>,
+    ignored_sources: Arc<Mutex<Vec<String>>>,
     seek_hold: Arc<Mutex<SeekHold>>,
     ctrl_tx: Option<mpsc::SyncSender<(MediaTransport, String, Instant)>>,
     stop_tx: Option<mpsc::Sender<()>>,
@@ -529,6 +559,9 @@ pub struct MediaSenseService {
 impl MediaSenseService {
     pub fn start(on_change: impl Fn() + Send + 'static) -> Self {
         let current: Arc<Mutex<Option<MediaSnapshot>>> = Arc::new(Mutex::new(None));
+        let available_sources: Arc<Mutex<Vec<MediaSourceInfo>>> = Arc::new(Mutex::new(Vec::new()));
+        let pinned_source: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let ignored_sources: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let seek_hold: Arc<Mutex<SeekHold>> = Arc::new(Mutex::new(SeekHold::default()));
         let (stop_tx, stop_rx) = mpsc::channel();
 
@@ -543,6 +576,9 @@ impl MediaSenseService {
             }
 
             let shared = current.clone();
+            let sources_shared = available_sources.clone();
+            let pinned_shared = pinned_source.clone();
+            let ignored_shared = ignored_sources.clone();
             let seek_hold_poll = seek_hold.clone();
             MEDIA_POLLER.spawn(move || {
                 let Ok(_apartment) = crate::shell::winrt::Mta::enter() else {
@@ -566,14 +602,34 @@ impl MediaSenseService {
                         break;
                     }
                     if !GUARD.tripped() {
+                        let pinned_opt = pinned_shared
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        let ignored_vec = ignored_shared
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let mut live_sources = Vec::new();
                         let smtc_snap = poll_smtc_session(
                             &mut cached_mgr,
                             &mut media_events,
                             &mut thumb_cache,
                             &mut apple_whole,
                             &selected_source,
+                            pinned_opt.as_deref(),
+                            &ignored_vec,
+                            &mut live_sources,
                         );
-                        let native_snap = netease.poll_sampled();
+                        if let Ok(mut sg) = sources_shared.lock() {
+                            *sg = live_sources;
+                        }
+                        let native_snap = if is_ignored_media_source("cloudmusic.exe", &ignored_vec)
+                        {
+                            None
+                        } else {
+                            netease.poll_sampled()
+                        };
                         let mut chosen =
                             choose_sampled_media(smtc_snap, native_snap, &selected_source);
                         if let Some(ref mut sampled) = chosen {
@@ -614,7 +670,7 @@ impl MediaSenseService {
                         }
                         let mut changed = false;
                         if let Ok(mut g) = shared.lock() {
-                            if !snapshots_meaningfully_equal(&*g, &snap) {
+                            if !snapshots_meaningfully_equal(&g, &snap) {
                                 *g = snap;
                                 changed = true;
                             } else if snap.as_ref().is_some_and(|s| s.playing) {
@@ -694,10 +750,29 @@ impl MediaSenseService {
 
         Self {
             current,
+            available_sources,
+            pinned_source,
+            ignored_sources,
             seek_hold,
             ctrl_tx,
             stop_tx: Some(stop_tx),
         }
+    }
+
+    pub fn set_source_policy(&self, pinned: Option<String>, ignored: Vec<String>) {
+        if let Ok(mut p) = self.pinned_source.lock() {
+            *p = pinned.filter(|s| !s.trim().is_empty());
+        }
+        if let Ok(mut i) = self.ignored_sources.lock() {
+            *i = ignored;
+        }
+    }
+
+    pub fn available_sources(&self) -> Vec<MediaSourceInfo> {
+        self.available_sources
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// 供进宝悬停状态胶囊读取正在播放的歌名（暂停时不提示正在听歌）。
@@ -874,14 +949,12 @@ fn choose_sampled_media(
                     let (mut primary, secondary) = if use_native { (n, s) } else { (s, n) };
                     primary.snap.can_seek = smtc_can_seek;
                     // 原生日志拥有完整多歌手列表、精准 song_id 与毫秒级时间轴
-                    if primary.snap.artist.is_empty()
+                    if (primary.snap.artist.is_empty()
                         || secondary.snap.artist.chars().count()
-                            > primary.snap.artist.chars().count()
-                    {
-                        if !secondary.snap.artist.is_empty() {
+                            > primary.snap.artist.chars().count())
+                        && !secondary.snap.artist.is_empty() {
                             primary.snap.artist = secondary.snap.artist;
                         }
-                    }
                     if primary.snap.album.is_empty() {
                         primary.snap.album = secondary.snap.album;
                     }

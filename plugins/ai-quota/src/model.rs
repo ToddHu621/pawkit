@@ -495,6 +495,27 @@ pub struct AiQuotaConfig {
     pub low_quota_threshold_pct: u8,
     pub selected_account_id: String,
     pub accounts: Vec<AiAccount>,
+    /// 是否同步只读扫描本机 WSL 发行版中的 Claude / Codex 会话记录（默认关闭）。
+    #[serde(default)]
+    pub sync_wsl_usage: bool,
+    /// 顶部胶囊是否以同心多环（最多 3 环）同时展示 5h / 周 / 月多窗口。
+    #[serde(default)]
+    pub capsule_multi_ring: bool,
+    /// 谷电 / 错峰优惠时段柔绿高亮提醒。
+    #[serde(default)]
+    pub offpeak_enabled: bool,
+    #[serde(default = "default_offpeak_start")]
+    pub offpeak_start: String,
+    #[serde(default = "default_offpeak_end")]
+    pub offpeak_end: String,
+}
+
+fn default_offpeak_start() -> String {
+    "00:30".to_owned()
+}
+
+fn default_offpeak_end() -> String {
+    "08:30".to_owned()
 }
 
 impl Default for AiQuotaConfig {
@@ -506,11 +527,37 @@ impl Default for AiQuotaConfig {
             low_quota_threshold_pct: 15,
             selected_account_id: String::new(),
             accounts: Vec::new(),
+            sync_wsl_usage: false,
+            capsule_multi_ring: false,
+            offpeak_enabled: false,
+            offpeak_start: default_offpeak_start(),
+            offpeak_end: default_offpeak_end(),
         }
     }
 }
 
 impl AiQuotaConfig {
+    /// 判断指定本地时刻是否处于用户配置的谷电 / 错峰优惠窗口内（支持跨午夜区间如 `23:00–07:00`）。
+    pub fn is_in_offpeak_at(&self, now_hour: u32, now_min: u32) -> bool {
+        if !self.offpeak_enabled {
+            return false;
+        }
+        let Some(start) = pawkit_core::fs_util::parse_hhmm(&self.offpeak_start) else {
+            return false;
+        };
+        let Some(end) = pawkit_core::fs_util::parse_hhmm(&self.offpeak_end) else {
+            return false;
+        };
+        let cur = (now_hour * 60 + now_min) as u16;
+        if start == end {
+            return false;
+        }
+        if start < end {
+            cur >= start && cur < end
+        } else {
+            cur >= start || cur < end
+        }
+    }
     pub fn sanitize(&mut self) {
         self.low_quota_threshold_pct = self.low_quota_threshold_pct.clamp(5, 50);
         let mut seen = HashSet::new();
@@ -574,10 +621,27 @@ pub struct AiWalletSummary {
     pub unlimited: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AiModelTokenUsage {
+    pub model: String,
+    pub today_tokens: u64,
+    pub week_tokens: u64,
+    #[serde(default)]
+    pub today_cost_usd: f64,
+    #[serde(default)]
+    pub week_cost_usd: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AiLocalTokenSummary {
     pub today_tokens: u64,
     pub week_tokens: u64,
+    #[serde(default)]
+    pub today_cost_usd: f64,
+    #[serde(default)]
+    pub week_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_model: Vec<AiModelTokenUsage>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

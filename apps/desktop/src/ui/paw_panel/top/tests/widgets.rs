@@ -7,6 +7,8 @@ fn chosen_wireless_devices_do_not_fill_with_unselected_devices_when_disconnected
     let device = |id: &str, connected: bool, battery| BtDevice {
         id: id.into(), name: id.into(), battery, kind: BtDeviceKind::Mouse, charging: None,
         connected, source: BatterySource::default(), is_receiver_24g: false, updated_unix: 0,
+        airpods_detail: None,
+        tws_battery: None,
     };
     let pins = vec!["headphones".into()];
     let mut devices = vec![device("headphones", false, None), device("mouse", true, Some(0))];
@@ -374,6 +376,8 @@ fn collapsed_capsule_widget_hover_opens_matching_tab_and_preserves_notice_guards
         source: BatterySource::default(),
         is_receiver_24g: false,
         updated_unix: 0,
+        airpods_detail: None,
+        tws_battery: None,
     }];
     super::set_active_bt_devices(&ctx, &bt_devices);
     let pomo = Pomodoro::Focusing {
@@ -399,8 +403,10 @@ fn collapsed_capsule_widget_hover_opens_matching_tab_and_preserves_notice_guards
     let screen =
         Rect::from_min_size(Pos2::ZERO, Vec2::new(placement.win_w_pt, placement.win_h_pt));
 
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     panel.set_stock_snapshot(Arc::new(stock_snap));
 
     let run_step = |panel: &mut PawPanelState,
@@ -762,6 +768,8 @@ fn all_capsule_widgets_enabled_widen_adaptively_and_render_every_widget_without_
             source: BatterySource::default(),
             is_receiver_24g: false,
             updated_unix: 0,
+            airpods_detail: None,
+            tws_battery: None,
         },
         BtDevice {
             id: "mouse-2".into(),
@@ -773,6 +781,8 @@ fn all_capsule_widgets_enabled_widen_adaptively_and_render_every_widget_without_
             source: BatterySource::default(),
             is_receiver_24g: false,
             updated_unix: 0,
+            airpods_detail: None,
+            tws_battery: None,
         },
     ];
     set_active_bt_devices(&ctx, &bt_devs);
@@ -798,8 +808,10 @@ fn all_capsule_widgets_enabled_widen_adaptively_and_render_every_widget_without_
     };
     let clip_svc = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::default();
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     panel.set_stock_snapshot(Arc::new(stock_snap));
 
     let monitors = [MonitorWorkArea {
@@ -1096,8 +1108,10 @@ fn capsule_clock_renders_seconds_solar_date_lunar_and_optional_year_without_over
     };
 
     // 1. seconds + solar month/day + lunar month/day (matches visual spec: 21:51:37 | 11月28日 / 十月二十)
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     let _ = run_clock(&mut panel, &settings, &mut daily, 0.1);
     let (full_md, cap_md) = run_clock(&mut panel, &settings, &mut daily, 0.2);
     assert!(
@@ -1210,11 +1224,13 @@ fn capsule_clock_reflects_pc_clock_date_and_optional_timezone_offset() {
         .unwrap();
     let dt = DateTime::<Local>::from_naive_utc_and_offset(naive_local - offset, offset);
 
-    let mut settings = Settings::default();
-    settings.capsule_clock_show_date = true;
-    settings.capsule_clock_show_year = true;
-    settings.capsule_clock_show_lunar = false;
-    settings.capsule_clock_show_tz = true;
+    let mut settings = Settings {
+        capsule_clock_show_date: true,
+        capsule_clock_show_year: true,
+        capsule_clock_show_lunar: false,
+        capsule_clock_show_tz: true,
+        ..Default::default()
+    };
     let layout = format_capsule_clock(dt, &settings);
     assert_eq!(layout.time_str, "22:15");
     assert_eq!(layout.date_line.as_deref(), Some("2026年11月30日"));
@@ -1248,12 +1264,14 @@ fn leading_paw_orb_stays_visible_during_music_playback_with_modular_widgets() {
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = Local::now();
-    let mut settings = Settings::default();
-    settings.capsule_show_clock = true;
-    settings.capsule_show_battery = true;
-    settings.capsule_show_weather = true;
-    settings.capsule_show_wireless = true;
-    settings.weather_enabled = true;
+    let settings = Settings {
+        capsule_show_clock: true,
+        capsule_show_battery: true,
+        capsule_show_weather: true,
+        capsule_show_wireless: true,
+        weather_enabled: true,
+        ..Default::default()
+    };
 
     let weather = WeatherPairSnapshot {
         office: Some(crate::care::CityWeather {
@@ -1276,6 +1294,8 @@ fn leading_paw_orb_stays_visible_during_music_playback_with_modular_widgets() {
             source: BatterySource::default(),
             is_receiver_24g: false,
             updated_unix: 0,
+            airpods_detail: None,
+            tws_battery: None,
         },
         BtDevice {
             id: "headset-1".into(),
@@ -1287,6 +1307,8 @@ fn leading_paw_orb_stays_visible_during_music_playback_with_modular_widgets() {
             source: BatterySource::default(),
             is_receiver_24g: false,
             updated_unix: 0,
+            airpods_detail: None,
+            tws_battery: None,
         },
     ];
     let media = MediaSnapshot {
@@ -1361,6 +1383,8 @@ fn leading_paw_orb_stays_visible_during_music_playback_with_modular_widgets() {
                     None,
                     0.5,
                     false,
+                    None,
+                    0,
                     1.0,
                 );
             });
@@ -1452,8 +1476,10 @@ fn capsule_toolbox_pills_zero_delta_when_unpinned_zero_jitter_1hz_tick_and_direc
     );
 
     // 2. 固定「实时收入」后：上班时段渲染 ¥...，跨秒跳变零宽度抖动，1Hz 整秒对齐唤醒，下班后停止 1Hz
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     panel.toolbox_state.store_loaded = true;
     panel.toolbox_state.store.salary.monthly_salary = 21_750.0;
     panel.toolbox_state.store.salary.work_days_per_month = 21.75;

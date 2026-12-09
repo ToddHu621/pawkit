@@ -91,6 +91,7 @@ pub(super) struct WorkbenchHeaderZones {
     pub controls: Vec<Rect>,
     #[allow(dead_code)]
     pub paw_orb: Rect,
+    pub hovered_notice: Option<(PawBagPendingItem, Rect)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +140,7 @@ fn workbench_settings_command(tab: PawTab, plugin_id: Option<&str>, inbox: bool)
         PawTab::Care => SettingsSection::PetCare,
         PawTab::Wireless => SettingsSection::Wireless,
         PawTab::Stock => SettingsSection::StockWatch,
+        PawTab::Perf => SettingsSection::PerfMonitor,
         PawTab::Toolbox => SettingsSection::Plugins,
     })
 }

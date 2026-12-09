@@ -37,7 +37,7 @@ impl BagChase {
     pub fn new(bag: [f64; 2], radius: f64, tip: [f64; 2], horizontal_room: [f64; 2]) -> Self {
         let reach = tip[0] + 0.82 * radius;
         let prefer_left = bag[0] < 0.0;
-        let needed = reach + 74.0;
+        let needed = reach + 104.0;
         let attack_left = if prefer_left {
             horizontal_room[1] >= needed || horizontal_room[0] < needed
         } else {

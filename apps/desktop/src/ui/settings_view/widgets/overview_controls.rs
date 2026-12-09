@@ -5,6 +5,7 @@ use super::super::SettingsSyncFlags;
 use super::v2_rows::{paint_chevron_right, paint_row_icon, RowIcon};
 use super::v3_expand::layout_ellipsized_line;
 use crate::config::{CapsuleWidget, PawMusicBarMode, PawTab, Settings};
+use crate::ui::i18n::{active_locale, l_loc};
 use crate::ui::theme::{
     linear_premul, linear_scale_alpha, paint_crisp_galley, sfont, sfont_w, switch_response,
     themed_chip_button, SettingsPalette, TypeRole, Weight,
@@ -20,6 +21,7 @@ pub(in crate::ui::settings_view) fn render_capsule_quick_chips(
     settings: &mut Settings,
     flags: &mut SettingsSyncFlags,
 ) -> Option<SettingGroup> {
+    let loc = active_locale(ui.ctx());
     let mut jump: Option<SettingGroup> = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -30,40 +32,79 @@ pub(in crate::ui::settings_view) fn render_capsule_quick_chips(
                 AutoOnly(&'static str),
             }
             let (name, state) = match widget {
-                CapsuleWidget::Clock => ("时间", ChipState::Toggleable(settings.capsule_show_clock)),
-                CapsuleWidget::Battery => {
-                    ("本机电量", ChipState::Toggleable(settings.capsule_show_battery))
-                }
+                CapsuleWidget::Clock => (
+                    l_loc(loc, "时间", "Clock"),
+                    ChipState::Toggleable(settings.capsule_show_clock),
+                ),
+                CapsuleWidget::Battery => (
+                    l_loc(loc, "本机电量", "Battery"),
+                    ChipState::Toggleable(settings.capsule_show_battery),
+                ),
                 CapsuleWidget::Weather => {
                     if !settings.weather_enabled {
-                        ("天气", ChipState::NeedsSetup("先开启天气", SettingGroup::Weather))
+                        (
+                            l_loc(loc, "天气", "Weather"),
+                            ChipState::NeedsSetup(
+                                l_loc(loc, "先开启天气", "Enable first"),
+                                SettingGroup::Weather,
+                            ),
+                        )
                     } else {
-                        ("天气", ChipState::Toggleable(settings.capsule_show_weather))
+                        (
+                            l_loc(loc, "天气", "Weather"),
+                            ChipState::Toggleable(settings.capsule_show_weather),
+                        )
                     }
                 }
                 CapsuleWidget::AiQuota => {
                     if !settings.ai_quota.enabled || settings.ai_quota.enabled_accounts().is_empty()
                     {
-                        ("AI 额度", ChipState::NeedsSetup("先连账号", SettingGroup::Ai))
+                        (
+                            l_loc(loc, "AI 额度", "AI Quota"),
+                            ChipState::NeedsSetup(
+                                l_loc(loc, "先连账号", "Connect"),
+                                SettingGroup::Ai,
+                            ),
+                        )
                     } else {
-                        ("AI 额度", ChipState::Toggleable(settings.capsule_show_ai_quota))
+                        (
+                            l_loc(loc, "AI 额度", "AI Quota"),
+                            ChipState::Toggleable(settings.capsule_show_ai_quota),
+                        )
                     }
                 }
-                CapsuleWidget::Wireless => {
-                    ("无线电量", ChipState::Toggleable(settings.capsule_show_wireless))
-                }
+                CapsuleWidget::Wireless => (
+                    l_loc(loc, "无线电量", "Wireless"),
+                    ChipState::Toggleable(settings.capsule_show_wireless),
+                ),
                 CapsuleWidget::Music => (
-                    "音乐",
+                    l_loc(loc, "音乐", "Music"),
                     ChipState::Toggleable(settings.paw_music_bar_mode != PawMusicBarMode::Hidden),
                 ),
                 CapsuleWidget::Stock => {
                     if !settings.stock_watch.enabled || settings.stock_watch.pinned.is_none() {
-                        ("股市", ChipState::NeedsSetup("先选标的", SettingGroup::StockWatch))
+                        (
+                            l_loc(loc, "股市", "Markets"),
+                            ChipState::NeedsSetup(
+                                l_loc(loc, "先选标的", "Pick symbol"),
+                                SettingGroup::StockWatch,
+                            ),
+                        )
                     } else {
-                        ("股市", ChipState::Toggleable(settings.capsule_show_stock))
+                        (
+                            l_loc(loc, "股市", "Markets"),
+                            ChipState::Toggleable(settings.capsule_show_stock),
+                        )
                     }
                 }
-                CapsuleWidget::Focus => ("专注", ChipState::AutoOnly("计时时自动")),
+                CapsuleWidget::Perf => (
+                    l_loc(loc, "性能", "Perf"),
+                    ChipState::Toggleable(!settings.capsule_perf_metrics.is_empty()),
+                ),
+                CapsuleWidget::Focus => (
+                    l_loc(loc, "专注", "Focus"),
+                    ChipState::AutoOnly(l_loc(loc, "计时时自动", "Auto on timer")),
+                ),
             };
 
             match state {
@@ -88,6 +129,14 @@ pub(in crate::ui::settings_view) fn render_capsule_quick_chips(
                                 };
                             }
                             CapsuleWidget::Stock => settings.capsule_show_stock = !on,
+                            CapsuleWidget::Perf => {
+                                if on {
+                                    settings.capsule_perf_metrics.clear();
+                                } else {
+                                    settings.capsule_perf_metrics =
+                                        vec![crate::assist::PerfMetricKind::Cpu];
+                                }
+                            }
                             CapsuleWidget::Focus => {}
                         }
                         flags.settings_changed = true;
@@ -306,11 +355,16 @@ fn paint_kpi_cell(
     let resp = ui
         .interact(hit, ui.make_persistent_id(item.id), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let loc = active_locale(ui.ctx());
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
             ui.is_enabled(),
-            format!("{}，{}", item.label, item.value),
+            if loc.is_english() {
+                format!("{}, {}", item.label, item.value)
+            } else {
+                format!("{}，{}", item.label, item.value)
+            },
         )
     });
     let painter = ui.painter();
@@ -370,11 +424,17 @@ pub(in crate::ui::settings_view) fn overview_pine_slider(
     let resp = ui
         .interact(rect, id, Sense::drag())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let loc = active_locale(ui.ctx());
+    let cur_val = *value;
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Slider,
             ui.is_enabled(),
-            format!("桌宠大小 {}%", *value),
+            if loc.is_english() {
+                format!("Value {cur_val}%")
+            } else {
+                format!("桌宠大小 {cur_val}%")
+            },
         )
     });
 
@@ -491,11 +551,20 @@ pub(in crate::ui::settings_view) fn overview_reminder_row(
     let sw_id = ui.make_persistent_id((id, "sw"));
     let sw_raw = ui.interact(sw_rect, sw_id, Sense::click());
 
+    let loc = active_locale(ui.ctx());
     let chev_resp = ui
         .interact(chev_rect, ui.make_persistent_id((id, "chev")), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     chev_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{title}，查看详情"))
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            if loc.is_english() {
+                format!("{title}, details")
+            } else {
+                format!("{title}，查看详情")
+            },
+        )
     });
 
     let nav_hovered = left_resp.hovered() || chev_resp.hovered();
@@ -552,7 +621,11 @@ pub(in crate::ui::settings_view) fn overview_reminder_row(
         paint_crisp_galley(&painter.with_clip_rect(clip_s), Pos2::new(sched_col_x, cy - gs.size().y * 0.5), gs, pal.muted);
     }
 
-    let sw_label = format!("{title}，开关");
+    let sw_label = if loc.is_english() {
+        format!("{title}, toggle")
+    } else {
+        format!("{title}，开关")
+    };
     let toggled = switch_response(ui, sw_raw, sw_rect.center(), sw_id, &sw_label, value, pal.caramel, pal);
     paint_chevron_right(painter, chev_rect.center(), pal.muted);
 
@@ -766,6 +839,7 @@ pub(in crate::ui::settings_view) fn render_overview_capsule_chips_grid(
         mode: ChipMode,
     }
 
+    let loc = active_locale(ui.ctx());
     let order = settings.effective_capsule_order();
     let specs: Vec<ChipSpec> = order
         .iter()
@@ -773,22 +847,22 @@ pub(in crate::ui::settings_view) fn render_overview_capsule_chips_grid(
             CapsuleWidget::Battery => ChipSpec {
                 widget,
                 icon: RowIcon::Battery,
-                label: "本机电量",
-                a11y_label: "本机电量",
+                label: l_loc(loc, "本机电量", "Battery"),
+                a11y_label: l_loc(loc, "本机电量", "Battery"),
                 mode: ChipMode::Toggle(settings.capsule_show_battery),
             },
             CapsuleWidget::Clock => ChipSpec {
                 widget,
                 icon: RowIcon::Clock,
-                label: "时间",
-                a11y_label: "时间",
+                label: l_loc(loc, "时间", "Clock"),
+                a11y_label: l_loc(loc, "时间", "Clock"),
                 mode: ChipMode::Toggle(settings.capsule_show_clock),
             },
             CapsuleWidget::Weather => ChipSpec {
                 widget,
                 icon: RowIcon::Tab(PawTab::Weather),
-                label: "天气",
-                a11y_label: "天气",
+                label: l_loc(loc, "天气", "Weather"),
+                a11y_label: l_loc(loc, "天气", "Weather"),
                 mode: if !settings.weather_enabled {
                     ChipMode::NeedsSetup(SettingGroup::Weather)
                 } else {
@@ -798,8 +872,8 @@ pub(in crate::ui::settings_view) fn render_overview_capsule_chips_grid(
             CapsuleWidget::AiQuota => ChipSpec {
                 widget,
                 icon: RowIcon::AiSpark,
-                label: "AI 额度",
-                a11y_label: "AI 额度",
+                label: l_loc(loc, "AI 额度", "AI Quota"),
+                a11y_label: l_loc(loc, "AI 额度", "AI Quota"),
                 mode: if !settings.ai_quota.enabled || settings.ai_quota.enabled_accounts().is_empty()
                 {
                     ChipMode::NeedsSetup(SettingGroup::Ai)
@@ -810,33 +884,40 @@ pub(in crate::ui::settings_view) fn render_overview_capsule_chips_grid(
             CapsuleWidget::Wireless => ChipSpec {
                 widget,
                 icon: RowIcon::Wireless,
-                label: "无线电量",
-                a11y_label: "无线电量",
+                label: l_loc(loc, "无线电量", "Wireless"),
+                a11y_label: l_loc(loc, "无线电量", "Wireless"),
                 mode: ChipMode::Toggle(settings.capsule_show_wireless),
             },
             CapsuleWidget::Music => ChipSpec {
                 widget,
                 icon: RowIcon::Tab(PawTab::Music),
-                label: "音乐",
-                a11y_label: "音乐",
+                label: l_loc(loc, "音乐", "Music"),
+                a11y_label: l_loc(loc, "音乐", "Music"),
                 mode: ChipMode::Toggle(settings.paw_music_bar_mode != PawMusicBarMode::Hidden),
             },
             CapsuleWidget::Stock => ChipSpec {
                 widget,
                 icon: RowIcon::TrendUp,
-                label: "股市",
-                a11y_label: "股市",
+                label: l_loc(loc, "股市", "Markets"),
+                a11y_label: l_loc(loc, "股市", "Markets"),
                 mode: if !settings.stock_watch.enabled || settings.stock_watch.pinned.is_none() {
                     ChipMode::NeedsSetup(SettingGroup::StockWatch)
                 } else {
                     ChipMode::Toggle(settings.capsule_show_stock)
                 },
             },
+            CapsuleWidget::Perf => ChipSpec {
+                widget,
+                icon: RowIcon::Tab(PawTab::Perf),
+                label: l_loc(loc, "性能", "Perf"),
+                a11y_label: l_loc(loc, "系统性能", "System Performance"),
+                mode: ChipMode::Toggle(!settings.capsule_perf_metrics.is_empty()),
+            },
             CapsuleWidget::Focus => ChipSpec {
                 widget,
                 icon: RowIcon::Tab(PawTab::Focus),
-                label: "专注",
-                a11y_label: "专注（自动）",
+                label: l_loc(loc, "专注", "Focus"),
+                a11y_label: l_loc(loc, "专注（自动）", "Focus (Auto)"),
                 mode: ChipMode::Auto,
             },
         })
@@ -1027,6 +1108,14 @@ pub(in crate::ui::settings_view) fn render_overview_capsule_chips_grid(
                             };
                         }
                         CapsuleWidget::Stock => settings.capsule_show_stock = !on,
+                        CapsuleWidget::Perf => {
+                            if on {
+                                settings.capsule_perf_metrics.clear();
+                            } else {
+                                settings.capsule_perf_metrics =
+                                    vec![crate::assist::PerfMetricKind::Cpu];
+                            }
+                        }
                         CapsuleWidget::Focus => {}
                     }
                     flags.settings_changed = true;

@@ -6,6 +6,7 @@ use super::{
     COLD_TAIL_WINDOW_BYTES, LOOKBACK_SECS, MAX_JSONL_LINE_BYTES,
 };
 use crate::codex::ScanOutcome;
+use crate::notice::{SessionNotice, SessionNoticeKind as Kind};
 use crate::model::{
     parse_flexible_timestamp, sanitize_thread_id, truncate_chars, AgentProvider, SessionKey,
     SessionOrigin, SessionPhase,
@@ -44,7 +45,7 @@ impl ExtraAgentsEngine {
                 walk_jsonl_files(&transcripts, cutoff_ts, 3, 256, &mut files);
             }
         }
-        files.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+        files.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
         files.truncate(24);
 
         for (path, mtime_ts, _) in files.into_iter().rev() {
@@ -99,6 +100,8 @@ impl ExtraAgentsEngine {
                 let cwd = v.get("cwd").and_then(|x| x.as_str()).map(str::to_string);
 
                 let mut title = None;
+                let turn = v.get("turn_id").or_else(|| v.get("generation_id")).and_then(Value::as_str);
+                let mut notice = None;
                 let phase = match role.as_str() {
                     "user" => {
                         if !has_title {
@@ -127,11 +130,21 @@ impl ExtraAgentsEngine {
                                     item.get("type").and_then(|t| t.as_str()) == Some("tool_use")
                                 })
                             });
-                        if has_tool {
-                            Some(SessionPhase::Running)
-                        } else {
+                        let stop_reason = v.pointer("/message/stop_reason").or_else(|| v.get("stop_reason")).and_then(Value::as_str);
+                        if !has_tool && matches!(stop_reason, Some("end_turn" | "completed"))
+                            && v.get("partial").and_then(Value::as_bool) != Some(true) {
                             Some(SessionPhase::Completed)
+                        } else {
+                            Some(SessionPhase::Running)
                         }
+                    }
+                    "stop" | "turn_complete" => Some(SessionPhase::Completed),
+                    "turn_failed" | "turn_aborted" | "cancelled" | "canceled" => {
+                        notice = Some(SessionNotice::new(
+                            if role == "turn_failed" { Kind::Failed } else { Kind::Interrupted },
+                            turn, None,
+                        ));
+                        Some(SessionPhase::Aborted)
                     }
                     _ => None,
                 };
@@ -144,6 +157,7 @@ impl ExtraAgentsEngine {
                             cwd,
                             phase,
                             blocked_reason: None,
+                            notice,
                             started_ts: ts,
                             updated_ts: ts,
                         },

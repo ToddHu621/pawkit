@@ -202,6 +202,14 @@ impl SessionKey {
     pub fn canonical_id(&self) -> String {
         format!("{}:{}", self.provider.id_str(), self.thread_id)
     }
+
+    pub fn label(&self) -> &'static str {
+        match self.provider {
+            AgentProvider::Cline if self.thread_id.starts_with("roo-") => "Roo Code",
+            AgentProvider::WorkBuddy if self.thread_id.starts_with("codebuddy-") => "CodeBuddy",
+            provider => provider.label(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -297,6 +305,8 @@ pub enum SessionHookKind {
     QuestionPending,
     TurnComplete,
     TurnAborted,
+    RequestResolved,
+    ApplicationNotice,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,6 +317,7 @@ pub struct SessionHookEvent {
     pub title: Option<String>,
     pub cwd: Option<String>,
     pub reason: Option<String>,
+    pub notice: Option<crate::notice::SessionNotice>,
     pub timestamp_ts: i64,
 }
 
@@ -318,7 +329,23 @@ pub struct SessionTransition {
     pub from: SessionPhase,
     pub to: SessionPhase,
     pub reason: Option<String>,
+    pub notice: Option<crate::notice::SessionNotice>,
     pub timestamp_ts: i64,
+}
+
+impl SessionTransition {
+    pub(crate) fn observe(session: &AgentSession, from: SessionPhase, at: i64, notice: Option<crate::notice::SessionNotice>) -> Self {
+        Self {
+            key: session.key.clone(),
+            title: session.title.clone(),
+            project_name: session.project_name.clone(),
+            from,
+            to: session.phase,
+            reason: session.blocked_reason.clone(),
+            notice,
+            timestamp_ts: at,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +363,12 @@ pub struct AgentSessionSnapshot {
     pub any_root_present: bool,
     #[serde(default)]
     pub detected_providers: Vec<AgentProvider>,
+    #[serde(default)]
+    pub hook_event_providers: Vec<AgentProvider>,
+    #[serde(default)]
+    pub system_notice_providers: Vec<AgentProvider>,
+    #[serde(default)]
+    pub windows_notifications_allowed: Option<bool>,
     pub last_scan_ts: Option<i64>,
     pub last_error: Option<String>,
     pub generation: u64,
@@ -359,6 +392,9 @@ pub struct AiSessionsConfig {
     pub suppress_when_foreground: bool,
     pub show_capsule_indicator: bool,
     pub show_non_desktop_sessions: bool,
+    pub preview_text: bool,
+    pub extract_conclusion_line: bool,
+    pub notice_preferences: std::collections::BTreeMap<String, crate::notice::ProviderNoticePreference>,
 }
 
 impl Default for AiSessionsConfig {
@@ -370,12 +406,19 @@ impl Default for AiSessionsConfig {
             suppress_when_foreground: false,
             show_capsule_indicator: true,
             show_non_desktop_sessions: true,
+            preview_text: false,
+            extract_conclusion_line: true,
+            notice_preferences: Default::default(),
         }
     }
 }
 
 impl AiSessionsConfig {
-    pub fn sanitize(&mut self) {}
+    pub fn sanitize(&mut self) {
+        self.notice_preferences.retain(|id, _| {
+            AgentProvider::from_id_str(id).is_some_and(|provider| provider.id_str() == id)
+        });
+    }
 }
 
 /// 严格白名单 `thread_id` 校验：

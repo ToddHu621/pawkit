@@ -9,6 +9,7 @@ use super::registry::ToolboxToolModule;
 use super::salary_settings::render_toolbox_salary_settings;
 use super::{ToolboxSubview, ToolboxUiState};
 use crate::assist::toolbox_data::{SalaryDayPhase, ToolboxTool};
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::theme::{
     build_rounded_vgrad_mesh, linear_scale_alpha, tfont, tfont_w, Surface, TypeRole, Weight,
 };
@@ -188,15 +189,22 @@ impl ToolboxToolModule for SalaryTool {
     }
 }
 
-/// 将秒数格式化为自然中文可读时长（如 `2小时48分` / `3小时` / `25分钟` / `不足1分钟`）。
-fn format_remaining_zh(secs: i64) -> String {
+/// 将秒数格式化为自然可读时长（Zh: `2小时48分` / `3小时` / `25分钟` / `不足1分钟`；En: `2h 48m` / `3h` / `25m` / `<1m`）。
+fn format_remaining(secs: i64, loc: AppLocale) -> String {
     let total = secs.max(0);
     if total < 60 {
-        return "不足1分钟".to_string();
+        return l_loc(loc, "不足1分钟", "<1m").to_string();
     }
     let total_mins = total / 60;
     let h = total_mins / 60;
     let m = total_mins % 60;
+    if loc.is_english() {
+        return match (h, m) {
+            (0, m) => format!("{m}m"),
+            (h, 0) => format!("{h}h"),
+            (h, m) => format!("{h}h {m}m"),
+        };
+    }
     match (h, m) {
         (0, m) => format!("{m}分钟"),
         (h, 0) => format!("{h}小时"),
@@ -211,6 +219,7 @@ fn render_toolbox_salary(
     skin: &DesktopSkinPalette,
     s: f32,
 ) {
+    let loc = active_locale(ui.ctx());
     let count_overtime = state.store.salary.count_overtime;
     let shift_txt = format!(
         "{}–{}",
@@ -244,10 +253,16 @@ fn render_toolbox_salary(
     );
 
     let (phase_label, phase_dot_col, is_dot_filled) = match snap.phase {
-        SalaryDayPhase::Working => ("计薪中", Color32::from_rgb(0x16, 0xA3, 0x4A), true),
-        SalaryDayPhase::BeforeWork => ("等待开赚", IOS_BLUE, false),
-        SalaryDayPhase::AfterWork if count_overtime => ("加班计薪", IOS_ORANGE, true),
-        SalaryDayPhase::AfterWork => ("今日落袋", IOS_ORANGE, false),
+        SalaryDayPhase::Working => (
+            l_loc(loc, "计薪中", "Earning"),
+            Color32::from_rgb(0x16, 0xA3, 0x4A),
+            true,
+        ),
+        SalaryDayPhase::BeforeWork => (l_loc(loc, "等待开赚", "Standby"), IOS_BLUE, false),
+        SalaryDayPhase::AfterWork if count_overtime => {
+            (l_loc(loc, "加班计薪", "Overtime"), IOS_ORANGE, true)
+        }
+        SalaryDayPhase::AfterWork => (l_loc(loc, "今日落袋", "Done"), IOS_ORANGE, false),
     };
 
     let left_bar_col = if skin.is_dark {
@@ -293,7 +308,7 @@ fn render_toolbox_salary(
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0 * s;
                 let g_lbl = ui.painter().layout_no_wrap(
-                    "今日已赚".to_string(),
+                    l_loc(loc, "今日已赚", "Earned Today").to_string(),
                     tfont_w(Surface::Panel, TypeRole::Caption, Weight::Medium, s),
                     skin.text_secondary,
                 );
@@ -347,8 +362,9 @@ fn render_toolbox_salary(
                 );
             },
             |ui| {
+                let edit_lbl = l_loc(loc, "改薪", "Edit");
                 let g_edit = ui.painter().layout_no_wrap(
-                    "改薪".to_string(),
+                    edit_lbl.to_string(),
                     tfont_w(Surface::Panel, TypeRole::Caption, Weight::Medium, s),
                     skin.text_secondary,
                 );
@@ -360,7 +376,7 @@ fn render_toolbox_salary(
                 let (br, bresp) = ui.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click());
                 let bresp = bresp.on_hover_cursor(CursorIcon::PointingHand);
                 bresp.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "改薪")
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, edit_lbl)
                 });
                 let bg = if bresp.hovered() {
                     if skin.is_dark {
@@ -392,7 +408,7 @@ fn render_toolbox_salary(
                     fg,
                 );
                 let g_draw = ui.painter().layout_no_wrap(
-                    "改薪".to_string(),
+                    edit_lbl.to_string(),
                     tfont_w(Surface::Panel, TypeRole::Caption, Weight::Medium, s),
                     fg,
                 );
@@ -420,7 +436,7 @@ fn render_toolbox_salary(
         let div_x = mid_r.left() + left_col_w;
 
         let earned_txt = format!("¥ {:.2}", snap.earned_today);
-        let rate_txt = format!("+¥{:.4}/秒", snap.per_second);
+        let rate_txt = format!("+¥{:.4}{}", snap.per_second, l_loc(loc, "/秒", "/s"));
         let max_hero_w = (left_col_w - 8.0 * s).max(80.0 * s);
         let mut g_hero = ui.painter().layout_no_wrap(
             earned_txt.clone(),
@@ -478,12 +494,12 @@ fn render_toolbox_salary(
         let daily_val = format!("¥{:.1}", snap.daily_salary);
         let hourly_val = format!("¥{:.1}", snap.hourly_rate);
         let g_d_lbl = ui.painter().layout_no_wrap(
-            "日薪".to_string(),
+            l_loc(loc, "日薪", "Day").to_string(),
             tfont(Surface::Panel, TypeRole::Caption, s),
             skin.text_muted,
         );
         let g_h_lbl = ui.painter().layout_no_wrap(
-            "时薪".to_string(),
+            l_loc(loc, "时薪", "Hr").to_string(),
             tfont(Surface::Panel, TypeRole::Caption, s),
             skin.text_muted,
         );
@@ -594,15 +610,27 @@ fn render_toolbox_salary(
 
         let remain_line = match snap.phase {
             SalaryDayPhase::Working => {
-                format!("距下班 {}", format_remaining_zh(snap.remaining_secs))
+                format!(
+                    "{} {}",
+                    l_loc(loc, "距下班", "Off in"),
+                    format_remaining(snap.remaining_secs, loc)
+                )
             }
             SalaryDayPhase::BeforeWork => {
-                format!("距上班 {}", format_remaining_zh(snap.remaining_secs))
+                format!(
+                    "{} {}",
+                    l_loc(loc, "距上班", "Starts in"),
+                    format_remaining(snap.remaining_secs, loc)
+                )
             }
             SalaryDayPhase::AfterWork if count_overtime => {
-                format!("已加班 {}", format_remaining_zh(snap.remaining_secs))
+                format!(
+                    "{} {}",
+                    l_loc(loc, "已加班", "OT"),
+                    format_remaining(snap.remaining_secs, loc)
+                )
             }
-            SalaryDayPhase::AfterWork => "已下班 · 今日落袋".to_string(),
+            SalaryDayPhase::AfterWork => l_loc(loc, "已下班 · 今日落袋", "Off work · Earned").to_string(),
         };
         let footer_h = 12.0 * s;
         let (ft_r, _) =

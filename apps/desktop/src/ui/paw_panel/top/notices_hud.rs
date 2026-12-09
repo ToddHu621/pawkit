@@ -1,6 +1,6 @@
 //! 顶部灵动胶囊提醒图标条、原地单行轻提醒与瞬态系统状态 HUD 绘制。
 
-use super::layout::{compact_hud_tone_colors, compact_notice_radius};
+use super::layout::{compact_hud_tone_colors, compact_notice_radius, inline_primary_action_label};
 use super::mini_widgets::{paint_tiny_battery_glyph, paint_tiny_lightning};
 use super::super::bag_events::{CompactHudTone, CompactHudVisual};
 use super::super::*;
@@ -95,14 +95,14 @@ pub(super) fn paint_inline_quick_notice(
     let clipped_root = painter.with_clip_rect(inner_clip);
     let accent = skin.reminder_accent(notice.icon);
     let mut right_edge = rect.max.x - 8.0 * s;
-    let has_primary = !notice.action_label.is_empty()
-        && (!is_live_banner || notice.action != PawBagAction::DismissOnly);
+    let primary_label = inline_primary_action_label(notice, is_live_banner);
+    let has_primary = primary_label.is_some();
 
     // 右侧主操作胶囊按钮（如 `喝一杯` / `起身了` / `复制` / `去养宠` / `知道了`）
-    if has_primary {
+    if let Some(label) = primary_label {
         let (button_fill, on_btn) = skin.primary_action_colors(accent);
         let btn_g = clipped_root.layout_no_wrap(
-            notice.action_label.clone(),
+            label.to_string(),
             tfont_w(Surface::Banner, TypeRole::Callout, Weight::Medium, s),
             linear_scale_alpha(on_btn, content_alpha),
         );

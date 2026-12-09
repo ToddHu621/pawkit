@@ -64,41 +64,98 @@ fn launch_opengl(
 
 fn launch_compatible(
     options: eframe::NativeOptions,
+    prefer_vulkan: bool,
     launch: &mut impl FnMut(eframe::NativeOptions) -> eframe::Result<()>,
 ) -> eframe::Result<()> {
-    match launch(compatible(options.clone(), eframe::wgpu::Backends::DX12)) {
+    let (first, second) = if prefer_vulkan {
+        (eframe::wgpu::Backends::VULKAN, eframe::wgpu::Backends::DX12)
+    } else {
+        (eframe::wgpu::Backends::DX12, eframe::wgpu::Backends::VULKAN)
+    };
+    diagnostics::set_vulkan_active(first == eframe::wgpu::Backends::VULKAN);
+    match launch(compatible(options.clone(), first)) {
         Err(eframe::Error::Wgpu(_)) => {
-            launch(compatible(options, eframe::wgpu::Backends::VULKAN))
+            diagnostics::set_vulkan_active(second == eframe::wgpu::Backends::VULKAN);
+            launch(compatible(options, second))
         }
         result => result,
     }
 }
 
-fn forced_compatible() -> bool {
-    std::env::var("PEEKO_RENDERER")
-        .or_else(|_| std::env::var("JINBAO_RENDERER"))
-        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("wgpu"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RendererOverride {
+    Auto,
+    OpenGl,
+    WgpuDx12First,
+    WgpuVulkanFirst,
 }
 
+fn parse_renderer_override(raw: &str) -> RendererOverride {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "opengl" | "gl" | "glow" => RendererOverride::OpenGl,
+        "wgpu" | "dx12" | "d3d12" => RendererOverride::WgpuDx12First,
+        "vulkan" | "vk" => RendererOverride::WgpuVulkanFirst,
+        _ => RendererOverride::Auto,
+    }
+}
+
+fn env_renderer_override() -> RendererOverride {
+    std::env::var("PAWKIT_RENDERER")
+        .or_else(|_| std::env::var("PEEKO_RENDERER"))
+        .or_else(|_| std::env::var("JINBAO_RENDERER"))
+        .ok()
+        .map(|value| parse_renderer_override(&value))
+        .unwrap_or(RendererOverride::Auto)
+}
+
+#[cfg(test)]
 fn run_with(
     forced: bool,
     prefer_compat: bool,
     options: eframe::NativeOptions,
+    launch: impl FnMut(eframe::NativeOptions) -> eframe::Result<()>,
+) -> eframe::Result<()> {
+    let override_mode = if forced {
+        RendererOverride::WgpuDx12First
+    } else {
+        RendererOverride::Auto
+    };
+    run_with_override(override_mode, prefer_compat, false, options, launch)
+}
+
+fn run_with_override(
+    override_mode: RendererOverride,
+    prefer_compat: bool,
+    prefer_vulkan: bool,
+    options: eframe::NativeOptions,
     mut launch: impl FnMut(eframe::NativeOptions) -> eframe::Result<()>,
 ) -> eframe::Result<()> {
-    if forced {
-        diagnostics::set_compat_active(true);
-        return launch_compatible(options, &mut launch);
+    match override_mode {
+        RendererOverride::WgpuDx12First => {
+            diagnostics::set_compat_active(true);
+            return launch_compatible(options, false, &mut launch);
+        }
+        RendererOverride::WgpuVulkanFirst => {
+            diagnostics::set_compat_active(true);
+            return launch_compatible(options, true, &mut launch);
+        }
+        RendererOverride::OpenGl => {
+            diagnostics::set_compat_active(false);
+            diagnostics::set_vulkan_active(false);
+            return launch_opengl(options, &mut launch);
+        }
+        RendererOverride::Auto => {}
     }
-    if prefer_compat {
+    if prefer_compat || prefer_vulkan {
         // 兼容渲染是被要求的（设置或崩溃标记），但这台电脑可能根本没有 DX12 / Vulkan 设备
         // （远程桌面、虚拟机、只有基本显示适配器、老显卡）。这时退回 OpenGL，确保仍能正常启动。
         diagnostics::set_compat_active(true);
-        let error = match launch_compatible(options.clone(), &mut launch) {
+        let error = match launch_compatible(options.clone(), prefer_vulkan, &mut launch) {
             Err(error @ eframe::Error::Wgpu(_)) => error,
             result => return result,
         };
         diagnostics::set_compat_active(false);
+        diagnostics::set_vulkan_active(false);
         return launch_opengl(options, &mut launch).map_err(|fallback| {
             eframe::Error::AppCreation(
                 format!(
@@ -109,6 +166,7 @@ fn run_with(
         });
     }
     diagnostics::set_compat_active(false);
+    diagnostics::set_vulkan_active(false);
     let fallback_options = options.clone();
     let error = match launch_opengl(options, &mut launch) {
         Ok(()) => return Ok(()),
@@ -120,7 +178,7 @@ fn run_with(
         Err(error) => return Err(error),
     };
     diagnostics::set_compat_active(true);
-    launch_compatible(fallback_options, &mut launch).map_err(|fallback| {
+    launch_compatible(fallback_options, prefer_vulkan, &mut launch).map_err(|fallback| {
         eframe::Error::AppCreation(
             format!(
                 "OpenGL 初始化失败：{error}\nDirect3D 12 / Vulkan 兼容渲染也无法启动：{fallback}\n请检查显卡驱动后重试。"
@@ -135,7 +193,22 @@ pub fn run(
     prefer_compat: bool,
     launch: impl FnMut(eframe::NativeOptions) -> eframe::Result<()>,
 ) -> eframe::Result<()> {
-    run_with(forced_compatible(), prefer_compat, options, launch)
+    run_with_vulkan_pref(options, prefer_compat, false, launch)
+}
+
+pub fn run_with_vulkan_pref(
+    options: eframe::NativeOptions,
+    prefer_compat: bool,
+    prefer_vulkan: bool,
+    launch: impl FnMut(eframe::NativeOptions) -> eframe::Result<()>,
+) -> eframe::Result<()> {
+    run_with_override(
+        env_renderer_override(),
+        prefer_compat,
+        prefer_vulkan,
+        options,
+        launch,
+    )
 }
 
 #[cfg(test)]
@@ -351,5 +424,44 @@ mod tests {
             ]
         );
         assert!(diagnostics::compat_active());
+    }
+
+    #[test]
+    fn prefer_vulkan_and_pawkit_renderer_override_select_expected_order() {
+        let _guard = COMPAT_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(parse_renderer_override("vulkan"), RendererOverride::WgpuVulkanFirst);
+        assert_eq!(parse_renderer_override("wgpu"), RendererOverride::WgpuDx12First);
+        assert_eq!(parse_renderer_override("opengl"), RendererOverride::OpenGl);
+        assert_eq!(parse_renderer_override(""), RendererOverride::Auto);
+
+        let mut backends = Vec::new();
+        let res = run_with_override(
+            RendererOverride::Auto,
+            true,
+            true,
+            eframe::NativeOptions::default(),
+            |opts| {
+                if opts.renderer == eframe::Renderer::Wgpu {
+                    let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) =
+                        opts.wgpu_options.wgpu_setup
+                    else {
+                        panic!("expected CreateNew");
+                    };
+                    backends.push(setup.instance_descriptor.backends);
+                    if backends.len() == 1 {
+                        Err(no_adapter("模拟 Vulkan 缺失"))
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(
+            backends,
+            [eframe::wgpu::Backends::VULKAN, eframe::wgpu::Backends::DX12]
+        );
     }
 }

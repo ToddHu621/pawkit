@@ -102,7 +102,16 @@ impl CompanionApp {
         } = frame;
         let FrameTime { now, now_inst, dt, .. } = time;
         self.strike_bag_on_contact(monitors);
-        let (docked_monitor, _) = self.saved_paw_display();
+        let (docked_monitor, saved_ok) = self.saved_paw_display();
+        if self.settings.paw_anchor_mode.is_docked()
+            && saved_ok == Some(false)
+            && !monitors.is_empty()
+        {
+            // 保存的显示器当前不可用时自动改用主屏，静默落盘，不触发异常提醒横幅
+            self.settings.paw_top_monitor = None;
+            self.settings.paw_top_display_id = None;
+            self.queue_settings_save();
+        }
         let media_playing = media.is_some_and(|m| m.playing);
         // 6b. 独立悬浮百宝袋视口（支持 TopFixed / FreeStay / 拖动与弹射飞行，每块屏幕独立全屏避让）
         let mut top_paw_animating = false;
@@ -117,12 +126,13 @@ impl CompanionApp {
                         media_playing,
                         self.renderer.paw_panel.open,
                     )));
-        let mut float_press_screen_px: Option<(
+        type FloatPressScreenPx = (
             (i32, i32),
             Option<(i32, i32)>,
             crate::shell::native_stage::MonitorWorkArea,
             PawPressKind,
-        )> = None;
+        );
+        let mut float_press_screen_px: Option<FloatPressScreenPx> = None;
         let mut float_egui_down = false;
         let mut float_egui_sec_down = false;
         let mut float_egui_esc = false;
@@ -224,7 +234,8 @@ impl CompanionApp {
                 } else {
                     0.0_f32
                 };
-                let locked_open = self.renderer.paw_panel.is_top_panel_expanding_or_open();
+                let locked_open = self.renderer.paw_panel.is_top_panel_expanding_or_open()
+                    || self.renderer.paw_panel.ai_notice_keyboard_open();
                 let shrink_ready = !self.renderer.paw_panel.is_capsule_width_animating();
                 let effective_desired_w = resolve_latched_capsule_width(
                     self.renderer.paw_panel.top_latched_canvas_w_pt,
@@ -251,6 +262,7 @@ impl CompanionApp {
                 let expanded = self.renderer.paw_panel.open
                     || self.renderer.paw_panel.panel_t > 0.01
                     || self.renderer.paw_panel.notice_popover_open
+                    || self.renderer.paw_panel.ai_notice_keyboard_open()
                     || self.renderer.paw_panel.show_context_menu
                     || self.renderer.paw_panel.is_top_panel_expanding_or_open();
                 let raw_desired_w = self.renderer.paw_panel.desired_top_capsule_width_pt();
@@ -328,7 +340,8 @@ impl CompanionApp {
                 let is_docked = self.settings.paw_anchor_mode.is_docked()
                     && !self.paw_gesture.is_active_floating();
                 let expanded =
-                    self.renderer.paw_panel.open || self.renderer.paw_panel.notice_popover_open;
+                    self.renderer.paw_panel.open || self.renderer.paw_panel.notice_popover_open
+                        || self.renderer.paw_panel.ai_notice_keyboard_open();
                 let dragging = !self.paw_gesture.is_idle();
                 let (off, wait) = self.oled_shift.advance(
                     self.settings.oled_pixel_shift,
@@ -363,6 +376,17 @@ impl CompanionApp {
             } else {
                 None
             };
+            if let Some(worker) = &self.material_backdrop_worker {
+                let w_px = (placement.win_w_pt * placement.monitor_ppp).round() as i32;
+                let h_px = (placement.win_h_pt * placement.monitor_ppp).round() as i32;
+                worker.set_region(crate::shell::material::backdrop::BackdropRegion::clamped(
+                    placement.win_x_px,
+                    placement.win_y_px,
+                    w_px,
+                    h_px,
+                ));
+                crate::shell::material::set_active_material_backdrop(ctx, worker.latest_frame());
+            }
 
             let keep_above_taskbar =
                 self.settings.paw_anchor_mode == PawAnchorMode::Taskbar || snapping_taskbar;
@@ -421,6 +445,10 @@ impl CompanionApp {
             ctx.show_viewport_immediate(top_vp_id, builder, |vctx, class| {
                 crate::ui::theme::set_live_glass_blur(vctx, self.top_paw_stage.has_live_glass_blur());
                 crate::shell::backdrop_luma::set_backdrop_luma_color(vctx, luma_color);
+                crate::ui::paw_panel::set_active_center_snap(
+                    vctx,
+                    self.paw_gesture.center_snap_feedback(now_inst),
+                );
                 crate::ui::theme::begin_glass_blur_frame(vctx);
                 let vppp = vctx.pixels_per_point().max(0.5);
                 let cursor_top = self
@@ -536,11 +564,20 @@ impl CompanionApp {
                         morphing: self.renderer.paw_panel.is_panel_morphing(),
                         ..Default::default()
                     };
+                    let keyboard_editing = paw_out.editing_text
+                        || self.renderer.paw_panel.ai_notice_keyboard_open()
+                        || self.panel_keyboard.is_holding();
+                    let collapsed_passthrough = self.settings.paw_click_through_mode
+                        && !self.renderer.paw_panel.open
+                        && !self.renderer.paw_panel.notice_popover_open
+                        && !self.renderer.paw_panel.show_context_menu
+                        && !keyboard_editing;
+                    crate::shell::native_stage::set_top_paw_click_through(collapsed_passthrough);
                     let _ = self.top_paw_stage.sync(
                         TOP_PAW_VIEWPORT_TITLE,
                         placement,
                         snap,
-                        paw_out.editing_text,
+                        keyboard_editing,
                         paw_topmost,
                         self.settings.hide_in_fullscreen,
                         keep_above_taskbar,
@@ -554,7 +591,35 @@ impl CompanionApp {
         }
 
         if let Some(((paw_px, paw_py), origin_px, mon, kind)) = float_press_screen_px {
-            if self.paw_gesture.is_idle() || self.paw_gesture.is_flying() {
+            let mut handled_coalesced_dblclick = false;
+            let docked_capsule_mode = matches!(
+                self.settings.paw_anchor_mode,
+                PawAnchorMode::TopFixed | PawAnchorMode::Taskbar
+            );
+            if docked_capsule_mode
+                && kind == PawPressKind::Primary
+                && self
+                    .paw_gesture
+                    .pending_primary_elapsed(now_inst)
+                    .is_some_and(|d| d <= Duration::from_millis(550))
+            {
+                // 第一击抬起与第二击按下落入同一渲染帧时，硬件键态持续为 true 会把两次点击合并成单次 Pending；
+                // 此处先结算第一击，使第二击可正常完成双击切换纯胶囊模式。
+                if self.renderer.paw_panel.register_paw_orb_click() {
+                    self.renderer.paw_panel.note_paw_orb_press(false);
+                    stage_out.commands.push(StageCommand::TogglePureCapsuleMode);
+                    self.paw_gesture = PawGestureState::Idle;
+                    self.paw_gesture_hw_down = false;
+                    top_paw_animating = true;
+                    handled_coalesced_dblclick = true;
+                } else {
+                    self.paw_gesture = PawGestureState::Idle;
+                    self.paw_gesture_hw_down = false;
+                }
+            }
+            if !handled_coalesced_dblclick
+                && (self.paw_gesture.is_idle() || self.paw_gesture.is_flying())
+            {
                 let cur_px = origin_px
                     .or_else(global_cursor_screen_px)
                     .unwrap_or((paw_px, paw_py));
@@ -651,12 +716,16 @@ impl CompanionApp {
             match outcome {
                 GestureOutcome::None => {}
                 GestureOutcome::ClickedTogglePanel => {
-                    if self.renderer.paw_panel.consume_paw_orb_double_click() {
-                        stage_out.commands.push(StageCommand::TogglePureCapsuleMode);
-                    } else if !matches!(
+                    if matches!(
                         self.settings.paw_anchor_mode,
                         PawAnchorMode::TopFixed | PawAnchorMode::Taskbar
                     ) {
+                        if self.renderer.paw_panel.consume_paw_orb_double_click() {
+                            stage_out.commands.push(StageCommand::TogglePureCapsuleMode);
+                            top_paw_animating = true;
+                        }
+                    } else {
+                        // 桌宠身边 / 自由悬浮球模式下无灵动胶囊，左键点击专注开关面板，不因快点两下误藏桌宠
                         stage_out.commands.push(StageCommand::TogglePawPanel);
                     }
                 }
@@ -665,6 +734,7 @@ impl CompanionApp {
                         !self.renderer.paw_panel.show_context_menu;
                 }
                 GestureOutcome::EnteredDrag | GestureOutcome::EnteredAiming => {
+                    self.renderer.paw_panel.note_paw_orb_press(false);
                     self.bag_play.player_shot = false;
                     self.release_bag_target();
                     if matches!(outcome, GestureOutcome::EnteredAiming) {

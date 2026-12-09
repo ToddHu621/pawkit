@@ -7,9 +7,10 @@ use super::{
 };
 use crate::assist::safe_clipboard::SafeClipboardService;
 use crate::assist::shelf_metadata::{self, ShelfFileInfo};
-use crate::assist::stock_watch::{SecurityId, DEFAULT_INDICES};
+use crate::assist::stock_watch::{SecurityId, TradingSession, DEFAULT_INDICES};
 use crate::assist::{open_file_or_reveal, spawn_pick_folder, spawn_pick_single_file};
 use crate::config::{DailyState, PawTab, Settings, TodoEdit, TodoItem};
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::stage_view::StageCommand;
 use crate::ui::theme::{
     animated_switch, number_stepper, number_stepper_with_decimals, settings_primary_button, sfont,
@@ -17,6 +18,42 @@ use crate::ui::theme::{
 };
 use chrono::{DateTime, Local, Timelike};
 use eframe::egui::{self, Id, Key, Stroke, StrokeKind, Vec2};
+
+fn trading_session_label(loc: AppLocale, session: TradingSession) -> &'static str {
+    if !loc.is_english() {
+        return session.label();
+    }
+    match session {
+        TradingSession::PreMarket => "Pre-Market",
+        TradingSession::Morning | TradingSession::Afternoon => "Trading",
+        TradingSession::MiddayBreak => "Midday Break",
+        TradingSession::Closed => "Closed",
+        TradingSession::Weekend => "Weekend",
+        TradingSession::Holiday => "Holiday",
+        TradingSession::Unknown => "Idle",
+    }
+}
+
+fn todo_schedule_label(loc: AppLocale, item: &TodoItem) -> String {
+    if !loc.is_english() {
+        return item.schedule_label();
+    }
+    let m = item.repeat_mask & 0b0111_1111;
+    match m {
+        0 => "Once".into(),
+        0b0111_1111 => "Daily".into(),
+        0b0001_1111 => "Weekdays".into(),
+        0b0110_0000 => "Weekends".into(),
+        _ => {
+            const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+            let parts: Vec<&str> = (0..7)
+                .filter(|b| (m & (1 << b)) != 0)
+                .map(|b| NAMES[b])
+                .collect();
+            parts.join("·")
+        }
+    }
+}
 
 impl SettingsBookUi {
     pub(super) fn body_stock_watch(
@@ -26,6 +63,7 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let count = settings.stock_watch.watchlist.len();
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -33,15 +71,19 @@ impl SettingsBookUi {
             // Section 1: 胶囊常驻固定标的
             ui.add_enabled_ui(settings.stock_watch.enabled, |ui| {
                 ui.label(
-                    egui::RichText::new("常驻行情标的")
+                    egui::RichText::new(l_loc(loc, "常驻行情标的", "Pinned Ticker"))
                         .font(sfont_w(TypeRole::Callout, Weight::Medium))
                         .color(pal.text),
                 );
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new("选择一只常驻展示的指数或自选股，可在「百宝袋显示」中控制开关。")
-                            .font(sfont(TypeRole::Footnote))
-                            .color(pal.muted),
+                        egui::RichText::new(l_loc(
+                            loc,
+                            "选择一只常驻展示的指数或自选股，可在「百宝袋显示」中控制开关。",
+                            "Pick one index or stock to pin in the capsule (toggle in Paw Bag Display).",
+                        ))
+                        .font(sfont(TypeRole::Footnote))
+                        .color(pal.muted),
                     )
                     .wrap(),
                 );
@@ -79,7 +121,8 @@ impl SettingsBookUi {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     let none_selected = settings.stock_watch.pinned.is_none();
-                    if themed_chip_button(ui, "不固定", none_selected, pal).clicked()
+                    if themed_chip_button(ui, l_loc(loc, "不固定", "None"), none_selected, pal)
+                        .clicked()
                         && (!none_selected || settings.capsule_show_stock)
                     {
                         pin_action = Some(None);
@@ -122,7 +165,7 @@ impl SettingsBookUi {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(
-                            egui::RichText::new("数据源与实时状态")
+                            egui::RichText::new(l_loc(loc, "数据源与实时状态", "Feed & Market Status"))
                                 .font(sfont_w(TypeRole::Callout, Weight::Medium))
                                 .color(pal.text),
                         );
@@ -131,20 +174,25 @@ impl SettingsBookUi {
                         } else {
                             (pal.muted, pal.control_bg)
                         };
-                        status_pill(ui, self.stock_snap.session.label(), sess_fg, sess_bg);
                         status_pill(
                             ui,
-                            &format!("{count} 只自选"),
-                            pal.caramel,
-                            pal.caramel_soft,
+                            trading_session_label(loc, self.stock_snap.session),
+                            sess_fg,
+                            sess_bg,
                         );
+                        let count_pill = if loc.is_english() {
+                            format!("{count} watched")
+                        } else {
+                            format!("{count} 只自选")
+                        };
+                        status_pill(ui, &count_pill, pal.caramel, pal.caramel_soft);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let can_refresh =
                                 settings.stock_watch.enabled && !self.stock_snap.refreshing;
                             let btn_lbl = if self.stock_snap.refreshing {
-                                "刷新中…"
+                                l_loc(loc, "刷新中…", "Refreshing…")
                             } else {
-                                "立即刷新"
+                                l_loc(loc, "立即刷新", "Refresh")
                             };
                             if ui
                                 .add_enabled_ui(can_refresh, |ui| {
@@ -158,9 +206,13 @@ impl SettingsBookUi {
                         });
                     });
                     ui.label(
-                        egui::RichText::new("腾讯行情（主） · 新浪行情（备） · 仅 HTTPS 直连")
-                            .font(sfont(TypeRole::Footnote))
-                            .color(pal.muted),
+                        egui::RichText::new(l_loc(
+                            loc,
+                            "腾讯行情（主） · 新浪行情（备） · 仅 HTTPS 直连",
+                            "Tencent (Primary) · Sina (Fallback) · Direct HTTPS only",
+                        ))
+                        .font(sfont(TypeRole::Footnote))
+                        .color(pal.muted),
                     );
                     if let Some(err) = self
                         .stock_snap
@@ -168,9 +220,14 @@ impl SettingsBookUi {
                         .as_deref()
                         .filter(|e| !e.trim().is_empty())
                     {
+                        let err_txt = if loc.is_english() {
+                            format!("Last error: {err}")
+                        } else {
+                            format!("最近异常：{err}")
+                        };
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(format!("最近异常：{err}"))
+                                egui::RichText::new(err_txt)
                                     .font(sfont_w(TypeRole::Footnote, Weight::Medium))
                                     .color(pal.coral),
                             )
@@ -189,37 +246,257 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let count = settings.stock_watch.watchlist.len();
         let badge = if settings.stock_watch.enabled {
-            format!("{} · {count} 只自选", self.stock_snap.session.label())
+            if loc.is_english() {
+                format!(
+                    "{} · {count} watched",
+                    trading_session_label(loc, self.stock_snap.session)
+                )
+            } else {
+                format!("{} · {count} 只自选", self.stock_snap.session.label())
+            }
         } else {
-            "未开启".to_string()
+            l_loc(loc, "未开启", "Off").to_string()
         };
         let (badge_fg, badge_bg) = if settings.stock_watch.enabled {
             (pal.sage, pal.sage_soft)
         } else {
             (pal.muted, pal.control_bg)
         };
-        settings_card(ui, pal, "今日行情", Some((&badge, badge_fg, badge_bg)), |ui| {
-            // Section 1: 总开关
-            let mut enabled = settings.stock_watch.enabled;
+        settings_card(
+            ui,
+            pal,
+            l_loc(loc, "今日行情", "Markets"),
+            Some((&badge, badge_fg, badge_bg)),
+            |ui| {
+                // Section 1: 总开关
+                let mut enabled = settings.stock_watch.enabled;
+                if setting_switch_row(
+                    ui,
+                    "stock_watch_enabled_sw",
+                    l_loc(loc, "启用今日行情", "Enable Markets"),
+                    l_loc(
+                        loc,
+                        "开启后在百宝袋中展示沪深三大指数、自选列表与 60 日 K 线；关闭后停止后台行情请求，保留已有自选名单",
+                        "Shows major indices, watchlist & 60-day K-line in Paw Bag; stops polling when off while keeping your list",
+                    ),
+                    &mut enabled,
+                    pal,
+                ) {
+                    settings.stock_watch.enabled = enabled;
+                    flags
+                        .extra_commands
+                        .push(StageCommand::SetStockWatchEnabled(enabled));
+                    flags.stock_watch_changed = true;
+                    flags.settings_changed = true;
+                }
+                card_divider(ui, pal);
+                self.body_stock_watch(ui, pal, settings, flags);
+            },
+        );
+    }
+
+    pub(super) fn body_clipboard(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        clip_svc: &SafeClipboardService,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        let loc = active_locale(ui.ctx());
+        let count = clip_svc.lock().items.len();
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
             if setting_switch_row(
                 ui,
-                "stock_watch_enabled_sw",
-                "启用今日行情",
-                "开启后在百宝袋中展示沪深三大指数、自选列表与 60 日 K 线；关闭后停止后台行情请求，保留已有自选名单",
-                &mut enabled,
+                "clip_click_to_paste_sw",
+                l_loc(loc, "单击记录直接贴回原窗口", "Click entry to paste back"),
+                l_loc(
+                    loc,
+                    "开启后点剪贴板条目自动触发 Ctrl+V 贴回（自动检测管理员窗口避免静默失败）；关闭则仅复制到剪贴板",
+                    "Triggers Ctrl+V into the previous window (detects admin windows); when off, copies only",
+                ),
+                &mut settings.clipboard_click_to_paste,
                 pal,
             ) {
-                settings.stock_watch.enabled = enabled;
-                flags
-                    .extra_commands
-                    .push(StageCommand::SetStockWatchEnabled(enabled));
-                flags.stock_watch_changed = true;
                 flags.settings_changed = true;
             }
             card_divider(ui, pal);
-            self.body_stock_watch(ui, pal, settings, flags);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    egui::RichText::new(l_loc(loc, "历史保留时长", "Keep History"))
+                        .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                        .color(pal.text),
+                );
+                for (days, label) in [
+                    (0u16, l_loc(loc, "退出清空", "Session Only")),
+                    (1, l_loc(loc, "1 天", "1 Day")),
+                    (7, l_loc(loc, "7 天", "7 Days")),
+                    (30, l_loc(loc, "30 天", "30 Days")),
+                ] {
+                    let selected = settings.clipboard_retention_days == days;
+                    if themed_chip_button(ui, label, selected, pal).clicked() && !selected {
+                        settings.clipboard_retention_days = days;
+                        flags.settings_changed = true;
+                        flags.clipboard_changed = true;
+                    }
+                }
+            });
+            card_divider(ui, pal);
+            ui.label(
+                egui::RichText::new(l_loc(
+                    loc,
+                    "忽略来源应用（除了内置密码管理器外，额外跳过以下进程）",
+                    "Ignored source apps (skipped in addition to built-in password managers)",
+                ))
+                .font(sfont(TypeRole::Footnote))
+                .color(pal.muted),
+            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.clip_ignore_draft)
+                        .hint_text(l_loc(
+                            loc,
+                            "例如 mstsc.exe / TeamViewer.exe",
+                            "e.g., mstsc.exe / TeamViewer.exe",
+                        ))
+                        .desired_width(210.0),
+                );
+                if themed_chip_button(ui, l_loc(loc, "添加忽略", "Add"), false, pal).clicked() {
+                    let item = self.clip_ignore_draft.trim().to_string();
+                    if !item.is_empty()
+                        && !settings
+                            .clipboard_ignored_apps
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&item))
+                    {
+                        settings.clipboard_ignored_apps.push(item);
+                        self.clip_ignore_draft.clear();
+                        flags.settings_changed = true;
+                        flags.clipboard_changed = true;
+                    }
+                }
+            });
+            if !settings.clipboard_ignored_apps.is_empty() {
+                let mut remove_idx = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::Vec2::new(6.0, 4.0);
+                    for (idx, app) in settings.clipboard_ignored_apps.iter().enumerate() {
+                        if themed_chip_button(ui, &format!("{app} ×"), false, pal).clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    }
+                });
+                if let Some(idx) = remove_idx {
+                    settings.clipboard_ignored_apps.remove(idx);
+                    flags.settings_changed = true;
+                    flags.clipboard_changed = true;
+                }
+            }
+            card_divider(ui, pal);
+            ui.label(
+                egui::RichText::new(l_loc(
+                    loc,
+                    "常用短语（在百宝袋剪贴板「短语」页单击即可直贴）",
+                    "Snippets (click in Paw Bag Clipboard → Snippets to paste)",
+                ))
+                .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                .color(pal.text),
+            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.clip_snippet_title_draft)
+                        .hint_text(l_loc(loc, "标题（可选）", "Title (opt)"))
+                        .desired_width(96.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.clip_snippet_text_draft)
+                        .hint_text(l_loc(
+                            loc,
+                            "常用文本内容，如常用邮箱、地址、回复模板",
+                            "Reusable text, e.g., email, address, reply template",
+                        ))
+                        .desired_width(210.0),
+                );
+                if themed_chip_button(ui, l_loc(loc, "保存短语", "Save"), false, pal).clicked() {
+                    let text = self.clip_snippet_text_draft.trim().to_string();
+                    if !text.is_empty() {
+                        let title = self.clip_snippet_title_draft.trim().to_string();
+                        let id = format!(
+                            "snip-{}",
+                            chrono::Local::now().timestamp_millis()
+                        );
+                        settings
+                            .clipboard_snippets
+                            .push(crate::assist::safe_clipboard::ClipSnippet { id, title, text });
+                        self.clip_snippet_title_draft.clear();
+                        self.clip_snippet_text_draft.clear();
+                        flags.settings_changed = true;
+                    }
+                }
+            });
+            if !settings.clipboard_snippets.is_empty() {
+                let mut rm_snip = None;
+                for (idx, snip) in settings.clipboard_snippets.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let summary = if snip.title.is_empty() {
+                            snip.text.chars().take(32).collect::<String>()
+                        } else {
+                            format!(
+                                "{} · {}",
+                                snip.title,
+                                snip.text.chars().take(24).collect::<String>()
+                            )
+                        };
+                        ui.label(
+                            egui::RichText::new(summary)
+                                .font(sfont(TypeRole::Footnote))
+                                .color(pal.text),
+                        );
+                        if ui.small_button(l_loc(loc, "删除", "Delete")).clicked() {
+                            rm_snip = Some(idx);
+                        }
+                    });
+                }
+                if let Some(idx) = rm_snip {
+                    settings.clipboard_snippets.remove(idx);
+                    flags.settings_changed = true;
+                }
+            }
+            card_divider(ui, pal);
+            if setting_switch_row(
+                ui,
+                "shelf_swap_drag_sw",
+                l_loc(loc, "置物架对调左/右键拖出模式", "Swap left/right drag-out on Shelf"),
+                l_loc(
+                    loc,
+                    "默认左键拖出为复制、右键拖出为移动；开启后左键拖出为移动、右键拖出为复制",
+                    "Default: left-drag copies, right-drag moves. When on, left moves and right copies.",
+                ),
+                &mut settings.shelf_swap_drag_buttons,
+                pal,
+            ) {
+                flags.settings_changed = true;
+            }
+            if count > 0 {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.confirm_danger_chip(
+                            ui,
+                            "clip-body-clear-recent",
+                            l_loc(loc, "清空非常用记录", "Clear Unpinned"),
+                            l_loc(loc, "确认清空？", "Clear?"),
+                            pal,
+                        ) {
+                            clip_svc.lock().clear_recent();
+                        }
+                    });
+                });
+            }
         });
     }
 
@@ -232,28 +509,51 @@ impl SettingsBookUi {
         clip_svc: &SafeClipboardService,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let count = clip_svc.lock().items.len();
-        let badge = format!("{count} 条记录");
-        settings_card(ui, pal, "复制记录", Some((&badge, pal.sage, pal.sage_soft)), |ui| {
-            if setting_switch_row(
-                ui, "safe_clip_sw", "记录复制的文字与图片", "跳过密码管理器复制的敏感内容",
-                &mut settings.safe_clipboard_enabled, pal,
-            ) {
-                flags.settings_changed = true;
-                flags.clipboard_changed = true;
-            }
-            if count > 0 {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.confirm_danger_chip(
-                            ui, "clip-clear-recent", "清空非常用记录", "确认清空？", pal,
-                        ) {
-                            clip_svc.lock().clear_recent();
-                        }
+        let badge = if loc.is_english() {
+            format!("{count} items")
+        } else {
+            format!("{count} 条记录")
+        };
+        settings_card(
+            ui,
+            pal,
+            l_loc(loc, "复制记录", "Clipboard"),
+            Some((&badge, pal.sage, pal.sage_soft)),
+            |ui| {
+                if setting_switch_row(
+                    ui,
+                    "safe_clip_sw",
+                    l_loc(loc, "记录复制的文字与图片", "Save copied text & images"),
+                    l_loc(
+                        loc,
+                        "跳过密码管理器复制的敏感内容",
+                        "Skips sensitive entries from password managers",
+                    ),
+                    &mut settings.safe_clipboard_enabled,
+                    pal,
+                ) {
+                    flags.settings_changed = true;
+                    flags.clipboard_changed = true;
+                }
+                if count > 0 {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.confirm_danger_chip(
+                                ui,
+                                "clip-clear-recent",
+                                l_loc(loc, "清空非常用记录", "Clear Unpinned"),
+                                l_loc(loc, "确认清空？", "Clear?"),
+                                pal,
+                            ) {
+                                clip_svc.lock().clear_recent();
+                            }
+                        });
                     });
-                });
-            }
-        });
+                }
+            },
+        );
     }
 
     pub(super) fn body_todos(
@@ -264,6 +564,7 @@ impl SettingsBookUi {
         daily: &mut DailyState,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let today_date = now.date_naive();
         let today_str = now.format("%Y-%m-%d").to_string();
         let today_total = daily
@@ -278,7 +579,13 @@ impl SettingsBookUi {
             .count();
         let other_cnt = daily.todos.len().saturating_sub(today_total);
         let badge = if other_cnt > 0 {
-            format!("今日 {today_done}/{today_total} · 其他日期 {other_cnt}")
+            if loc.is_english() {
+                format!("Today {today_done}/{today_total} · Other {other_cnt}")
+            } else {
+                format!("今日 {today_done}/{today_total} · 其他日期 {other_cnt}")
+            }
+        } else if loc.is_english() {
+            format!("Done {today_done}/{today_total}")
         } else {
             format!("已完成 {today_done}/{today_total}")
         };
@@ -288,7 +595,14 @@ impl SettingsBookUi {
             ui.horizontal(|ui| {
                 status_pill(ui, &badge, pal.caramel, pal.caramel_soft);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if themed_chip_button(ui, "在百宝袋中打开 ›", false, pal).clicked() {
+                    if themed_chip_button(
+                        ui,
+                        l_loc(loc, "在百宝袋中打开 ›", "Open in Paw Bag ›"),
+                        false,
+                        pal,
+                    )
+                    .clicked()
+                    {
                         open_in_bag = true;
                     }
                 });
@@ -310,6 +624,7 @@ impl SettingsBookUi {
         today_str: &str,
         daily: &mut DailyState,
     ) {
+        let loc = active_locale(ui.ctx());
         let today_date = now.date_naive();
         let now_minutes = (now.hour() * 60 + now.minute()) as u16;
         let sched_id = Id::new("peeko_settings_todo_schedule_state");
@@ -337,13 +652,16 @@ impl SettingsBookUi {
                     let resp = ui.add_sized(
                         [input_w, 27.0],
                         egui::TextEdit::singleline(&mut self.new_todo_text)
-                            .hint_text("输入待办，按回车添加"),
+                            .hint_text(l_loc(loc, "输入待办，按回车添加", "Add a task and press Enter")),
                     );
                     title_input_id = Some(resp.id);
                     let enter_pressed = !ime_busy
                         && (resp.lost_focus() || resp.has_focus())
                         && ui.input(|i| i.key_pressed(Key::Enter));
-                    if settings_primary_button(ui, "+ 添加", None, pal).clicked() || enter_pressed {
+                    if settings_primary_button(ui, l_loc(loc, "+ 添加", "+ Add"), None, pal)
+                        .clicked()
+                        || enter_pressed
+                    {
                         submit_new_todo = true;
                     }
                 });
@@ -427,11 +745,20 @@ impl SettingsBookUi {
                                 let enter = !ime_busy
                                     && (resp.lost_focus() || resp.has_focus())
                                     && ui.input(|i| i.key_pressed(Key::Enter));
-                                if settings_primary_button(ui, "保存", None, pal).clicked() || enter
+                                if settings_primary_button(
+                                    ui,
+                                    l_loc(loc, "保存", "Save"),
+                                    None,
+                                    pal,
+                                )
+                                .clicked()
+                                    || enter
                                 {
                                     save_requested = true;
                                 }
-                                if themed_chip_button(ui, "取消", false, pal).clicked() {
+                                if themed_chip_button(ui, l_loc(loc, "取消", "Cancel"), false, pal)
+                                    .clicked()
+                                {
                                     cancel_requested = true;
                                 }
                             });
@@ -504,10 +831,24 @@ impl SettingsBookUi {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if themed_chip_button(ui, "删除", false, pal).clicked() {
+                                        if themed_chip_button(
+                                            ui,
+                                            l_loc(loc, "删除", "Delete"),
+                                            false,
+                                            pal,
+                                        )
+                                        .clicked()
+                                        {
                                             remove_idx = Some(idx);
                                         }
-                                        if themed_chip_button(ui, "编辑", false, pal).clicked() {
+                                        if themed_chip_button(
+                                            ui,
+                                            l_loc(loc, "编辑", "Edit"),
+                                            false,
+                                            pal,
+                                        )
+                                        .clicked()
+                                        {
                                             self.todo_editing_idx = Some(idx);
                                             self.todo_edit_text = item.text.clone();
                                             self.todo_edit_mask = item.repeat_mask;
@@ -524,15 +865,22 @@ impl SettingsBookUi {
                                         } else {
                                             (pal.muted, pal.control_bg)
                                         };
+                                        let sched_base = todo_schedule_label(loc, item);
                                         let sched_pill = if scheduled_today {
-                                            item.schedule_label()
+                                            sched_base
+                                        } else if loc.is_english() {
+                                            format!("{sched_base} · Not today")
                                         } else {
-                                            format!("{} · 非今日", item.schedule_label())
+                                            format!("{sched_base} · 非今日")
                                         };
                                         status_pill(ui, &sched_pill, text, background);
                                         if let Some(rt) = item.normalized_remind_time() {
                                             let lbl = if item.nag_until_done {
-                                                format!("{rt} · 每15分催")
+                                                if loc.is_english() {
+                                                    format!("{rt} · Every 15m")
+                                                } else {
+                                                    format!("{rt} · 每15分催")
+                                                }
                                             } else {
                                                 rt
                                             };
@@ -562,7 +910,14 @@ impl SettingsBookUi {
             if has_done_single {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if themed_chip_button(ui, "清除已完成单次项", false, pal).clicked() {
+                        if themed_chip_button(
+                            ui,
+                            l_loc(loc, "清除已完成单次项", "Clear Done One-Offs"),
+                            false,
+                            pal,
+                        )
+                        .clicked()
+                        {
                             clear_done = true;
                         }
                     });
@@ -604,6 +959,7 @@ impl SettingsBookUi {
         daily: &mut DailyState,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let today_date = now.date_naive();
         let today_str = now.format("%Y-%m-%d").to_string();
         let today_total = daily
@@ -616,15 +972,19 @@ impl SettingsBookUi {
             .iter()
             .filter(|t| t.scheduled_on(today_date) && t.is_done(&today_str))
             .count();
-        let badge = format!("已完成 {today_done}/{today_total}");
+        let badge = if loc.is_english() {
+            format!("Done {today_done}/{today_total}")
+        } else {
+            format!("已完成 {today_done}/{today_total}")
+        };
 
         let mut open_in_bag = false;
         settings_card_with_action(
             ui,
             pal,
-            "待办清单",
+            l_loc(loc, "待办清单", "To-Do List"),
             Some((&badge, pal.caramel, pal.caramel_soft)),
-            Some(("在百宝袋中打开 ›", &mut open_in_bag)),
+            Some((l_loc(loc, "在百宝袋中打开 ›", "Open in Paw Bag ›"), &mut open_in_bag)),
             |ui| {
                 self.render_todos_inner(ui, pal, now, &today_str, daily);
             },
@@ -643,15 +1003,27 @@ impl SettingsBookUi {
         daily: &mut DailyState,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let cnt = daily.shelf_files.len();
-        let badge = format!("{cnt} 个文件");
+        let badge = if loc.is_english() {
+            format!("{cnt} files")
+        } else {
+            format!("{cnt} 个文件")
+        };
         let mut open_in_bag = false;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.horizontal(|ui| {
                 status_pill(ui, &badge, pal.sage, pal.sage_soft);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if themed_chip_button(ui, "在百宝袋中打开 ›", false, pal).clicked() {
+                    if themed_chip_button(
+                        ui,
+                        l_loc(loc, "在百宝袋中打开 ›", "Open in Paw Bag ›"),
+                        false,
+                        pal,
+                    )
+                    .clicked()
+                    {
                         open_in_bag = true;
                     }
                 });
@@ -672,20 +1044,38 @@ impl SettingsBookUi {
         daily: &mut DailyState,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         ui.horizontal_wrapped(|ui| {
-            if settings_primary_button(ui, "添加文件", Some(pal.sage), pal).clicked() {
+            if settings_primary_button(
+                ui,
+                l_loc(loc, "添加文件", "Add Files"),
+                Some(pal.sage),
+                pal,
+            )
+            .clicked()
+            {
                 flags.extra_commands.push(StageCommand::PickShelfFiles);
             }
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("也可以把文件拖到桌宠或置物架上")
-                        .font(sfont(TypeRole::Footnote))
-                        .color(pal.muted),
+                    egui::RichText::new(l_loc(
+                        loc,
+                        "也可以把文件拖到桌宠或置物架上",
+                        "You can also drag files onto your pet or Shelf",
+                    ))
+                    .font(sfont(TypeRole::Footnote))
+                    .color(pal.muted),
                 )
                 .wrap(),
             );
             if !daily.shelf_files.is_empty()
-                && self.confirm_danger_chip(ui, "shelf-clear-all", "清空置物架", "确认清空？", pal)
+                && self.confirm_danger_chip(
+                    ui,
+                    "shelf-clear-all",
+                    l_loc(loc, "清空置物架", "Clear Shelf"),
+                    l_loc(loc, "确认清空？", "Clear?"),
+                    pal,
+                )
             {
                 daily.shelf_files.clear();
                 daily.save();
@@ -715,13 +1105,19 @@ impl SettingsBookUi {
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if themed_chip_button(ui, "移出", false, pal).clicked() {
+                            if themed_chip_button(ui, l_loc(loc, "移出", "Remove"), false, pal)
+                                .clicked()
+                            {
                                 rm = Some(i);
                             }
-                            if themed_chip_button(ui, "查看位置", false, pal).clicked() {
+                            if themed_chip_button(ui, l_loc(loc, "查看位置", "Reveal"), false, pal)
+                                .clicked()
+                            {
                                 open_file_or_reveal(p, true);
                             }
-                            if themed_chip_button(ui, "打开", false, pal).clicked() {
+                            if themed_chip_button(ui, l_loc(loc, "打开", "Open"), false, pal)
+                                .clicked()
+                            {
                                 open_file_or_reveal(p, false);
                             }
                             ui.vertical(|ui| {
@@ -737,9 +1133,19 @@ impl SettingsBookUi {
                                     .truncate(),
                                 );
                                 if unavailable {
-                                    ui.label(egui::RichText::new("原文件已移动").color(pal.coral));
+                                    ui.label(
+                                        egui::RichText::new(l_loc(
+                                            loc,
+                                            "原文件已移动",
+                                            "Original file moved",
+                                        ))
+                                        .color(pal.coral),
+                                    );
                                 } else if info.is_none() {
-                                    ui.label(egui::RichText::new("读取中").color(pal.muted));
+                                    ui.label(
+                                        egui::RichText::new(l_loc(loc, "读取中", "Loading"))
+                                            .color(pal.muted),
+                                    );
                                 }
                                 if !parent.is_empty() {
                                     ui.add(
@@ -771,15 +1177,20 @@ impl SettingsBookUi {
         daily: &mut DailyState,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let cnt = daily.shelf_files.len();
-        let badge = format!("{cnt} 个文件");
+        let badge = if loc.is_english() {
+            format!("{cnt} files")
+        } else {
+            format!("{cnt} 个文件")
+        };
         let mut open_in_bag = false;
         settings_card_with_action(
             ui,
             pal,
-            "置物架",
+            l_loc(loc, "置物架", "File Shelf"),
             Some((&badge, pal.sage, pal.sage_soft)),
-            Some(("在百宝袋中打开 ›", &mut open_in_bag)),
+            Some((l_loc(loc, "在百宝袋中打开 ›", "Open in Paw Bag ›"), &mut open_in_bag)),
             |ui| {
                 self.render_yarn_shelf_inner(ui, pal, daily, flags);
             },
@@ -798,60 +1209,93 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.add_enabled_ui(settings.lyrics_enabled, |ui| {
                 if setting_switch_row(
-                    ui, "lyrics_net_sw", "自动在网上找歌词", "这台电脑上找不到歌词时，再上网查找",
-                    &mut settings.lyrics_network_enabled, pal,
+                    ui,
+                    "lyrics_net_sw",
+                    l_loc(loc, "自动在网上找歌词", "Fetch lyrics online"),
+                    l_loc(
+                        loc,
+                        "这台电脑上找不到歌词时，再上网查找",
+                        "Looks up lyrics online when not found locally",
+                    ),
+                    &mut settings.lyrics_network_enabled,
+                    pal,
                 ) {
                     flags.lyrics_changed = true;
                     flags.settings_changed = true;
                 }
 
                 if setting_switch_row(
-                    ui, "lyrics_trans_sw", "显示歌词翻译", "",
-                    &mut settings.lyrics_show_translation, pal,
+                    ui,
+                    "lyrics_trans_sw",
+                    l_loc(loc, "显示歌词翻译", "Show translated lyrics"),
+                    "",
+                    &mut settings.lyrics_show_translation,
+                    pal,
                 ) {
                     flags.lyrics_changed = true;
                     flags.settings_changed = true;
                 }
 
-                setting_control_row(ui, "歌词快慢", "歌词慢了就调大，歌词快了就调小", pal, |ui| {
-                    let offset_range = Settings::LYRICS_OFFSET_MS_RANGE;
-                    let mut seconds = f64::from(settings.lyrics_offset_ms) / 1000.0;
-                    if number_stepper_with_decimals(
-                        ui,
-                        "lyrics_offset_stepper",
-                        &mut seconds,
-                        f64::from(*offset_range.start()) / 1000.0
-                            ..=f64::from(*offset_range.end()) / 1000.0,
-                        f64::from(Settings::LYRICS_OFFSET_STEP_MS) / 1000.0,
-                        " 秒",
-                        78.0,
-                        2,
-                        pal,
-                    ) {
-                        settings.lyrics_offset_ms = (seconds * 1000.0).round() as i32;
-                        flags.lyrics_changed = true;
-                        flags.settings_changed = true;
-                    }
-                });
+                setting_control_row(
+                    ui,
+                    l_loc(loc, "歌词快慢", "Lyrics Timing"),
+                    l_loc(
+                        loc,
+                        "歌词慢了就调大，歌词快了就调小",
+                        "Increase if lyrics lag, decrease if too early",
+                    ),
+                    pal,
+                    |ui| {
+                        let offset_range = Settings::LYRICS_OFFSET_MS_RANGE;
+                        let mut seconds = f64::from(settings.lyrics_offset_ms) / 1000.0;
+                        if number_stepper_with_decimals(
+                            ui,
+                            "lyrics_offset_stepper",
+                            &mut seconds,
+                            f64::from(*offset_range.start()) / 1000.0
+                                ..=f64::from(*offset_range.end()) / 1000.0,
+                            f64::from(Settings::LYRICS_OFFSET_STEP_MS) / 1000.0,
+                            l_loc(loc, " 秒", " s"),
+                            78.0,
+                            2,
+                            pal,
+                        ) {
+                            settings.lyrics_offset_ms = (seconds * 1000.0).round() as i32;
+                            flags.lyrics_changed = true;
+                            flags.settings_changed = true;
+                        }
+                    },
+                );
 
                 setting_control_row(
-                    ui, "我的歌词文件夹", "可选，选择或粘贴存放 .lrc 歌词的文件夹", pal,
+                    ui,
+                    l_loc(loc, "我的歌词文件夹", "Local Lyrics Folder"),
+                    l_loc(
+                        loc,
+                        "可选，选择或粘贴存放 .lrc 歌词的文件夹",
+                        "Optional folder containing .lrc files",
+                    ),
+                    pal,
                     |ui| {
                         if render_path_picker_controls(
                             ui,
                             &mut settings.lyrics_local_dir,
                             &mut self.folder_picker_rx,
-                            "选择文件夹",
-                            "歌词文件夹的位置",
+                            l_loc(loc, "选择文件夹", "Browse"),
+                            l_loc(loc, "歌词文件夹的位置", "Path to lyrics folder"),
                             pal,
                             |ctx, vp| {
-                                spawn_pick_folder("选择存放本地歌词的文件夹", move || {
-                                    ctx.request_repaint_of(vp);
-                                })
+                                spawn_pick_folder(
+                                    l_loc(loc, "选择存放本地歌词的文件夹", "Select Local Lyrics Folder"),
+                                    move || {
+                                        ctx.request_repaint_of(vp);
+                                    },
+                                )
                             },
                         ) {
                             flags.lyrics_changed = true;
@@ -860,6 +1304,43 @@ impl SettingsBookUi {
                     },
                 );
             });
+
+            if settings.music_pinned_app.is_some() || !settings.music_ignored_apps.is_empty() {
+                card_divider(ui, pal);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                    ui.label(
+                        egui::RichText::new(l_loc(loc, "媒体源过滤与固定", "Media Source Filter & Pin"))
+                            .font(sfont_w(TypeRole::Footnote, Weight::Medium))
+                            .color(pal.muted),
+                    );
+                    if let Some(pinned) = settings.music_pinned_app.clone() {
+                        let pin_lbl = if loc.is_english() {
+                            format!("Pinned: {pinned} ×")
+                        } else {
+                            format!("固定：{pinned} ×")
+                        };
+                        if themed_chip_button(ui, &pin_lbl, true, pal).clicked() {
+                            flags
+                                .extra_commands
+                                .push(StageCommand::SetMusicPinnedSource(None));
+                        }
+                    }
+                    let ignored_snapshot = settings.music_ignored_apps.clone();
+                    for app_id in ignored_snapshot {
+                        let ign_lbl = if loc.is_english() {
+                            format!("Ignored: {app_id} ×")
+                        } else {
+                            format!("已屏蔽：{app_id} ×")
+                        };
+                        if themed_chip_button(ui, &ign_lbl, false, pal).clicked() {
+                            flags
+                                .extra_commands
+                                .push(StageCommand::ToggleMusicIgnoredSource(app_id));
+                        }
+                    }
+                });
+            }
         });
     }
 
@@ -871,9 +1352,15 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
-        settings_card(ui, pal, "歌词显示", None, |ui| {
+        let loc = active_locale(ui.ctx());
+        settings_card(ui, pal, l_loc(loc, "歌词显示", "Lyrics"), None, |ui| {
             if setting_switch_row(
-                ui, "lyrics_enabled_sw", "显示歌词", "", &mut settings.lyrics_enabled, pal,
+                ui,
+                "lyrics_enabled_sw",
+                l_loc(loc, "显示歌词", "Show lyrics"),
+                "",
+                &mut settings.lyrics_enabled,
+                pal,
             ) {
                 flags.lyrics_changed = true;
                 flags.settings_changed = true;
@@ -889,6 +1376,7 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             if settings.calendar_enabled {
@@ -901,8 +1389,12 @@ impl SettingsBookUi {
                 if setting_switch_row(
                     ui,
                     "calendar_net_sw",
-                    "使用网上的日历",
-                    "打开后可同步日历订阅链接或飞书 / 钉钉 / iCloud 日历",
+                    l_loc(loc, "使用网上的日历", "Sync online calendars"),
+                    l_loc(
+                        loc,
+                        "打开后可同步日历订阅链接或飞书 / 钉钉 / iCloud 日历",
+                        "Syncs ICS subscription URLs or Feishu / DingTalk / iCloud calendars",
+                    ),
                     &mut settings.calendar_network_enabled,
                     pal,
                 ) {
@@ -912,21 +1404,21 @@ impl SettingsBookUi {
 
                 setting_control_row(
                     ui,
-                    "导入日历文件",
-                    "可选，选择从日历导出的 .ics 文件",
+                    l_loc(loc, "导入日历文件", "Import Calendar File"),
+                    l_loc(loc, "可选，选择从日历导出的 .ics 文件", "Optional local .ics calendar export"),
                     pal,
                     |ui| {
                         if render_path_picker_controls(
                             ui,
                             &mut settings.calendar_local_ics_path,
                             &mut self.ics_picker_rx,
-                            "选择 .ics",
-                            "日历文件的位置",
+                            l_loc(loc, "选择 .ics", "Browse .ics"),
+                            l_loc(loc, "日历文件的位置", "Path to .ics file"),
                             pal,
                             |ctx, vp| {
                                 spawn_pick_single_file(
-                                    "选择日历文件 (.ics)",
-                                    "iCalendar 日历文件",
+                                    l_loc(loc, "选择日历文件 (.ics)", "Select Calendar File (.ics)"),
+                                    l_loc(loc, "iCalendar 日历文件", "iCalendar Files"),
                                     "*.ics",
                                     move || ctx.request_repaint_of(vp),
                                 )
@@ -941,15 +1433,19 @@ impl SettingsBookUi {
                 if settings.calendar_network_enabled {
                     setting_control_row(
                         ui,
-                        "日历订阅链接",
-                        "支持只读 HTTPS / webcal 订阅",
+                        l_loc(loc, "日历订阅链接", "Subscription URL"),
+                        l_loc(loc, "支持只读 HTTPS / webcal 订阅", "Supports read-only HTTPS / webcal feeds"),
                         pal,
                         |ui| {
                             let w = ui.available_width().clamp(110.0, 320.0);
                             let resp = ui.add_sized(
                                 [w, 28.0],
                                 egui::TextEdit::singleline(&mut settings.calendar_ics_url)
-                                    .hint_text("粘贴只读日历链接"),
+                                    .hint_text(l_loc(
+                                        loc,
+                                        "粘贴只读日历链接",
+                                        "Paste read-only calendar URL",
+                                    )),
                             );
                             if resp.changed() {
                                 flags.settings_changed = true;
@@ -972,21 +1468,27 @@ impl SettingsBookUi {
                 }
 
                 card_divider(ui, pal);
-                setting_control_row(ui, "会前提前提醒", "设为 0 分钟，到点再提醒", pal, |ui| {
-                    if number_stepper(
-                        ui,
-                        "cal_remind_stepper",
-                        &mut settings.calendar_remind_mins,
-                        0..=60,
-                        5.0,
-                        " 分钟",
-                        68.0,
-                        pal,
-                    ) {
-                        flags.calendar_changed = true;
-                        flags.settings_changed = true;
-                    }
-                });
+                setting_control_row(
+                    ui,
+                    l_loc(loc, "会前提前提醒", "Remind Before Meeting"),
+                    l_loc(loc, "设为 0 分钟，到点再提醒", "Set to 0 to alert right on time"),
+                    pal,
+                    |ui| {
+                        if number_stepper(
+                            ui,
+                            "cal_remind_stepper",
+                            &mut settings.calendar_remind_mins,
+                            0..=60,
+                            5.0,
+                            l_loc(loc, " 分钟", " min"),
+                            68.0,
+                            pal,
+                        ) {
+                            flags.calendar_changed = true;
+                            flags.settings_changed = true;
+                        }
+                    },
+                );
             });
         });
     }
@@ -999,12 +1501,17 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
-        settings_card(ui, pal, "日历和会前提醒", None, |ui| {
+        let loc = active_locale(ui.ctx());
+        settings_card(ui, pal, l_loc(loc, "日历和会前提醒", "Calendar & Meeting Alerts"), None, |ui| {
             if setting_switch_row(
                 ui,
                 "calendar_enabled_sw",
-                "提醒日历里的会议和日程",
-                "使用电脑上的日历和你添加的日历",
+                l_loc(loc, "提醒日历里的会议和日程", "Remind about calendar events"),
+                l_loc(
+                    loc,
+                    "使用电脑上的日历和你添加的日历",
+                    "Uses system calendars and your added sources",
+                ),
                 &mut settings.calendar_enabled,
                 pal,
             ) {
@@ -1087,12 +1594,13 @@ fn render_todo_time_controls(
     ime_busy: bool,
     pal: &SettingsPalette,
 ) -> (Id, bool) {
+    let loc = active_locale(ui.ctx());
     let mut time_id = Id::NULL;
     let mut time_enter = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
         ui.label(
-            egui::RichText::new("定时提醒")
+            egui::RichText::new(l_loc(loc, "定时提醒", "Reminder"))
                 .font(sfont(TypeRole::Footnote))
                 .color(pal.muted),
         );
@@ -1122,17 +1630,14 @@ fn render_todo_time_controls(
                 *remind_time = preset.to_owned();
             }
         }
-        if themed_chip_button(ui, "每15分催办", *nag, pal)
-            .on_hover_text("未完成时每 15 分钟再提醒一次；关闭则到点仅提醒一次")
-            .clicked()
-        {
+        if themed_chip_button(ui, l_loc(loc, "每15分催办", "Nag 15m"), *nag, pal).clicked() {
             *nag = !*nag;
             if *nag && normalize_settings_hhmm(remind_time).is_none() {
                 *remind_time = format_settings_plus_minutes(now_minutes, 30);
             }
         }
         if (!remind_time.trim().is_empty() || *nag)
-            && themed_chip_button(ui, "清除", false, pal).clicked()
+            && themed_chip_button(ui, l_loc(loc, "清除", "Clear"), false, pal).clicked()
         {
             remind_time.clear();
             *nag = false;
@@ -1148,16 +1653,21 @@ fn render_todo_repeat_chips(
     show_label: bool,
     pal: &SettingsPalette,
 ) {
+    let loc = active_locale(ui.ctx());
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = spacing_x;
         if show_label {
             ui.label(
-                egui::RichText::new("重复周期")
+                egui::RichText::new(l_loc(loc, "重复周期", "Repeat"))
                     .font(sfont(TypeRole::Footnote))
                     .color(pal.muted),
             );
         }
-        for (lbl, preset) in [("单次", 0u8), ("每天", 0b0111_1111u8), ("工作日", 0b0001_1111u8)] {
+        for (lbl, preset) in [
+            (l_loc(loc, "单次", "Once"), 0u8),
+            (l_loc(loc, "每天", "Daily"), 0b0111_1111u8),
+            (l_loc(loc, "工作日", "Weekdays"), 0b0001_1111u8),
+        ] {
             if themed_chip_button(ui, lbl, *mask == preset, pal).clicked() {
                 *mask = preset;
             }
@@ -1165,7 +1675,12 @@ fn render_todo_repeat_chips(
         if show_label {
             ui.add_space(4.0);
         }
-        for (bit, d) in ["一", "二", "三", "四", "五", "六", "日"].iter().enumerate() {
+        let days = if loc.is_english() {
+            ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+        } else {
+            ["一", "二", "三", "四", "五", "六", "日"]
+        };
+        for (bit, d) in days.iter().enumerate() {
             let on = (*mask & (1 << bit)) != 0;
             if themed_chip_button(ui, d, on, pal).clicked() {
                 *mask ^= 1 << bit;
@@ -1186,13 +1701,20 @@ fn render_path_picker_controls(
         egui::ViewportId,
     ) -> Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
 ) -> bool {
+    let loc = active_locale(ui.ctx());
     let mut changed = false;
-    if !path.trim().is_empty() && themed_chip_button(ui, "清空", false, pal).clicked() {
+    if !path.trim().is_empty()
+        && themed_chip_button(ui, l_loc(loc, "清空", "Clear"), false, pal).clicked()
+    {
         path.clear();
         changed = true;
     }
     let picking = picker_rx.is_some();
-    let label = if picking { "选择中…" } else { pick_label };
+    let label = if picking {
+        l_loc(loc, "选择中…", "Picking…")
+    } else {
+        pick_label
+    };
     if ui
         .add_enabled_ui(!picking, |ui| themed_chip_button(ui, label, false, pal))
         .inner

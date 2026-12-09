@@ -204,6 +204,27 @@ impl LyricsService {
         self.enqueue(LyricsCmd::RetryCurrent);
     }
 
+    /// 主动切歌（上一首 / 下一首）瞬间立即作废上一首在途查询并清空旧歌词，避免 SMTC 延迟期间残留上一首歌词。
+    pub fn clear_for_track_skip(&self) {
+        let mut shared = self.shared.lock().unwrap_or_else(|err| err.into_inner());
+        shared.generation = shared.generation.wrapping_add(1);
+        let keep_disabled = shared.snapshot.sync_state == SyncState::Disabled;
+        if keep_disabled {
+            return;
+        }
+        shared.snapshot = Arc::new(LyricsSnapshot {
+            track_key: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            sync_state: SyncState::Unavailable,
+            loading: true,
+            status_message: "正在查找歌词…".into(),
+            offset_ms: shared.snapshot.offset_ms,
+            show_translation: shared.snapshot.show_translation,
+            ..Default::default()
+        });
+    }
+
     fn enqueue(&self, command: LyricsCmd) {
         let mut shared = self.shared.lock().unwrap_or_else(|err| err.into_inner());
         self.send(&mut shared, command);
@@ -378,19 +399,22 @@ fn worker_loop(
 
         if needs_lookup {
             let show_loading = cached_doc.is_none() || retry || config_invalidated;
-            if show_loading {
-                if !publish(generation, LyricsSnapshot {
-                    track_key: track.key.clone(),
-                    title: track.title.clone(),
-                    artist: track.artist.clone(),
-                    sync_state: SyncState::Unavailable,
-                    status_message: "正在查找歌词…".into(),
-                    loading: true,
-                    show_translation: cfg.show_translation,
-                    ..Default::default()
-                }) {
-                    continue;
-                }
+            if show_loading
+                && !publish(
+                    generation,
+                    LyricsSnapshot {
+                        track_key: track.key.clone(),
+                        title: track.title.clone(),
+                        artist: track.artist.clone(),
+                        sync_state: SyncState::Unavailable,
+                        status_message: "正在查找歌词…".into(),
+                        loading: true,
+                        show_translation: cfg.show_translation,
+                        ..Default::default()
+                    },
+                )
+            {
+                continue;
             }
 
             let res = resolve_lyrics(&track, &cfg, retry, &net_counter);

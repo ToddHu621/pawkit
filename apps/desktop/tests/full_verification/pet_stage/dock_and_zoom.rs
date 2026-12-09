@@ -74,10 +74,12 @@ fn edge_peek_dock_modes_transform_petting_and_non_occluding_bubbles() {
         }
     }
 
-    let mut settings = Settings::default();
-    settings.office_mode = false;
-    settings.stage_scale = 1.0;
-    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
+    let mut settings = Settings {
+        office_mode: false,
+        stage_scale: 1.0,
+        paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
+        ..Settings::default()
+    };
     let mut daily = DailyState::load("2026-11-13");
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -262,9 +264,11 @@ fn edge_drag_lifts_full_pet_before_release() {
     for dock in EdgeDock::ALL {
         let ctx = egui::Context::default();
         pawkit::ui::theme::install_fonts_and_theme(&ctx);
-        let mut settings = Settings::default();
-        settings.edge_dock = Some(dock);
-        settings.paw_visibility = pawkit::config::PawVisibility::Hidden;
+        let settings = Settings {
+            edge_dock: Some(dock),
+            paw_visibility: pawkit::config::PawVisibility::Hidden,
+            ..Settings::default()
+        };
         let mut renderer = StageRenderer::default();
         renderer.viewport = Some(vp);
         let mut drawer = None;
@@ -418,10 +422,12 @@ fn stage_typography_clarity_contrast_and_65pct_scale_non_clipping() {
         stage.step_frame(1.0 / 60.0, None, false);
     }
 
-    let mut settings = Settings::default();
-    settings.stage_scale = 0.65;
-    settings.office_mode = false;
-    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
+    let mut settings = Settings {
+        stage_scale: 0.65,
+        office_mode: false,
+        paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
+        ..Settings::default()
+    };
     let mut daily = DailyState::load("2026-11-14");
     daily.todos.push(TodoItem::new("给进宝添纯净水".into(), 0));
     let weather = WeatherPairSnapshot::default();
@@ -734,12 +740,14 @@ fn nest_keeps_its_size_and_wheel_zooms_only_on_the_pet() {
     let clipboard = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::default();
     let mut renderer = StageRenderer::default();
-    let mut settings = Settings::default();
-    settings.compact_mode = true;
-    settings.office_mode = false;
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_visibility = PawVisibility::Hidden;
-    settings.paw_reduce_motion = true;
+    let mut settings = Settings {
+        compact_mode: true,
+        office_mode: false,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_visibility: PawVisibility::Hidden,
+        paw_reduce_motion: true,
+        ..Settings::default()
+    };
 
     fn visible_rect(
         shape: &egui::epaint::Shape,
@@ -903,12 +911,14 @@ fn repeated_wheel_zoom_preserves_desktop_and_dock_pivots() {
     std::fs::create_dir_all(&temp).unwrap();
     let _restore = RestorePeekoDataDir::set(&temp);
     let ctx = egui::Context::default();
-    let mut settings = Settings::default();
-    settings.stage_scale = 1.25;
-    settings.full_pos = Some([-1050.0, 220.0]);
-    settings.weather_enabled = false;
-    settings.wechat_flash_enabled = false;
-    settings.bluetooth_battery_remind = false;
+    let settings = Settings {
+        stage_scale: 1.25,
+        full_pos: Some([-1050.0, 220.0]),
+        weather_enabled: false,
+        wechat_flash_enabled: false,
+        bluetooth_battery_remind: false,
+        ..Settings::default()
+    };
     let mut app = CompanionApp::new(&ctx, settings, false).unwrap();
     app.stage.behavior.x = 400.0;
     let work_area = (-1920, 0, 0, 1080);
@@ -1036,12 +1046,14 @@ fn speech_bubbles_and_drawers_keep_50pct_physical_size_across_zooms() {
     let clipboard = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::load("2026-11-15");
 
-    let mut settings = Settings::default();
-    settings.compact_mode = true;
-    settings.office_mode = false;
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_visibility = PawVisibility::Hidden;
-    settings.paw_reduce_motion = true;
+    let mut settings = Settings {
+        compact_mode: true,
+        office_mode: false,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_visibility: PawVisibility::Hidden,
+        paw_reduce_motion: true,
+        ..Settings::default()
+    };
 
     let scales = [0.50_f32, 0.40, 0.65, 0.80, 1.00, 1.25];
     let sample_bubbles = [

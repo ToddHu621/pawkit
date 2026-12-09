@@ -80,10 +80,11 @@ pub use icons::{
 pub(crate) use icons::paint_chair_glyph;
 
 pub use palettes::{
-    active_desktop_skin, active_paw_color, color32_to_paw_color, cream_visuals,
-    ensure_contrast_over, is_custom_theme_active, paw_color_to_color32, relative_luminance,
-    resolve_effective_desktop_skin, set_active_paw_color, set_custom_theme_override,
-    set_desktop_skin, settings_scoped_style, system_prefers_dark, validate_custom_paw_hex,
-    wcag_contrast, DesktopSkinPalette, SettingsPalette, PAW_PRESET_COLORS,
+    active_desktop_skin, active_paw_color, audit_color_contrast, color32_to_paw_color,
+    cream_visuals, ensure_contrast_over, is_custom_theme_active, paw_color_to_color32,
+    relative_luminance, resolve_effective_desktop_skin, set_active_paw_color,
+    set_custom_theme_override, set_desktop_skin, settings_scoped_style, system_prefers_dark,
+    validate_custom_paw_hex, wcag_contrast, wcag_contrast_ratio, DesktopSkinPalette,
+    SettingsPalette, PAW_PRESET_COLORS,
 };
 pub(crate) use palettes::{linear_premul, linear_scale_alpha, mix_rgb};

@@ -12,6 +12,7 @@ use crate::model::{
 };
 use pawkit_core::jsonl_tail::{open_shared_read, tail_jsonl_incremental, TailCursor, TailOptions};
 use serde_json::Value;
+use crate::notice::{SessionNotice, SessionNoticeKind as Kind};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,7 @@ struct KiroDirState {
 struct KiroSessionRecord {
     session: AgentSession,
     has_explicit_title: bool,
+    pending_requests: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -67,9 +69,10 @@ struct ParsedKiroSessionJson {
 #[derive(Debug)]
 enum KiroMessageEvent {
     Running { ts: i64 },
-    Blocked { reason: String, ts: i64 },
+    Blocked { notice: SessionNotice, ts: i64 },
+    Resolved { notice: SessionNotice, ts: i64 },
     Completed { ts: i64 },
-    Aborted { ts: i64 },
+    Aborted { failed: bool, ts: i64 },
 }
 
 /// 实例级 Kiro 本地会话只读追踪引擎。
@@ -267,8 +270,9 @@ impl KiroSessionEngine {
             .map(|e| match *e {
                 KiroMessageEvent::Running { ts }
                 | KiroMessageEvent::Blocked { ts, .. }
+                | KiroMessageEvent::Resolved { ts, .. }
                 | KiroMessageEvent::Completed { ts }
-                | KiroMessageEvent::Aborted { ts } => ts,
+                | KiroMessageEvent::Aborted { ts, .. } => ts,
             })
             .max()
             .unwrap_or(0);
@@ -317,6 +321,7 @@ impl KiroSessionEngine {
                     is_stale_running: false,
                 },
                 has_explicit_title: false,
+                pending_requests: HashSet::new(),
             }
         });
 
@@ -353,11 +358,14 @@ impl KiroSessionEngine {
                     };
                     apply_phase_update(
                         &mut rec.session,
-                        meta_phase,
-                        reason,
-                        meta.last_modified_ts,
-                        now_ts,
-                        is_cold || !msg_events.is_empty(),
+                        PhaseUpdate {
+                            phase: meta_phase,
+                            blocked_reason: reason,
+                            notice: None,
+                            ev_ts: meta.last_modified_ts,
+                            now_ts,
+                            suppress_notify: is_cold || !msg_events.is_empty(),
+                        },
                         out,
                     );
                 }
@@ -368,46 +376,86 @@ impl KiroSessionEngine {
         for ev in msg_events {
             match ev {
                 KiroMessageEvent::Running { ts } => {
+                    rec.pending_requests.clear();
                     apply_phase_update(
                         &mut rec.session,
-                        SessionPhase::Running,
-                        None,
-                        ts,
-                        now_ts,
-                        is_cold,
+                        PhaseUpdate {
+                            phase: SessionPhase::Running,
+                            blocked_reason: None,
+                            notice: None,
+                            ev_ts: ts,
+                            now_ts,
+                            suppress_notify: is_cold,
+                        },
                         out,
                     );
                 }
-                KiroMessageEvent::Blocked { reason, ts } => {
+                KiroMessageEvent::Blocked { notice, ts } => {
+                    if let Some(request) = &notice.request_id {
+                        rec.pending_requests.insert(request.clone());
+                    }
                     apply_phase_update(
                         &mut rec.session,
-                        SessionPhase::Blocked,
-                        Some(reason),
-                        ts,
-                        now_ts,
-                        is_cold,
+                        PhaseUpdate {
+                            phase: SessionPhase::Blocked,
+                            blocked_reason: Some(notice.kind.label().into()),
+                            notice: Some(notice),
+                            ev_ts: ts,
+                            now_ts,
+                            suppress_notify: is_cold,
+                        },
+                        out,
+                    );
+                }
+                KiroMessageEvent::Resolved { notice, ts } => {
+                    if let Some(id) = &notice.request_id {
+                        rec.pending_requests.remove(id);
+                    }
+                    let phase = if rec.pending_requests.is_empty() { SessionPhase::Running } else { rec.session.phase };
+                    apply_phase_update(
+                        &mut rec.session,
+                        PhaseUpdate {
+                            phase,
+                            blocked_reason: None,
+                            notice: Some(notice),
+                            ev_ts: ts,
+                            now_ts,
+                            suppress_notify: is_cold,
+                        },
                         out,
                     );
                 }
                 KiroMessageEvent::Completed { ts } => {
+                    rec.pending_requests.clear();
                     apply_phase_update(
                         &mut rec.session,
-                        SessionPhase::Completed,
-                        None,
-                        ts,
-                        now_ts,
-                        is_cold,
+                        PhaseUpdate {
+                            phase: SessionPhase::Completed,
+                            blocked_reason: None,
+                            notice: None,
+                            ev_ts: ts,
+                            now_ts,
+                            suppress_notify: is_cold,
+                        },
                         out,
                     );
                 }
-                KiroMessageEvent::Aborted { ts } => {
+                KiroMessageEvent::Aborted { failed, ts } => {
+                    rec.pending_requests.clear();
                     apply_phase_update(
                         &mut rec.session,
-                        SessionPhase::Aborted,
-                        None,
-                        ts,
-                        now_ts,
-                        is_cold,
+                        PhaseUpdate {
+                            phase: SessionPhase::Aborted,
+                            blocked_reason: None,
+                            notice: Some(SessionNotice::new(
+                                if failed { Kind::Failed } else { Kind::Interrupted },
+                                None,
+                                None,
+                            )),
+                            ev_ts: ts,
+                            now_ts,
+                            suppress_notify: is_cold,
+                        },
                         out,
                     );
                 }
@@ -446,15 +494,28 @@ impl KiroSessionEngine {
     }
 }
 
-fn apply_phase_update(
-    session: &mut AgentSession,
-    new_phase: SessionPhase,
+struct PhaseUpdate {
+    phase: SessionPhase,
     blocked_reason: Option<String>,
+    notice: Option<SessionNotice>,
     ev_ts: i64,
     now_ts: i64,
     suppress_notify: bool,
+}
+
+fn apply_phase_update(
+    session: &mut AgentSession,
+    update: PhaseUpdate,
     out: &mut ScanOutcome,
 ) {
+    let PhaseUpdate {
+        phase: new_phase,
+        blocked_reason,
+        notice,
+        ev_ts,
+        now_ts,
+        suppress_notify,
+    } = update;
     let prev_phase = session.phase;
     let prev_stale = session.is_stale_running;
     let prev_updated = session.updated_at_ts;
@@ -482,7 +543,7 @@ fn apply_phase_update(
         out.state_changed = true;
     }
 
-    if suppress_notify || new_phase == SessionPhase::Aborted {
+    if suppress_notify {
         return;
     }
     let fresh_uncertain_complete = prev_phase == SessionPhase::Uncertain
@@ -491,16 +552,8 @@ fn apply_phase_update(
         || fresh_uncertain_complete)
         && new_phase == SessionPhase::Completed;
     let notify_blocked = prev_phase != SessionPhase::Blocked && new_phase == SessionPhase::Blocked;
-    if notify_complete || notify_blocked {
-        out.transitions.push(SessionTransition {
-            key: session.key.clone(),
-            title: session.title.clone(),
-            project_name: session.project_name.clone(),
-            from: prev_phase,
-            to: new_phase,
-            reason: session.blocked_reason.clone(),
-            timestamp_ts: ev_ts,
-        });
+    if notify_complete || notify_blocked || notice.as_ref().is_some_and(|n| n.has_identity() || new_phase == SessionPhase::Aborted) {
+        out.transitions.push(SessionTransition::observe(session, prev_phase, ev_ts, notice));
     }
 }
 
@@ -602,19 +655,29 @@ fn parse_kiro_message_line(line: &str, fallback_ts: i64) -> Option<KiroMessageEv
         .and_then(parse_flexible_timestamp)
         .unwrap_or(fallback_ts);
 
+    let turn = payload.get("turn_id").or_else(|| payload.get("turnId")).and_then(Value::as_str);
+    let request = ["interactionId", "interaction_id", "request_id"].into_iter()
+        .find_map(|name| payload.get(name).and_then(Value::as_str));
     match kind {
-        "turn_start" | "interaction_resolved" => Some(KiroMessageEvent::Running { ts }),
+        "turn_start" => Some(KiroMessageEvent::Running { ts }),
+        "interaction_resolved" => {
+            let notice = SessionNotice::new(Kind::Resolved, turn, request);
+            if notice.request_id.is_some() {
+                Some(KiroMessageEvent::Resolved { notice, ts })
+            } else {
+                Some(KiroMessageEvent::Running { ts })
+            }
+        }
         "pending_interaction" => {
-            let reason = payload
-                .get("question")
-                .or_else(|| payload.get("prompt"))
-                .or_else(|| payload.get("message"))
-                .or_else(|| payload.get("interactionType"))
-                .and_then(|x| x.as_str())
-                .map(|s| truncate_chars(s, 72))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "等待你的确认或输入".to_string());
-            Some(KiroMessageEvent::Blocked { reason, ts })
+            let interaction = payload.get("interactionType").and_then(Value::as_str).unwrap_or("");
+            let notice = if matches!(interaction, "approval" | "permission") {
+                SessionNotice::new(Kind::Approval, turn, request)
+            } else if payload.get("question").and_then(Value::as_str).is_some() {
+                SessionNotice::question(turn, request, payload)
+            } else {
+                SessionNotice::new(Kind::Waiting, turn, request)
+            };
+            Some(KiroMessageEvent::Blocked { notice, ts })
         }
         "turn_end" => {
             let stop_reason = payload
@@ -627,7 +690,7 @@ fn parse_kiro_message_line(line: &str, fallback_ts: i64) -> Option<KiroMessageEv
             match stop_reason.as_str() {
                 "end_turn" | "stop" | "completed" | "" => Some(KiroMessageEvent::Completed { ts }),
                 "cancelled" | "canceled" | "error" | "aborted" | "failed" => {
-                    Some(KiroMessageEvent::Aborted { ts })
+                    Some(KiroMessageEvent::Aborted { failed: matches!(stop_reason.as_str(), "error" | "failed"), ts })
                 }
                 _ => None,
             }
@@ -652,7 +715,7 @@ fn parse_kiro_message_line(line: &str, fallback_ts: i64) -> Option<KiroMessageEv
                     return Some(KiroMessageEvent::Completed { ts });
                 }
                 if matches!(ctx_status.as_str(), "cancelled" | "canceled" | "error" | "failed") {
-                    return Some(KiroMessageEvent::Aborted { ts });
+                    return Some(KiroMessageEvent::Aborted { failed: matches!(ctx_status.as_str(), "error" | "failed"), ts });
                 }
             }
             None
@@ -735,7 +798,7 @@ fn collect_recent_kiro_session_dirs(
         }
     }
 
-    workspace_dirs.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+    workspace_dirs.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
     workspace_dirs.truncate(MAX_WORKSPACE_DIRS);
 
     let mut inspected_sessions = 0usize;
@@ -781,7 +844,7 @@ fn collect_recent_kiro_session_dirs(
         }
     }
 
-    all.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+    all.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
     all.truncate(limit);
     all.into_iter().map(|(p, ts, _)| (p, ts)).collect()
 }
@@ -855,7 +918,7 @@ mod tests {
                 .unwrap();
             writeln!(
                 f,
-                "{{\"timestamp\":{},\"payload\":{{\"type\":\"pending_interaction\",\"question\":\"是否覆盖配置？\"}}}}",
+                "{{\"timestamp\":{},\"payload\":{{\"type\":\"pending_interaction\",\"interaction_id\":\"kiro-request\",\"question\":\"是否覆盖配置？\"}}}}",
                 now + 2
             )
             .unwrap();
@@ -863,7 +926,7 @@ mod tests {
         let blk = engine.scan_sessions_dir(&dir.0, now + 2, false);
         assert_eq!(blk.transitions.len(), 1);
         assert_eq!(blk.transitions[0].to, SessionPhase::Blocked);
-        assert_eq!(blk.transitions[0].reason.as_deref(), Some("是否覆盖配置？"));
+        assert_eq!(blk.transitions[0].notice.as_ref().unwrap().text.as_deref(), Some("是否覆盖配置？"));
 
         // interaction_resolved -> Running（不发通知）
         {

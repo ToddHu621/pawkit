@@ -194,13 +194,15 @@ fn slim_messenger_notice_shows_hairline_red_dot_and_hover_wakes_capsule() {
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = chrono::Local::now();
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_reduce_motion = true;
-    settings.paw_top_auto_avoid = true;
-    settings.paw_capsule_hover_expand = true;
-    settings.paw_treasure_bag_events = true;
-    settings.paw_enabled_tabs = PawTab::ALL.to_vec();
+    let settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_reduce_motion: true,
+        paw_top_auto_avoid: true,
+        paw_capsule_hover_expand: true,
+        paw_treasure_bag_events: true,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        ..Default::default()
+    };
     let mut daily = DailyState::default();
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -217,8 +219,10 @@ fn slim_messenger_notice_shows_hairline_red_dot_and_hover_wakes_capsule() {
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(placement.win_w_pt, placement.win_h_pt));
     let wechat = [UnreadItem::unidentified(MessengerClient::WeChat)];
 
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     panel.set_top_avoid_overlap(true);
 
     let mut run = |panel: &mut PawPanelState, cursor: Option<Pos2>, pressed: Option<bool>, t: f64| {
@@ -412,6 +416,8 @@ fn collapsed_capsule_icons_share_water_radius_and_show_red_dots_on_reminders_and
         source: BatterySource::default(),
         is_receiver_24g: false,
         updated_unix: 0,
+        airpods_detail: None,
+        tws_battery: None,
     }];
     super::set_active_bt_devices(&ctx, &bt_devices);
 
@@ -441,9 +447,11 @@ fn collapsed_capsule_icons_share_water_radius_and_show_red_dots_on_reminders_and
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(placement.win_w_pt, placement.win_h_pt));
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
-    panel.ai_quota_snapshot = Some(ai_state);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ai_quota_snapshot: Some(ai_state),
+        ..Default::default()
+    };
 
     let mut full = egui::FullOutput::default();
     for i in 0..3 {
@@ -527,12 +535,14 @@ fn inline_quick_notice_morphs_single_top_capsule_without_detached_popover() {
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = chrono::Local::now();
     let now_unix = now.timestamp();
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_visibility = PawVisibility::Always;
-    settings.paw_reduce_motion = true;
-    settings.paw_capsule_hover_expand = true;
-    settings.paw_treasure_bag_events = true;
+    let mut settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_visibility: PawVisibility::Always,
+        paw_reduce_motion: true,
+        paw_capsule_hover_expand: true,
+        paw_treasure_bag_events: true,
+        ..Default::default()
+    };
     settings.mail_otp.enabled = true;
 
     let placement = resolve_top_paw_canvas(
@@ -564,8 +574,10 @@ fn inline_quick_notice_morphs_single_top_capsule_without_detached_popover() {
     let mut daily = DailyState::default();
     daily.reminders.push(water_reminder.clone());
 
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
 
     let run = |panel: &mut PawPanelState,
                daily: &mut DailyState,
@@ -912,10 +924,12 @@ fn privacy_dots_expand_capsule_width_and_render_orange_and_green_dots() {
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = chrono::Local::now();
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_visibility = PawVisibility::Always;
-    settings.paw_reduce_motion = true;
+    let settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_visibility: PawVisibility::Always,
+        paw_reduce_motion: true,
+        ..Default::default()
+    };
 
     let placement = resolve_top_paw_canvas(
         0.5,
@@ -932,8 +946,10 @@ fn privacy_dots_expand_capsule_width_and_render_orange_and_green_dots() {
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::default();
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
 
     let run = |panel: &mut PawPanelState, daily: &mut DailyState, t: f64| {
         let mut paw_out = PawFrameOutput::default();
@@ -1052,12 +1068,14 @@ fn messenger_arrival_shows_compact_single_line_live_banner_and_opens_on_click() 
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = chrono::Local::now();
     let now_unix = now.timestamp();
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_visibility = PawVisibility::Always;
-    settings.paw_reduce_motion = true;
-    settings.paw_capsule_hover_expand = true;
-    settings.paw_treasure_bag_events = true;
+    let settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_visibility: PawVisibility::Always,
+        paw_reduce_motion: true,
+        paw_capsule_hover_expand: true,
+        paw_treasure_bag_events: true,
+        ..Default::default()
+    };
 
     let placement = resolve_top_paw_canvas(
         0.5,
@@ -1152,11 +1170,13 @@ fn messenger_arrival_shows_compact_single_line_live_banner_and_opens_on_click() 
         remaining_secs: 5.5,
         is_messenger_alert: true,
     };
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
-    panel.reminders_managed = true;
-    panel.bag_is_presenting = true;
-    panel.reminder_dispatch_key = Some("messenger-alert-WeChat-101".into());
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        reminders_managed: true,
+        bag_is_presenting: true,
+        reminder_dispatch_key: Some("messenger-alert-WeChat-101".into()),
+        ..Default::default()
+    };
     panel.sync_active_bubble(Some(&wechat_bubble), false, Some(NotifyCategory::Messenger));
     let stamp1 = Instant::now();
     panel.update_routed_popover(false, Some(stamp1));
@@ -1335,8 +1355,10 @@ fn messenger_arrival_shows_compact_single_line_live_banner_and_opens_on_click() 
     );
 
     // 3. 独立/非托管模式下多条提醒并存时，新到达并同步的 QQ 通知同样展示紧凑横幅，点击「查看」直接发出 OpenMessenger
-    let mut standalone = PawPanelState::default();
-    standalone.top_capsule_morph_t = Some(1.0);
+    let mut standalone = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     daily.reminders.push(PersistedReminder {
         id: "water-due".into(),
         kind: PersistedReminderKind::Water,
@@ -1438,13 +1460,15 @@ fn messenger_arrival_wakes_top_avoid_slim_banner_and_refolds_after_expiry() {
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = chrono::Local::now();
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_visibility = PawVisibility::Always;
     // 关闭 reduce_motion 以验证真实弹簧唤醒路径不会在第 1 帧把到达横幅吞掉
-    settings.paw_reduce_motion = false;
-    settings.paw_top_auto_avoid = true;
-    settings.paw_treasure_bag_events = true;
+    let settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_visibility: PawVisibility::Always,
+        paw_reduce_motion: false,
+        paw_top_auto_avoid: true,
+        paw_treasure_bag_events: true,
+        ..Default::default()
+    };
 
     let placement = resolve_top_paw_canvas(
         0.5,
@@ -1462,8 +1486,10 @@ fn messenger_arrival_wakes_top_avoid_slim_banner_and_refolds_after_expiry() {
     let clip_svc = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::default();
 
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     panel.set_top_avoid_overlap(true);
     panel.reminders_managed = true;
 
@@ -1740,11 +1766,13 @@ fn messenger_live_banner_renders_ignore_and_view_and_emits_ignore_messenger() {
         remaining_secs: 5.5,
         is_messenger_alert: true,
     };
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
-    panel.reminders_managed = true;
-    panel.bag_is_presenting = true;
-    panel.reminder_dispatch_key = Some("messenger-alert-Qq-707".into());
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        reminders_managed: true,
+        bag_is_presenting: true,
+        reminder_dispatch_key: Some("messenger-alert-Qq-707".into()),
+        ..Default::default()
+    };
     panel.sync_active_bubble(Some(&qq_bubble), false, Some(NotifyCategory::Messenger));
 
     let mut t = 0.0_f64;
@@ -1826,8 +1854,10 @@ fn messenger_live_banner_renders_ignore_and_view_and_emits_ignore_messenger() {
         remaining_secs: 5.5,
         is_messenger_alert: true,
     };
-    let mut standalone = PawPanelState::default();
-    standalone.top_capsule_morph_t = Some(1.0);
+    let mut standalone = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     standalone.sync_active_bubble(Some(&wx_bubble), false, Some(NotifyCategory::Messenger));
     let mut wx_full = egui::FullOutput::default();
     for _ in 0..3 {
@@ -1915,8 +1945,10 @@ fn leading_paw_orb_remains_visible_with_multiple_notices_in_capsule_and_notch() 
             paw_treasure_bag_events: true,
             ..Settings::default()
         };
-        let mut panel = PawPanelState::default();
-        panel.top_capsule_morph_t = Some(1.0);
+        let mut panel = PawPanelState {
+            top_capsule_morph_t: Some(1.0),
+            ..Default::default()
+        };
         let mut paw_rect = Rect::NOTHING;
         for i in 0..3 {
             let _ = ctx.run(
@@ -2008,4 +2040,187 @@ fn leading_paw_orb_remains_visible_with_multiple_notices_in_capsule_and_notch() 
         "{shape:?} mode with 2+ notices must still render leftmost clickable/draggable Paw orb at {orb_pt:?} inside {paw_rect:?}"
     );
     }
+}
+
+#[test]
+fn context_suggestion_english_capsule_renders_live_banner_and_emits_translate_action() {
+    use crate::care::notify_queue::NotifyCategory;
+    use crate::config::{PawAnchorMode, PawTab, PawVisibility};
+    use crate::shell::context_actions::ContextAction;
+    use crate::shell::native_stage::{resolve_top_paw_canvas, MonitorWorkArea};
+    use crate::ui::stage_view::{BubbleAction, SpeechBubble};
+
+    let ctx = egui::Context::default();
+    crate::ui::theme::install_fonts_and_theme(&ctx);
+    let now = chrono::Local::now();
+    let settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_visibility: PawVisibility::Always,
+        paw_reduce_motion: true,
+        paw_capsule_hover_expand: true,
+        paw_treasure_bag_events: true,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        ..Default::default()
+    };
+    let mut daily = DailyState::default();
+    let weather = WeatherPairSnapshot::default();
+    let clip_svc = SafeClipboardService::start(false, || {});
+    let placement = resolve_top_paw_canvas(
+        0.5,
+        Some(0),
+        &[MonitorWorkArea {
+            index: 0,
+            work_area: (0, 0, 1920, 1040),
+            scale_factor_x100: 100,
+            primary: true,
+        }],
+    );
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(placement.win_w_pt, placement.win_h_pt));
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        reminders_managed: true,
+        bag_is_presenting: true,
+        reminder_dispatch_key: Some("ctx:translate:001".into()),
+        ..Default::default()
+    };
+
+    let bubble = SpeechBubble {
+        title: "英文 · Hello world".into(),
+        body: "Hello world".into(),
+        action_label: Some("翻译".into()),
+        action: Some(BubbleAction::ContextAction(ContextAction::TranslateText(
+            "Hello world".into(),
+        ))),
+        remaining_secs: 8.0,
+        is_messenger_alert: false,
+    };
+    panel.sync_active_bubble(Some(&bubble), false, Some(NotifyCategory::ContextSuggestion));
+    assert!(
+        panel.synced_bubble_notice.is_some(),
+        "ContextSuggestion bubble must be accepted by sync_active_bubble"
+    );
+
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(ts) => {
+                out.push((ts.galley.text().to_string(), ts.visual_bounding_rect()));
+            }
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_texts(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut run = |panel: &mut PawPanelState,
+                   cursor: Option<Pos2>,
+                   button: Option<(egui::PointerButton, bool)>,
+                   t: f64| {
+        let mut events = Vec::new();
+        if let Some(pos) = cursor {
+            events.push(egui::Event::PointerMoved(pos));
+            if let Some((btn, pressed)) = button {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: btn,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let mut out = PawFrameOutput::default();
+        let full = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(t),
+                ..Default::default()
+            },
+            |ctx| {
+                out = panel.render_top_fixed(
+                    ctx,
+                    TopFixedPawInput {
+                        now,
+                        settings: &settings,
+                        daily: &mut daily,
+                        pomo: Pomodoro::Idle,
+                        sedentary_secs: 0.0,
+                        weather: &weather,
+                        clip_svc: &clip_svc,
+                        recent_otps: &[],
+                        media: None,
+                        lyrics: None,
+                        calendar: None,
+                        unreads: &[],
+                        active_bubble_kind: None,
+                        gesture_owns_click: false,
+                        is_top_fixed_mode: true,
+                        top_presents: true,
+                        placement,
+                        cursor_in_window: cursor,
+                        pointer_pressed: matches!(
+                            button,
+                            Some((egui::PointerButton::Primary, true))
+                        ),
+                        pointer_down: matches!(button, Some((egui::PointerButton::Primary, true))),
+                        dt_anim: 0.05,
+                        life_time: t as f32,
+                    },
+                );
+            },
+        );
+        (full, out)
+    };
+
+    let mut full = egui::FullOutput::default();
+    for step in 0..3 {
+        let (f, _) = run(&mut panel, None, None, 0.05 * (step + 1) as f64);
+        full = f;
+    }
+    assert_eq!(
+        panel.live_notice_key.as_deref(),
+        Some("ctx:translate:001"),
+        "ContextSuggestion must enter Top Island live banner immediately"
+    );
+    let mut texts = Vec::new();
+    for cs in &full.shapes {
+        collect_texts(&cs.shape, &mut texts);
+    }
+    assert!(
+        texts.iter().any(|(s, _)| s.contains("Hello world")),
+        "Top Island context capsule must render English preview, got {texts:?}"
+    );
+    let action_btn_pt = texts
+        .iter()
+        .find(|(s, _)| s == "翻译")
+        .unwrap_or_else(|| panic!("Top Island context capsule must render 翻译 button, got {texts:?}"))
+        .1
+        .center();
+    let _ = run(
+        &mut panel,
+        Some(action_btn_pt),
+        Some((egui::PointerButton::Primary, true)),
+        0.22,
+    );
+    let (_, rel) = run(
+        &mut panel,
+        Some(action_btn_pt),
+        Some((egui::PointerButton::Primary, false)),
+        0.26,
+    );
+    let emitted_translate = rel.commands.iter().any(|cmd| match cmd {
+        StageCommand::ExecuteContextAction(ContextAction::TranslateText(t)) => t == "Hello world",
+        StageCommand::ResolveReminder { action, .. } => matches!(
+            action.as_ref(),
+            StageCommand::ExecuteContextAction(ContextAction::TranslateText(t)) if t == "Hello world"
+        ),
+        _ => false,
+    });
+    assert!(
+        emitted_translate,
+        "clicking 翻译 pill on Top Island context capsule must emit TranslateText command, got {:?}",
+        rel.commands
+    );
 }

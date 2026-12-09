@@ -1,12 +1,12 @@
 //! 后台轮询服务、磁盘快照持久化与设置页异步连通性验证。
 
-use crate::local_jsonl::prune_local_provider_caches;
+use crate::local_jsonl::{prune_local_provider_caches, set_sync_wsl_usage};
 use crate::model::{
     AiAccount, AiAccountSnapshot, AiAccountStatus, AiProvider, AiQuotaConfig, AiQuotaStateSnapshot,
     AiRegion, RelayFlavor,
 };
 use crate::providers::execute_account_fetch;
-use chrono::Utc;
+use chrono::{Local, TimeZone, Utc};
 use pawkit_core::fs_util::{atomic_write, config_dir};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -19,6 +19,18 @@ use std::time::{Duration, Instant};
 pub const AUTO_POLL_SECS: u64 = 180;
 pub const MANUAL_REFRESH_DEBOUNCE_SECS: u64 = 15;
 const CACHE_FILE_NAME: &str = "ai-quota-cache.json";
+const CACHE_TTL_SECS: i64 = 24 * 3600;
+const RATE_LIMIT_BASE_BACKOFF_SECS: u64 = 120;
+const RATE_LIMIT_MAX_BACKOFF_SECS: u64 = 1800;
+
+/// 计算 HTTP 429 指数退避冷却秒数：`[2m, 4m, 8m, 16m, max 30m]`，并遵守上游更大的 `Retry-After`。
+pub(crate) fn compute_rate_limit_backoff_secs(streak: u32, retry_after_secs: u64) -> u64 {
+    let shift = streak.saturating_sub(1).min(4);
+    let exp = RATE_LIMIT_BASE_BACKOFF_SECS
+        .saturating_mul(1u64 << shift)
+        .min(RATE_LIMIT_MAX_BACKOFF_SECS);
+    exp.max(retry_after_secs).min(RATE_LIMIT_MAX_BACKOFF_SECS)
+}
 
 #[derive(Serialize, Deserialize, Default)]
 struct PersistedCacheEntry {
@@ -194,6 +206,7 @@ fn config_poll_signature(
 struct CooldownState {
     until: Instant,
     is_rate_limit: bool,
+    rate_limit_streak: u32,
 }
 
 fn worker_loop(
@@ -238,15 +251,24 @@ fn worker_loop(
                         WorkerCmd::SyncConfig(new_cfg) => {
                             if !cache_primed {
                                 cache_primed = true;
+                                let boot_now = Utc::now().timestamp();
                                 if let Ok(mut guard) = state.lock() {
                                     for acc in &new_cfg.accounts {
                                         if let Some(entry) = disk_cache.entries.get(&acc.id) {
-                                            if entry.fingerprint == acc.cache_fingerprint() {
+                                            let age = boot_now.saturating_sub(entry.snapshot.updated_at_ts);
+                                            if entry.fingerprint == acc.cache_fingerprint()
+                                                && (0..=CACHE_TTL_SECS).contains(&age)
+                                            {
+                                                let hhmm = Local
+                                                    .timestamp_opt(entry.snapshot.updated_at_ts, 0)
+                                                    .single()
+                                                    .map(|dt| dt.format("%H:%M").to_string())
+                                                    .unwrap_or_else(|| "近期".to_owned());
                                                 guard.statuses.insert(
                                                     acc.id.clone(),
                                                     AiAccountStatus::Stale {
                                                         snapshot: entry.snapshot.clone(),
-                                                        reason: "上次记录 · 同步中".into(),
+                                                        reason: format!("上次读取 {hhmm} · 同步中"),
                                                     },
                                                 );
                                             }
@@ -260,10 +282,14 @@ fn worker_loop(
                                 guard.statuses.retain(|k, _| valid_ids.contains(k.as_str()));
                             }
                             let new_sig = config_poll_signature(&new_cfg);
-                            if new_sig != last_sig || new_cfg.enabled != cfg.enabled {
+                            if new_sig != last_sig
+                                || new_cfg.enabled != cfg.enabled
+                                || new_cfg.sync_wsl_usage != cfg.sync_wsl_usage
+                            {
                                 last_sig = new_sig;
                                 force_refresh = true;
                             }
+                            set_sync_wsl_usage(new_cfg.sync_wsl_usage);
                             cfg = new_cfg;
                             prune_local_provider_caches(&cfg);
                         }
@@ -326,29 +352,41 @@ fn worker_loop(
                 acc.secret_slot.clone(),
                 acc.site_url.clone(),
             );
+            let prev_streak = cooldowns
+                .get(&cd_key)
+                .map(|c| c.rate_limit_streak)
+                .unwrap_or(0);
             if let Some(&cd) = cooldowns.get(&cd_key) {
                 if now_inst < cd.until {
                     continue;
                 }
-                cooldowns.remove(&cd_key);
             }
 
             let fetch_res = execute_account_fetch(acc, None, now_ts, None);
             if let Ok(mut guard) = state.lock() {
                 match fetch_res {
                     Ok(snap) => {
+                        cooldowns.remove(&cd_key);
                         guard
                             .statuses
                             .insert(acc.id.clone(), AiAccountStatus::Live(snap));
                         guard.last_refresh_ts = Some(now_ts);
                     }
                     Err(err) => {
-                        if err.cooldown_secs > 0 {
+                        let is_rl = err.status_code == Some(429);
+                        if is_rl || err.cooldown_secs > 0 {
+                            let (secs, next_streak) = if is_rl {
+                                let streak = prev_streak.saturating_add(1);
+                                (compute_rate_limit_backoff_secs(streak, err.cooldown_secs), streak)
+                            } else {
+                                (err.cooldown_secs, 0)
+                            };
                             cooldowns.insert(
                                 cd_key,
                                 CooldownState {
-                                    until: Instant::now() + Duration::from_secs(err.cooldown_secs),
-                                    is_rate_limit: err.status_code == Some(429),
+                                    until: Instant::now() + Duration::from_secs(secs),
+                                    is_rate_limit: is_rl,
+                                    rate_limit_streak: next_streak,
                                 },
                             );
                         }

@@ -42,7 +42,7 @@ impl EdgePeekSurface {
         };
         let mut mask = sprite.mask.clone();
         if dock == EdgeDock::Right {
-            for row in mask.bits.chunks_exact_mut(2) {
+            for row in mask.bits.as_chunks_mut::<2>().0 {
                 let left = row[0];
                 row[0] = row[1].reverse_bits();
                 row[1] = left.reverse_bits();

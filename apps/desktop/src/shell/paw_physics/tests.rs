@@ -1000,3 +1000,79 @@ fn secondary_monitor_slingshot_docks_directly_into_taskbar_bands() {
         other => panic!("expected Settled to secondary Taskbar left alt band, got {other:?}"),
     }
 }
+
+#[test]
+fn horizontal_center_snap_engages_at_8pt_releases_at_18pt_and_settles_exact_center() {
+    let mid = 960.0_f32;
+    // Far from center -> inactive
+    let (x0, s0, p0, _) = step_horizontal_center_snap(900.0, mid, false);
+    assert_eq!(x0, 900.0);
+    assert!(!s0);
+    assert_eq!(p0, 0.0);
+
+    // Approaching within 24pt (12pt away) -> active, not snapped yet
+    let (x1, s1, p1, dx1) = step_horizontal_center_snap(948.0, mid, false);
+    assert_eq!(x1, 948.0);
+    assert!(!s1);
+    assert!((p1 - 0.5).abs() < 1e-4);
+    assert!((dx1 - 12.0).abs() < 1e-4);
+
+    // Within 8pt -> engages exact center snap
+    let (x2, s2, p2, dx2) = step_horizontal_center_snap(953.0, mid, false);
+    assert_eq!(x2, mid);
+    assert!(s2);
+    assert_eq!(p2, 1.0);
+    assert_eq!(dx2, 0.0);
+
+    // Hysteresis: still snapped at 16pt away while previously snapped
+    let (x3, s3, _, _) = step_horizontal_center_snap(976.0, mid, true);
+    assert_eq!(x3, mid);
+    assert!(s3);
+
+    // Beyond 18pt -> releases snap
+    let (x4, s4, _, _) = step_horizontal_center_snap(980.0, mid, true);
+    assert_eq!(x4, 980.0);
+    assert!(!s4);
+
+    // Full gesture drag along top edge settles to exact 0.5
+    let mon = MonitorWorkArea {
+        index: 0,
+        work_area: (0, 0, 1920, 1040),
+        scale_factor_x100: 100,
+        primary: true,
+    };
+    let t0 = Instant::now();
+    let mut gs = PawGestureState::default();
+    gs.begin_press((800, 18), (800, 18), PawAnchorMode::TopFixed, mon, t0);
+    let _ = gs.tick(
+        t0 + std::time::Duration::from_millis(20),
+        0.016,
+        Some((954, 18)),
+        true,
+        false,
+        &[mon],
+        None,
+        false,
+    );
+    let fb = gs
+        .center_snap_feedback(t0 + std::time::Duration::from_millis(30))
+        .expect("center snap feedback should be active");
+    assert!(fb.active && fb.snapped);
+    let outcome = gs.tick(
+        t0 + std::time::Duration::from_millis(40),
+        0.016,
+        Some((954, 18)),
+        false,
+        false,
+        &[mon],
+        None,
+        false,
+    );
+    match outcome {
+        GestureOutcome::Settled { mode, top_x, .. } => {
+            assert_eq!(mode, PawAnchorMode::TopFixed);
+            assert!((top_x - 0.5).abs() < 1e-5, "expected exact 0.5 center, got {top_x}");
+        }
+        other => panic!("expected Settled at top center, got {other:?}"),
+    }
+}

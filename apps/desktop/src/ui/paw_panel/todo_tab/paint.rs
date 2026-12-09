@@ -340,10 +340,37 @@ pub(super) fn paint_task_name(
         (g, ink, bg)
     });
 
-    let tag_galley = item.is_repeating().then(|| {
+    let tag_text = if item.is_repeating() {
+        Some(item.schedule_label())
+    } else {
+        let short_date = item.due_date.as_deref().and_then(|d| {
+            let trimmed = d.trim();
+            if trimmed.len() == 10 && trimmed.as_bytes()[4] == b'-' {
+                Some(&trimmed[5..])
+            } else if !trimmed.is_empty() {
+                Some(trimmed)
+            } else {
+                None
+            }
+        });
+        let src_tag = item.created_by.as_deref().map(|src| {
+            if src.contains("MCP") || src.contains("Codex") {
+                "AI"
+            } else {
+                "外部"
+            }
+        });
+        match (short_date, src_tag) {
+            (Some(d), Some(s_tag)) => Some(format!("{d}·{s_tag}")),
+            (Some(d), None) => Some(d.to_owned()),
+            (None, Some(s_tag)) => Some(s_tag.to_owned()),
+            (None, None) => None,
+        }
+    };
+    let tag_galley = tag_text.map(|label| {
         let tag_ink = mix_rgb(theme.accent, theme.muted, ct * 0.75);
         let g = ui.painter().layout_no_wrap(
-            item.schedule_label(),
+            label,
             tfont_w(Surface::Panel, TypeRole::Caption, Weight::Regular, s),
             tag_ink,
         );

@@ -121,9 +121,11 @@ fn settings_navigation_and_search_fit_both_window_sizes() {
     let ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&ctx);
 
-    let mut settings = Settings::default();
-    settings.stage_scale = 1.0;
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
+    let mut settings = Settings {
+        stage_scale: 1.0,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        ..Settings::default()
+    };
     let mut daily = DailyState::load("2026-11-19");
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});

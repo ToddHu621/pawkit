@@ -24,6 +24,8 @@ try {
     if (-not $SkipBuild) {
         cargo build --locked --release --bin pawkit --target x86_64-pc-windows-msvc
         if ($LASTEXITCODE -ne 0) { throw 'Release 构建失败' }
+        cargo build --locked --release -p pawkit-ctl --bin pawkit-ctl --target x86_64-pc-windows-msvc
+        if ($LASTEXITCODE -ne 0) { throw 'pawkit-ctl Release 构建失败' }
     }
 
     if (-not $Executable) {
@@ -173,6 +175,10 @@ try {
     try {
         New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
         Copy-Item -LiteralPath $binary.FullName -Destination (Join-Path $stagingDir 'pawkit.exe') -Force
+        $ctlBinary = Join-Path $binary.Directory.FullName 'pawkit-ctl.exe'
+        if (Test-Path -LiteralPath $ctlBinary -PathType Leaf) {
+            Copy-Item -LiteralPath $ctlBinary -Destination (Join-Path $stagingDir 'pawkit-ctl.exe') -Force
+        }
         Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination (Join-Path $stagingDir 'LICENSE') -Force
         $thirdPartyNotices = Join-Path $projectRoot 'THIRD_PARTY_NOTICES.md'
         if (Test-Path -LiteralPath $thirdPartyNotices) {
@@ -320,7 +326,21 @@ try {
 
     if ($NsisCompiler -and (Test-Path -LiteralPath $NsisCompiler)) {
         $setup = Join-Path $outputDirectory "Pawkit-Setup-v$version-x64.exe"
-        & $NsisCompiler /V2 /WX "/DAPP_VERSION=$version" "/DPROJECT_DIR=$projectRoot" "/DSOURCE_EXE=$($binary.FullName)" "/DASSETS_SRC_DIR=$assetsSrcFull" "/DPETPACKS_SRC_DIR=$stagePetPacks" "/DOUTPUT_FILE=$setup" (Join-Path $installerScripts 'setup.nsi')
+        $ctlSourcePath = Join-Path $binary.Directory.FullName 'pawkit-ctl.exe'
+        $nsisArgs = @(
+            '/V2', '/WX',
+            "/DAPP_VERSION=$version",
+            "/DPROJECT_DIR=$projectRoot",
+            "/DSOURCE_EXE=$($binary.FullName)",
+            "/DASSETS_SRC_DIR=$assetsSrcFull",
+            "/DPETPACKS_SRC_DIR=$stagePetPacks",
+            "/DOUTPUT_FILE=$setup"
+        )
+        if (Test-Path -LiteralPath $ctlSourcePath -PathType Leaf) {
+            $nsisArgs += "/DSOURCE_CTL_EXE=$ctlSourcePath"
+        }
+        $nsisArgs += (Join-Path $installerScripts 'setup.nsi')
+        & $NsisCompiler @nsisArgs
         if ($LASTEXITCODE -ne 0) { throw 'NSIS 安装包构建失败' }
         $artifacts += $setup
         Write-Output "已生成图形安装包：$setup"

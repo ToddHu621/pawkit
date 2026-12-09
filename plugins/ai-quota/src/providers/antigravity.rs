@@ -310,7 +310,7 @@ pub(super) mod win_job {
             if ok == 0 {
                 return None;
             }
-            let proc_handle = child.as_raw_handle() as *mut c_void;
+            let proc_handle = child.as_raw_handle();
             let assigned = unsafe { AssignProcessToJobObject(job.0, proc_handle) };
             if assigned == 0 {
                 return None;
@@ -381,12 +381,14 @@ pub(super) fn is_interactive_oauth_prompt(bytes: &[u8]) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+pub(crate) type CliOutput = (Option<i32>, Vec<u8>, Vec<u8>);
+
 pub(crate) fn run_cli_with_timeout(
     exe: &Path,
     args: &[&str],
     timeout: Duration,
     cancel: Option<&AtomicBool>,
-) -> Result<(Option<i32>, Vec<u8>, Vec<u8>), FetchError> {
+) -> Result<CliOutput, FetchError> {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err(FetchError::msg("操作已取消", 0));
     }

@@ -9,7 +9,7 @@ use pawkit_core::fs_util::{atomic_write, config_dir};
 use pawkit_core::{PluginCategory, PluginMeta, PluginOrigin};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod picture;
@@ -41,6 +41,21 @@ pub fn plugin_meta() -> PluginMeta {
             "安全".into(),
         ],
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipSnippet {
+    pub id: String,
+    pub title: String,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteOutcome {
+    Pasted,
+    CopiedOnly,
+    ElevatedTargetBlocked,
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +186,26 @@ pub fn is_excluded_source_app(exe_name: &str) -> bool {
     )
 }
 
+/// 检查来源进程是否命中内置密码管理器或用户自定义忽略名单（大小写不敏感，可省略 `.exe`）。
+pub fn is_excluded_source_app_with_custom(exe_name: &str, custom: &[String]) -> bool {
+    let norm = exe_name.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    if is_excluded_source_app(&norm) {
+        return true;
+    }
+    let stem = norm.strip_suffix(".exe").unwrap_or(&norm);
+    custom.iter().any(|item| {
+        let c = item.trim().to_ascii_lowercase();
+        if c.is_empty() {
+            return false;
+        }
+        let c_stem = c.strip_suffix(".exe").unwrap_or(&c);
+        c == norm || c_stem == stem
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct ClipboardHistory {
     pub items: Vec<ClipEntry>,
@@ -237,14 +272,13 @@ impl ClipboardHistory {
         let img = picture.meta;
         let Some(folder) = self.image_folder() else { return false };
         let newly_stored = !self.items.iter().any(|entry| entry.image.is_some_and(|old| old.id == img.id));
-        if newly_stored {
-            if std::fs::create_dir_all(&folder).is_err()
+        if newly_stored
+            && (std::fs::create_dir_all(&folder).is_err()
                 || atomic_write(&img.file(&folder, false), &picture.png).is_err()
-                || atomic_write(&img.file(&folder, true), &picture.thumbnail).is_err()
-            {
-                remove_image_files(&folder, img);
-                return false;
-            }
+                || atomic_write(&img.file(&folder, true), &picture.thumbnail).is_err())
+        {
+            remove_image_files(&folder, img);
+            return false;
         }
         let added = self.insert(ClipEntry {
             text: String::new(), at: at.format("%H:%M").to_string(), source_app: source.into(),
@@ -309,6 +343,25 @@ impl ClipboardHistory {
         }
     }
 
+    /// 按保留天数清理过期的非置顶历史（`retention_days == 0` 表示仅退出时清空，运行期不自动删除）。
+    pub fn prune_expired(&mut self, retention_days: u16, now_unix: i64) -> bool {
+        if retention_days == 0 {
+            return false;
+        }
+        let cutoff = now_unix.saturating_sub(i64::from(retention_days) * 86_400);
+        let has_expired = self
+            .items
+            .iter()
+            .any(|entry| !entry.pinned && entry.copied_at.is_some_and(|ts| ts < cutoff));
+        if !has_expired {
+            return false;
+        }
+        let previous = self.items.clone();
+        self.items
+            .retain(|entry| entry.pinned || entry.copied_at.is_none_or(|ts| ts >= cutoff));
+        self.commit(previous)
+    }
+
     fn image_folder(&self) -> Option<PathBuf> {
         Some(self.path.as_ref()?.with_file_name("clipboard-images"))
     }
@@ -355,6 +408,8 @@ pub fn preview_single_line(text: &str, max_chars: usize) -> String {
 pub struct SafeClipboardService {
     pub history: Arc<Mutex<ClipboardHistory>>,
     pub enabled: Arc<AtomicBool>,
+    pub ignored_apps: Arc<Mutex<Vec<String>>>,
+    pub retention_days: Arc<AtomicU16>,
     #[cfg(windows)]
     _stop: Arc<win::StopHandle>,
 }
@@ -363,22 +418,27 @@ impl SafeClipboardService {
     pub fn start(enabled: bool, on_change: impl Fn() + Send + 'static) -> Self {
         let history = Arc::new(Mutex::new(ClipboardHistory::load()));
         let enabled_flag = Arc::new(AtomicBool::new(enabled));
+        let ignored_apps = Arc::new(Mutex::new(Vec::<String>::new()));
+        let retention_days = Arc::new(AtomicU16::new(30));
         #[cfg(windows)]
         let stop = {
             let stop = Arc::new(win::StopHandle::default());
             let stop_bg = stop.signal.clone();
             let hist_bg = history.clone();
             let en_bg = enabled_flag.clone();
+            let ign_bg = ignored_apps.clone();
             let _ = std::thread::Builder::new()
                 .name("pawkit-safe-clipboard".into())
                 .spawn(move || {
-                    let _ = win::run_listener(hist_bg, en_bg, Box::new(on_change), &stop_bg);
+                    let _ = win::run_listener(hist_bg, en_bg, ign_bg, Box::new(on_change), &stop_bg);
                 });
             stop
         };
         Self {
             history,
             enabled: enabled_flag,
+            ignored_apps,
+            retention_days,
             #[cfg(windows)]
             _stop: stop,
         }
@@ -386,6 +446,21 @@ impl SafeClipboardService {
 
     pub fn set_enabled(&self, on: bool) {
         self.enabled.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_policy(&self, ignored: &[String], retention_days: u16) {
+        *self.ignored_apps.lock().unwrap_or_else(|e| e.into_inner()) = ignored.to_vec();
+        self.retention_days.store(retention_days, Ordering::Relaxed);
+        if retention_days > 0 {
+            let now = chrono::Local::now().timestamp();
+            let _ = self.lock().prune_expired(retention_days, now);
+        }
+    }
+
+    pub fn flush_on_exit(&self) {
+        if self.retention_days.load(Ordering::Relaxed) == 0 {
+            self.lock().clear_recent();
+        }
     }
 
     pub fn lock(&self) -> std::sync::MutexGuard<'_, ClipboardHistory> {
@@ -493,15 +568,121 @@ pub fn copy_from_history(text: &str) -> bool {
     }
 }
 
+/// 检查目标窗口所属进程是否以高于当前进程的完整性级别运行（例如管理员权限窗口），
+/// Windows UIPI 会静默拦截发往提权窗口的 `SendInput`，提前识别即可给出明确提示。
+pub fn target_has_higher_integrity(target_hwnd_raw: isize) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, HWND};
+        use windows::Win32::Security::{
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+            TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        };
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
+
+        unsafe fn integrity_level(proc_h: HANDLE) -> (Option<u32>, bool) {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(proc_h, TOKEN_QUERY, &mut token).is_err() {
+                return (None, GetLastError() == ERROR_ACCESS_DENIED);
+            }
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+            if needed == 0 || needed > 4096 {
+                let _ = CloseHandle(token);
+                return (None, false);
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(buf.as_mut_ptr() as *mut _),
+                needed,
+                &mut needed,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            if !ok {
+                return (None, false);
+            }
+            let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+            let sid = label.Label.Sid;
+            if sid.0.is_null() {
+                return (None, false);
+            }
+            let count_ptr = GetSidSubAuthorityCount(sid);
+            if count_ptr.is_null() || *count_ptr == 0 {
+                return (None, false);
+            }
+            let rid_ptr = GetSidSubAuthority(sid, (*count_ptr as u32) - 1);
+            if rid_ptr.is_null() {
+                return (None, false);
+            }
+            (Some(*rid_ptr), false)
+        }
+
+        if target_hwnd_raw == 0 {
+            return false;
+        }
+        let target = HWND(target_hwnd_raw as *mut _);
+        if !IsWindow(target).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return false;
+        }
+        let (own_lvl, _) = integrity_level(GetCurrentProcess());
+        let proc_h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(_) => return GetLastError() == ERROR_ACCESS_DENIED,
+        };
+        let (tgt_lvl, denied) = integrity_level(proc_h);
+        let _ = CloseHandle(proc_h);
+        match (own_lvl, tgt_lvl) {
+            (Some(own), Some(tgt)) => tgt > own,
+            (_, None) => denied,
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_hwnd_raw;
+        false
+    }
+}
+
+/// 复制历史条目并尝试贴回上个外部前景窗口，区分「已贴回 / 仅复制 / 目标窗口提权受 UIPI 阻断 / 失败」。
+pub fn paste_back_to_window_checked(target_hwnd_raw: isize, text: &str) -> PasteOutcome {
+    if !copy_from_history(text) {
+        return PasteOutcome::Failed;
+    }
+    if target_hwnd_raw == 0 {
+        return PasteOutcome::CopiedOnly;
+    }
+    if target_has_higher_integrity(target_hwnd_raw) {
+        return PasteOutcome::ElevatedTargetBlocked;
+    }
+    if paste_current_clipboard_to_window(target_hwnd_raw) {
+        PasteOutcome::Pasted
+    } else {
+        PasteOutcome::CopiedOnly
+    }
+}
+
 /// 复制历史条目并把焦点交还给上个外部前景窗口后触发 `Ctrl+V` 贴回。
 pub fn paste_back_to_window(target_hwnd_raw: isize, text: &str) -> bool {
-    copy_from_history(text) && paste_current_clipboard_to_window(target_hwnd_raw)
+    paste_back_to_window_checked(target_hwnd_raw, text) == PasteOutcome::Pasted
 }
 
 fn paste_current_clipboard_to_window(target_hwnd_raw: isize) -> bool {
     #[cfg(windows)]
     {
-        if target_hwnd_raw == 0 {
+        if target_hwnd_raw == 0 || target_has_higher_integrity(target_hwnd_raw) {
             return false;
         }
         std::thread::Builder::new()
@@ -511,8 +692,9 @@ fn paste_current_clipboard_to_window(target_hwnd_raw: isize) -> bool {
                     use windows::Win32::Foundation::HWND;
                     use windows::Win32::System::Threading::GetCurrentProcessId;
                     use windows::Win32::UI::Input::KeyboardAndMouse::{
-                        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-                        VIRTUAL_KEY, VK_CONTROL, VK_V,
+                        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+                        KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+                        VK_SHIFT, VK_V,
                     };
                     use windows::Win32::UI::WindowsAndMessaging::{
                         GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
@@ -527,6 +709,17 @@ fn paste_current_clipboard_to_window(target_hwnd_raw: isize) -> bool {
                     GetWindowThreadProcessId(target, Some(&mut pid));
                     if pid == 0 || pid == GetCurrentProcessId() {
                         return;
+                    }
+                    // 等待用户松开 Shift/Ctrl/Alt/Win 修饰键（最多 240ms），避免 Ctrl+V 变成其它组合快捷键
+                    let mod_keys = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
+                    for _ in 0..16 {
+                        let any_mod = mod_keys
+                            .iter()
+                            .any(|vk| (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0);
+                        if !any_mod {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(15));
                     }
                     if IsIconic(target).as_bool() {
                         let _ = ShowWindow(target, SW_RESTORE);
@@ -558,7 +751,12 @@ fn paste_current_clipboard_to_window(target_hwnd_raw: isize) -> bool {
                         key_ev(VK_V, true),
                         key_ev(VK_CONTROL, true),
                     ];
-                    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                    let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                    // 若中途仅发送了部分按键事件，兜底发送抬起事件，绝不让目标窗口卡住 Ctrl 键
+                    if sent > 0 && sent < inputs.len() as u32 {
+                        let release = [key_ev(VK_V, true), key_ev(VK_CONTROL, true)];
+                        let _ = SendInput(&release, std::mem::size_of::<INPUT>() as i32);
+                    }
                 }
             })
             .is_ok()
@@ -667,6 +865,7 @@ mod win {
     struct ListenerState {
         history: Arc<Mutex<ClipboardHistory>>,
         enabled: Arc<AtomicBool>,
+        ignored_apps: Arc<Mutex<Vec<String>>>,
         on_change: Box<dyn Fn() + Send>,
     }
 
@@ -717,7 +916,10 @@ mod win {
         Some(data)
     }
 
-    unsafe fn read_safe_clipboard(hwnd: HWND) -> Option<(CapturedClipboard, String)> {
+    unsafe fn read_safe_clipboard(
+        hwnd: HWND,
+        custom_ignored: &[String],
+    ) -> Option<(CapturedClipboard, String)> {
         let mut opened = false;
         for _ in 0..5 {
             if OpenClipboard(hwnd).is_ok() {
@@ -736,12 +938,14 @@ mod win {
             }
             let foreground = window_exe_name(GetForegroundWindow());
             let owner = window_exe_name(GetClipboardOwner().unwrap_or_default());
-            if super::is_excluded_source_app(&foreground) || super::is_excluded_source_app(&owner) {
+            if super::is_excluded_source_app_with_custom(&foreground, custom_ignored)
+                || super::is_excluded_source_app_with_custom(&owner, custom_ignored)
+            {
                 return None;
             }
             let source = if owner.is_empty() { foreground } else { owner };
             if let Some(bytes) = read_bytes(CF_UNICODETEXT.0 as u32, MAX_CHARS * 4 + 2) {
-                let unicode: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                let unicode: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair))
                     .take_while(|&ch| ch != 0).collect();
                 let text = String::from_utf16_lossy(&unicode);
                 if !text.trim().is_empty() { return Some((CapturedClipboard::Text(text), source)); }
@@ -799,7 +1003,12 @@ mod win {
             STATE.with(|st| {
                 if let Some(s) = st.borrow().as_ref() {
                     if s.enabled.load(Ordering::Relaxed) {
-                        let Some((value, source)) = read_safe_clipboard(hwnd) else { return };
+                        let custom = s
+                            .ignored_apps
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let Some((value, source)) = read_safe_clipboard(hwnd, &custom) else { return };
                         let now = Local::now();
                         let changed = match value {
                             CapturedClipboard::Text(text) => s.history.lock().map(|mut history| {
@@ -829,6 +1038,7 @@ mod win {
     pub fn run_listener(
         history: Arc<Mutex<ClipboardHistory>>,
         enabled: Arc<AtomicBool>,
+        ignored_apps: Arc<Mutex<Vec<String>>>,
         on_change: Box<dyn Fn() + Send>,
         stop: &StopSignal,
     ) -> windows::core::Result<()> {
@@ -864,6 +1074,7 @@ mod win {
                 *s.borrow_mut() = Some(ListenerState {
                     history,
                     enabled,
+                    ignored_apps,
                     on_change,
                 })
             });
@@ -987,6 +1198,43 @@ mod tests {
         let mut h = ClipboardHistory::default();
         assert!(h.push_with_source("hello", "12:00", "Code.exe"));
         assert_eq!(h.items[0].source_app, "Code.exe");
+
+        let custom = vec!["mstsc.exe".to_string(), "TeamViewer".to_string()];
+        assert!(is_excluded_source_app_with_custom("MSTSC.EXE", &custom));
+        assert!(is_excluded_source_app_with_custom("TeamViewer.exe", &custom));
+        assert!(!is_excluded_source_app_with_custom("notepad.exe", &custom));
+
+        let now = 1_800_000_000i64;
+        h.items = vec![
+            ClipEntry {
+                text: "recent".into(),
+                at: "10:00".into(),
+                pinned: false,
+                source_app: String::new(),
+                image: None,
+                copied_at: Some(now - 3600),
+            },
+            ClipEntry {
+                text: "old-unpinned".into(),
+                at: "10:00".into(),
+                pinned: false,
+                source_app: String::new(),
+                image: None,
+                copied_at: Some(now - 10 * 86_400),
+            },
+            ClipEntry {
+                text: "old-pinned".into(),
+                at: "10:00".into(),
+                pinned: true,
+                source_app: String::new(),
+                image: None,
+                copied_at: Some(now - 40 * 86_400),
+            },
+        ];
+        assert!(h.prune_expired(7, now));
+        assert_eq!(h.items.len(), 2);
+        assert!(h.items.iter().any(|e| e.text == "recent"));
+        assert!(h.items.iter().any(|e| e.text == "old-pinned"));
     }
 
     #[test]

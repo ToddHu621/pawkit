@@ -185,6 +185,7 @@ pub(crate) fn paint_chair_glyph(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_rotated_box(
     painter: &egui::Painter,
     pivot: Pos2,
@@ -303,7 +304,11 @@ fn paint_sphere_body_rotated(
         );
     }
 
-    // 3. 顶点级平滑 3D 球面网格（48 段圆周直达 r + 克制方向明暗 + 单圈精致同色轮廓，小尺寸清晰利落零白边）
+    // 3. 顶点级平滑 3D 球面网格（64 段半相位圆周 + 1.1px 物理像素级透明羽化裙边，彻底消除 12/6 点尖刺与锯齿）
+    let px = 1.0 / painter.ctx().pixels_per_point().max(0.5);
+    let half_aa = (0.55 * px).min(r * 0.25);
+    let r_core = (r - half_aa).max(1.0);
+    let r_outer = r + half_aa;
     let light_anchor = c + Vec2::new(-0.26 * r, -0.30 * r);
     let shade_vertex = |pos: Pos2, radial_col: Color32| -> Color32 {
         let t_dir = (((pos.x - c.x) / r + (pos.y - c.y) / r) * 0.5).clamp(-1.0, 1.0);
@@ -318,27 +323,34 @@ fn paint_sphere_body_rotated(
         premul_rgba(tinted, alpha)
     };
     {
-        let n_seg = 48usize;
-        let rings: [(f32, f32, Color32); 6] = [
-            (r * 0.20, 0.80, mix_rgb(crown_col, base_shaded, 0.50)),
-            (r * 0.40, 0.60, base_shaded),
+        let n_seg = 64usize;
+        let rings: [(f32, f32, Color32, bool); 7] = [
+            (r_core * 0.20, 0.80, mix_rgb(crown_col, base_shaded, 0.50), true),
+            (r_core * 0.40, 0.60, base_shaded, true),
             (
-                r * 0.60,
+                r_core * 0.60,
                 0.40,
                 mix_rgb(base_shaded, mid_col, (0.60 - 0.40) / (0.78 - 0.40)),
+                true,
             ),
-            (r * 0.78, 0.22, mid_col),
-            (r * 0.89, 0.11, mix_rgb(mid_col, edge_col, 0.50)),
-            (r, 0.00, edge_col),
+            (r_core * 0.78, 0.22, mid_col, true),
+            (r_core * 0.89, 0.11, mix_rgb(mid_col, edge_col, 0.50), true),
+            (r_core, 0.00, edge_col, true),
+            (r_outer, 0.00, edge_col, false),
         ];
         let mut mesh = egui::Mesh::default();
         mesh.colored_vertex(light_anchor, shade_vertex(light_anchor, crown_col));
-        for &(ring_r, anchor_pull, col) in &rings {
+        for &(ring_r, anchor_pull, col, opaque) in &rings {
             let rc = c + (light_anchor - c) * anchor_pull;
             for i in 0..n_seg {
-                let ang = (i as f32 / n_seg as f32) * std::f32::consts::TAU;
+                let ang = ((i as f32 + 0.5) / n_seg as f32) * std::f32::consts::TAU;
                 let pos = rc + Vec2::angled(ang) * ring_r;
-                mesh.colored_vertex(pos, shade_vertex(pos, col));
+                let vcol = if opaque {
+                    shade_vertex(pos, col)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                mesh.colored_vertex(pos, vcol);
             }
         }
         let ns = n_seg as u32;
@@ -367,19 +379,21 @@ fn paint_sphere_body_rotated(
         } else {
             mix_rgb(deep, Color32::from_rgb(36, 32, 28), 0.28)
         };
+        // epaint circle_stroke 默认采用 StrokeKind::Outside，向内微收 0.44px 使柔和轮廓贴合球缘不外溢毛边
+        let r_rim = (r - (0.44 * px).min(0.45)).max(1.0);
         painter.circle_stroke(
             c,
-            r,
+            r_rim,
             Stroke::new(
-                (0.85 * s).clamp(0.70, 1.05),
-                premul_rgba(rim_col, if cream { 0.72 } else { 0.62 } * alpha),
+                (0.74 * s).clamp(0.65, 0.92),
+                premul_rgba(rim_col, if cream { 0.34 } else { 0.30 } * alpha),
             ),
         );
     }
 
     // 4. 左上克制半透明边缘微光弧（线性预乘纯白，中段峰值 0.20 并向两端平滑淡出）
     {
-        let glint_r = (r - 0.95 * s).max(1.0);
+        let glint_r = (r - (1.15 * s).max(0.85 * px)).max(1.0);
         let glint_w = (0.65 * s).clamp(0.55, 0.85);
         let segs = 16usize;
         let a_start = std::f32::consts::PI * 1.02;
@@ -654,8 +668,8 @@ pub fn paint_treasure_bag_cushion_rotated(
             );
         }
         PawBagIcon::Care => {
-            painter.circle_filled(c + rot(-1.8 * s, -1.0 * s), (2.2 * s).max(1.2), white);
-            painter.circle_filled(c + rot(1.8 * s, -1.0 * s), (2.2 * s).max(1.2), white);
+            painter.circle_filled(c + rot(-1.8 * s, -s), (2.2 * s).max(1.2), white);
+            painter.circle_filled(c + rot(1.8 * s, -s), (2.2 * s).max(1.2), white);
             let tri = vec![
                 c + rot(-3.9 * s, -0.2 * s),
                 c + rot(3.9 * s, -0.2 * s),

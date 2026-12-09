@@ -2,9 +2,11 @@
 
 use super::tab_helpers::fit_single_line_galley;
 use super::*;
-use crate::assist::bluetooth::{BatterySource, BtDevice, BtDeviceKind};
-use crate::ui::island_paint::{page_domain_colors, paint_wireless_device_glyph};
-use crate::ui::theme::{tfont, tfont_w, Surface, TypeRole};
+use crate::assist::bluetooth::{BatterySource, BtDevice, BtDeviceKind, TwsBattery};
+use crate::ui::island_paint::{
+    page_domain_colors, paint_earbud_case_glyph, paint_wireless_device_glyph,
+};
+use crate::ui::theme::{linear_premul, tfont, tfont_w, Surface, TypeRole};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 /// 按无线设备电量区间解析高对比语义色（2.4G 接收器与未知电量使用柔和连接蓝）。
@@ -13,27 +15,40 @@ pub(crate) fn wireless_battery_color(
     is_receiver_24g: bool,
     skin: &DesktopSkinPalette,
 ) -> Color32 {
-    if is_receiver_24g || pct.is_none() {
+    wireless_battery_color_with_thresholds(pct, is_receiver_24g, 20, 10, skin)
+}
+
+/// 支持用户自定义低电/严重低电双阈值的电量语义色。
+pub(crate) fn wireless_battery_color_with_thresholds(
+    pct: Option<u8>,
+    is_receiver_24g: bool,
+    warn_pct: u8,
+    critical_pct: u8,
+    skin: &DesktopSkinPalette,
+) -> Color32 {
+    if pct.is_none() || (is_receiver_24g && pct.is_none()) {
         return if skin.is_dark {
             Color32::from_rgb(56, 189, 248) // #38BDF8
         } else {
             Color32::from_rgb(37, 99, 235) // #2563EB
         };
     }
+    let warn = warn_pct.clamp(10, 60);
+    let crit = critical_pct.clamp(5, warn);
     let p = pct.unwrap_or(0);
-    if p >= 50 {
+    if p >= 50.max(warn) {
         if skin.is_dark {
             Color32::from_rgb(34, 197, 94) // #22C55E
         } else {
             Color32::from_rgb(22, 163, 74) // #16A34A
         }
-    } else if p >= 20 {
+    } else if p >= warn {
         if skin.is_dark {
             Color32::from_rgb(217, 155, 38) // #D99B26
         } else {
             Color32::from_rgb(184, 125, 20) // #B87D14
         }
-    } else if p >= 10 {
+    } else if p >= crit {
         if skin.is_dark {
             Color32::from_rgb(249, 115, 22) // #F97316
         } else {
@@ -75,15 +90,22 @@ pub(crate) fn paint_battery_ring(
 
     let a0 = -FRAC_PI_2;
     let a1 = a0 + TAU * frac;
-    // 仅在未填充弧段绘制底轨，杜绝底轨抗锯齿边缘从彩环外缘透出
-    let rem_steps = (((1.0 - frac) * 64.0).ceil() as usize).max(6);
-    let rem_pts: Vec<Pos2> = (0..=rem_steps)
-        .map(|i| {
-            let a = a1 + (a0 + TAU - a1) * (i as f32 / rem_steps as f32);
-            Pos2::new(center.x + r * a.cos(), center.y + r * a.sin())
-        })
-        .collect();
-    painter.add(egui::Shape::line(rem_pts, Stroke::new(sw, track_col)));
+    let px = 1.0 / painter.ctx().pixels_per_point().max(0.5);
+    let rem_sweep = (a0 + TAU - a1).max(0.0);
+    let track_inset = ((0.55 * px) / r).min(rem_sweep * 0.25);
+    // 仅在未填充弧段绘制底轨并微收端点，杜绝底轨抗锯齿边缘从彩环外缘及端点透出
+    if rem_sweep > track_inset * 2.0 + 0.01 {
+        let t0 = a1 + track_inset;
+        let t1 = a0 + TAU - track_inset;
+        let rem_steps = (((1.0 - frac) * 64.0).ceil() as usize).max(6);
+        let rem_pts: Vec<Pos2> = (0..=rem_steps)
+            .map(|i| {
+                let a = t0 + (t1 - t0) * (i as f32 / rem_steps as f32);
+                Pos2::new(center.x + r * a.cos(), center.y + r * a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::line(rem_pts, Stroke::new(sw, track_col)));
+    }
 
     let steps = ((frac * 64.0).ceil() as usize).max(8);
     let pts: Vec<Pos2> = (0..=steps)
@@ -94,12 +116,14 @@ pub(crate) fn paint_battery_ring(
         .collect();
     painter.add(egui::Shape::line(pts, Stroke::new(sw, arc_col)));
 
-    // 平滑圆头端点
-    let cap_r = sw * 0.5;
-    let p_start = Pos2::new(center.x + r * a0.cos(), center.y + r * a0.sin());
-    let p_end = Pos2::new(center.x + r * a1.cos(), center.y + r * a1.sin());
-    painter.circle_filled(p_start, cap_r, arc_col);
-    painter.circle_filled(p_end, cap_r, arc_col);
+    // 仅在粗环（> 3pt）补圆头端帽，细环直接使用 epaint 原生羽化端帽杜绝 3×3 凸起亮块
+    if sw > 3.0 {
+        let cap_r = sw * 0.5;
+        let p_start = Pos2::new(center.x + r * a0.cos(), center.y + r * a0.sin());
+        let p_end = Pos2::new(center.x + r * a1.cos(), center.y + r * a1.sin());
+        painter.circle_filled(p_start, cap_r, arc_col);
+        painter.circle_filled(p_end, cap_r, arc_col);
+    }
 }
 
 /// 纯矢量充电闪电微章（零 `Shape::Text`）。
@@ -128,15 +152,73 @@ fn paint_charging_bolt_badge(
 }
 
 fn device_source_caption(dev: &BtDevice) -> String {
+    if let Some(detail) = dev.airpods_detail.as_deref().filter(|s| !s.is_empty()) {
+        let prefix = match dev.source {
+            BatterySource::AirPodsBle => "AirPods BLE",
+            BatterySource::Gatt => "BLE GATT",
+            _ => "Fast Pair",
+        };
+        return format!("{prefix} · {detail}");
+    }
     if dev.is_receiver_24g {
-        return "2.4G 接收器 · 这类接收器不提供电量".to_owned();
+        return match (dev.source, dev.battery) {
+            (BatterySource::Hid24G, Some(_)) => "2.4G 无线 · HID 电量".to_owned(),
+            _ => "2.4G 接收器 · 已连接".to_owned(),
+        };
+    }
+    if dev.kind.is_tws_earbuds() && dev.source == BatterySource::Windows {
+        return format!("{} · 蓝牙 · 系统整机电量", dev.kind.label());
     }
     let src = match dev.source {
         BatterySource::Gatt => "蓝牙 · BLE GATT",
         BatterySource::Windows => "蓝牙 · Windows",
+        BatterySource::Hid24G => "2.4G · HID",
+        BatterySource::AirPodsBle => "蓝牙 · AirPods BLE",
+        BatterySource::PhoneLink => "手机连接 (Phone Link)",
         BatterySource::Unknown => "蓝牙",
     };
     format!("{} · {src}", dev.kind.label())
+}
+
+fn wireless_surface_card_colors(
+    skin: &DesktopSkinPalette,
+    dom: &crate::ui::island_paint::PageDomainColors,
+) -> (Color32, Color32, Color32) {
+    let base_surface = Color32::from_rgb(skin.surface.r(), skin.surface.g(), skin.surface.b());
+    let fill = if skin.is_dark {
+        linear_premul(
+            mix_rgb(base_surface, Color32::WHITE, if skin.is_frosted { 0.10 } else { 0.06 }),
+            if skin.is_frosted { 0.44 } else { 0.86 },
+        )
+    } else if skin.is_frosted {
+        linear_premul(Color32::WHITE, 0.56)
+    } else {
+        dom.card_bg
+    };
+    let border = linear_premul(
+        skin.text_primary,
+        if skin.is_dark { 0.14 } else { 0.10 },
+    );
+    let effective_bg = if skin.is_dark {
+        mix_rgb(base_surface, Color32::WHITE, 0.08)
+    } else {
+        mix_rgb(base_surface, Color32::WHITE, 0.55)
+    };
+    (fill, border, effective_bg)
+}
+
+fn tws_compact_overview_line(tws: &TwsBattery) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(l) = tws.left {
+        parts.push(format!("L {l}%"));
+    }
+    if let Some(r) = tws.right {
+        parts.push(format!("R {r}%"));
+    }
+    if let Some(c) = tws.case {
+        parts.push(format!("仓 {c}%"));
+    }
+    parts.join(" · ")
 }
 
 /// 为无线设备总览卡片排版设备名称：优先单行依次尝试 `Body → Callout → Caption`（加粗），
@@ -180,7 +262,9 @@ impl PawPanelState {
         let s = active_drawer_scale(ui.ctx());
         let skin = active_desktop_skin(ui.ctx());
         let dom = page_domain_colors(PawTab::Wireless, &skin);
-        let devices = super::active_bt_devices(ui.ctx());
+        let devices = body
+            .settings
+            .apply_wireless_device_prefs(super::active_bt_devices(ui.ctx()));
 
         if let Some(ref focus_id) = self.wireless_focus_id {
             if !devices.iter().any(|d| d.id == *focus_id) {
@@ -222,7 +306,9 @@ impl PawPanelState {
                 out.animating = true;
             }
         } else {
-            if let Some(picked_id) = self.render_wireless_overview(ui, &devices, &skin, &dom, s) {
+            if let Some(picked_id) =
+                self.render_wireless_overview(ui, &devices, body.settings, &skin, &dom, s)
+            {
                 self.wireless_focus_id = Some(picked_id);
                 self.current_panel_size_pt = None;
                 self.measured_tab_panel_h = None;
@@ -293,6 +379,7 @@ impl PawPanelState {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
 
         // 多设备进入单设备详情时，左上角放置轻量「‹ 返回」按钮
+        let mut back_right = rect.left();
         if show_back {
             let back_h = 20.0 * s;
             let back_galley = ui.painter().layout_no_wrap(
@@ -305,6 +392,7 @@ impl PawPanelState {
                 Pos2::new(rect.left(), rect.top()),
                 Vec2::new(back_w, back_h),
             );
+            back_right = back_rect.right() + 6.0 * s;
             let back_resp = ui
                 .interact(
                     back_rect,
@@ -349,29 +437,41 @@ impl PawPanelState {
             }
         }
 
-        let p = ui.painter();
+        // 真无线分耳/充电仓结构化三环视图（AirPods Continuity / Google Fast Pair / BLE GATT 多实例 BAS）
+        if let Some(tws) = dev.tws_battery.filter(|t| t.has_any()) {
+            self.paint_tws_split_detail(ui, rect, back_right, dev, tws, settings, skin, dom, s);
+            let _ = out;
+            return;
+        }
 
-        let ring_r = if show_back { 33.0 * s } else { 35.0 * s };
-        let ring_sw = if show_back { 4.8 * s } else { 5.0 * s };
-        let ring_cy = if show_back {
-            rect.top() + 20.0 * s + (h - 20.0 * s) * 0.5
-        } else {
-            rect.center().y
-        };
-        let ring_c = Pos2::new(rect.left() + ring_r + 12.0 * s, ring_cy);
-        let bat_col = wireless_battery_color(dev.battery, dev.is_receiver_24g, skin);
-        let track_col = if skin.is_dark {
-            mix_rgb(dom.card_bg, bat_col, 0.18)
-        } else {
-            mix_rgb(skin.surface, bat_col, 0.16)
-        };
+        let p = ui.painter();
+        let (card_fill, card_border, effective_bg) = wireless_surface_card_colors(skin, dom);
+        let card_top = if show_back { rect.top() + 23.0 * s } else { rect.top() + 2.0 * s };
+        let card_rect = Rect::from_min_max(
+            Pos2::new(rect.left(), card_top),
+            Pos2::new(rect.right(), rect.bottom() - 2.0 * s),
+        );
+        p.rect_filled(card_rect, 11.0 * s, card_fill);
+        p.rect_stroke(card_rect, 11.0 * s, Stroke::new(0.85_f32, card_border), StrokeKind::Inside);
+
+        let ring_r = if show_back { 29.0 * s } else { 33.0 * s };
+        let ring_sw = if show_back { 4.4 * s } else { 4.8 * s };
+        let ring_cy = card_rect.center().y;
+        let ring_c = Pos2::new(card_rect.left() + ring_r + 16.0 * s, ring_cy);
+        let bat_col = wireless_battery_color_with_thresholds(
+            dev.battery,
+            dev.is_receiver_24g,
+            settings.wireless_warn_pct,
+            settings.wireless_critical_pct,
+            skin,
+        );
+        let track_col = linear_premul(
+            if skin.is_dark { Color32::WHITE } else { Color32::BLACK },
+            if skin.is_dark { 0.14 } else { 0.10 },
+        );
         paint_battery_ring(p, ring_c, ring_r, ring_sw, dev.battery, track_col, bat_col);
 
-        let glyph_col = if skin.is_dark {
-            skin.text_primary
-        } else {
-            ensure_contrast_over(skin.text_primary, skin.surface, 4.5)
-        };
+        let glyph_col = ensure_contrast_over(skin.text_primary, effective_bg, 4.5);
         paint_wireless_device_glyph(p, ring_c, ring_r * 0.56, dev.kind, glyph_col);
 
         if dev.charging == Some(true) {
@@ -390,23 +490,25 @@ impl PawPanelState {
                 badge_bg,
                 4.5,
             );
-            paint_charging_bolt_badge(p, bolt_c, 8.2 * s, badge_bg, bolt_ink);
+            paint_charging_bolt_badge(p, bolt_c, 7.6 * s, badge_bg, bolt_ink);
         }
 
         // 右侧信息区（与左侧电量环垂直居中对齐）
         let info_left = ring_c.x + ring_r + 16.0 * s;
-        let info_w = (rect.right() - info_left - 2.0 * s).max(110.0);
+        let info_w = (card_rect.right() - info_left - 12.0 * s).max(110.0);
+        let primary_ink = ensure_contrast_over(skin.text_primary, effective_bg, 4.5);
+        let secondary_ink = ensure_contrast_over(skin.text_secondary, effective_bg, 4.2);
 
         let name_g = fit_single_line_galley(
             p,
             &dev.name,
-            tfont(Surface::Panel, TypeRole::Title2, s),
-            skin.text_primary,
+            tfont_w(Surface::Panel, TypeRole::Title2, Weight::Semibold, s),
+            primary_ink,
             info_w,
         );
         let name_h = name_g.size().y;
 
-        let val_ink = ensure_contrast_over(bat_col, skin.surface, 4.5);
+        let val_ink = ensure_contrast_over(bat_col, effective_bg, 4.5);
         let val_text = match dev.battery {
             Some(pct) => format!("{pct}%"),
             None => "已连接".to_owned(),
@@ -425,19 +527,19 @@ impl PawPanelState {
             p,
             &meta_caption,
             tfont(Surface::Panel, TypeRole::Footnote, s),
-            skin.text_secondary,
+            secondary_ink,
             info_w,
         );
         let meta_h = meta_g.size().y;
 
-        let gap_nv = 4.0 * s;
-        let gap_vm = 4.0 * s;
+        let gap_nv = 3.0 * s;
+        let gap_vm = 3.0 * s;
         let total_info_h = name_h + gap_nv + val_h + gap_vm + meta_h;
         let top_y = (ring_cy - total_info_h * 0.5).clamp(
-            rect.top() + if show_back { 22.0 * s } else { 8.0 * s },
-            (rect.bottom() - total_info_h - 4.0 * s).max(rect.top()),
+            card_rect.top() + 5.0 * s,
+            (card_rect.bottom() - total_info_h - 4.0 * s).max(card_rect.top()),
         );
-        paint_crisp_galley(p, Pos2::new(info_left, top_y), name_g, skin.text_primary);
+        paint_crisp_galley(p, Pos2::new(info_left, top_y), name_g, primary_ink);
 
         let val_y = top_y + name_h + gap_nv;
         paint_crisp_galley(p, Pos2::new(info_left, val_y), val_g, val_ink);
@@ -449,7 +551,7 @@ impl PawPanelState {
                 } else {
                     Color32::from_rgb(21, 128, 61)
                 },
-                skin.surface,
+                effective_bg,
                 4.5,
             );
             let chg_g = p.layout_no_wrap(
@@ -469,15 +571,185 @@ impl PawPanelState {
         }
 
         let meta_y = val_y + val_h + gap_vm;
-        paint_crisp_galley(p, Pos2::new(info_left, meta_y), meta_g, skin.text_secondary);
+        paint_crisp_galley(p, Pos2::new(info_left, meta_y), meta_g, secondary_ink);
 
-        let _ = (settings, out);
+        let _ = out;
+    }
+
+    /// 真无线耳机分耳/充电仓三环卡片视图（左耳 · 右耳 · 充电仓），严格适配标准 108pt 详情槽位。
+    #[allow(clippy::too_many_arguments)]
+    fn paint_tws_split_detail(
+        &self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        title_left: f32,
+        dev: &BtDevice,
+        tws: TwsBattery,
+        settings: &Settings,
+        skin: &DesktopSkinPalette,
+        dom: &crate::ui::island_paint::PageDomainColors,
+        s: f32,
+    ) {
+        let p = ui.painter();
+        let (card_fill, card_border, effective_bg) = wireless_surface_card_colors(skin, dom);
+        let primary_ink = ensure_contrast_over(skin.text_primary, effective_bg, 4.5);
+        let secondary_ink = ensure_contrast_over(skin.text_secondary, effective_bg, 4.2);
+
+        // 顶部设备标题行（含来源短标）
+        let hdr_h = 20.0 * s;
+        let src_tag = match dev.source {
+            BatterySource::AirPodsBle => "AirPods BLE",
+            BatterySource::Gatt => "BLE GATT",
+            _ => "Fast Pair",
+        };
+        let src_g = p.layout_no_wrap(
+            src_tag.to_owned(),
+            tfont(Surface::Panel, TypeRole::Caption, s),
+            secondary_ink,
+        );
+        let src_w = src_g.size().x + 10.0 * s;
+        let src_r = Rect::from_min_size(
+            Pos2::new(rect.right() - src_w, rect.top() + 1.5 * s),
+            Vec2::new(src_w, 17.0 * s),
+        );
+        p.rect_filled(src_r, src_r.height() * 0.5, card_fill);
+        p.rect_stroke(
+            src_r,
+            src_r.height() * 0.5,
+            Stroke::new(0.75_f32, card_border),
+            StrokeKind::Inside,
+        );
+        paint_crisp_galley(
+            p,
+            src_r.center() - src_g.mesh_bounds.center().to_vec2(),
+            src_g,
+            secondary_ink,
+        );
+
+        let name_max_w = (src_r.left() - title_left - 8.0 * s).max(80.0 * s);
+        let name_g = fit_single_line_galley(
+            p,
+            &dev.name,
+            tfont_w(Surface::Panel, TypeRole::Headline, Weight::Bold, s),
+            primary_ink,
+            name_max_w,
+        );
+        paint_crisp_galley(
+            p,
+            Pos2::new(title_left, rect.top() + (hdr_h - name_g.size().y) * 0.5),
+            name_g,
+            primary_ink,
+        );
+
+        // 下半区：左耳 / 右耳 / 充电仓 三列等宽圆环卡
+        let row_top = rect.top() + hdr_h + 5.0 * s;
+        let row_h = (rect.bottom() - row_top - 2.0 * s).max(66.0 * s);
+        let gap = 7.0 * s;
+        let card_w = ((rect.width() - gap * 2.0) / 3.0).max(74.0 * s);
+
+        let slots: [(&str, Option<u8>, bool, bool); 3] = [
+            ("左耳", tws.left, tws.left_charging, false),
+            ("右耳", tws.right, tws.right_charging, false),
+            ("充电仓", tws.case, tws.case_charging, true),
+        ];
+        let track_col = linear_premul(
+            if skin.is_dark { Color32::WHITE } else { Color32::BLACK },
+            if skin.is_dark { 0.14 } else { 0.10 },
+        );
+
+        for (i, (label, pct, charging, is_case)) in slots.iter().enumerate() {
+            let x = rect.left() + i as f32 * (card_w + gap);
+            let tile = Rect::from_min_size(Pos2::new(x, row_top), Vec2::new(card_w, row_h));
+            p.rect_filled(tile, 9.5 * s, card_fill);
+            p.rect_stroke(tile, 9.5 * s, Stroke::new(0.8_f32, card_border), StrokeKind::Inside);
+
+            let ring_r = 18.5 * s;
+            let ring_sw = 3.2 * s;
+            let ring_c = Pos2::new(tile.center().x, tile.top() + ring_r + 8.5 * s);
+            let bat_col = if pct.is_some() {
+                wireless_battery_color_with_thresholds(
+                    *pct,
+                    false,
+                    settings.wireless_warn_pct,
+                    settings.wireless_critical_pct,
+                    skin,
+                )
+            } else {
+                linear_premul(skin.text_muted, 0.55)
+            };
+            if pct.is_some() {
+                paint_battery_ring(p, ring_c, ring_r, ring_sw, *pct, track_col, bat_col);
+            } else {
+                p.circle_stroke(ring_c, ring_r, Stroke::new(ring_sw, track_col));
+            }
+
+            let glyph_ink = if pct.is_some() {
+                primary_ink
+            } else {
+                linear_premul(secondary_ink, 0.55)
+            };
+            if *is_case {
+                paint_earbud_case_glyph(p, ring_c, ring_r * 0.54, glyph_ink);
+            } else {
+                paint_wireless_device_glyph(p, ring_c, ring_r * 0.56, dev.kind, glyph_ink);
+            }
+
+            if *charging && pct.is_some() {
+                let bolt_c = Pos2::new(ring_c.x + ring_r * 0.74, ring_c.y + ring_r * 0.68);
+                let badge_bg = if skin.is_dark {
+                    Color32::from_rgb(20, 46, 30)
+                } else {
+                    Color32::from_rgb(220, 252, 231)
+                };
+                let bolt_ink = ensure_contrast_over(
+                    if skin.is_dark {
+                        Color32::from_rgb(74, 222, 128)
+                    } else {
+                        Color32::from_rgb(21, 128, 61)
+                    },
+                    badge_bg,
+                    4.5,
+                );
+                paint_charging_bolt_badge(p, bolt_c, 5.8 * s, badge_bg, bolt_ink);
+            }
+
+            let val_txt = pct.map_or_else(|| "--".to_owned(), |v| format!("{v}%"));
+            let val_col = if pct.is_some() {
+                ensure_contrast_over(bat_col, effective_bg, 4.5)
+            } else {
+                secondary_ink
+            };
+            let val_g = p.layout_no_wrap(
+                val_txt,
+                tfont_w(Surface::Panel, TypeRole::Body, Weight::Bold, s),
+                val_col,
+            );
+            let lbl_g = p.layout_no_wrap(
+                (*label).to_owned(),
+                tfont(Surface::Panel, TypeRole::Caption, s),
+                secondary_ink,
+            );
+            let val_y = ring_c.y + ring_r + 4.5 * s;
+            paint_crisp_galley(
+                p,
+                Pos2::new(tile.center().x - val_g.size().x * 0.5, val_y),
+                val_g,
+                val_col,
+            );
+            paint_crisp_galley(
+                p,
+                Pos2::new(tile.center().x - lbl_g.size().x * 0.5, val_y + 13.5 * s),
+                lbl_g,
+                secondary_ink,
+            );
+        }
     }
 
     fn render_wireless_overview(
         &self,
         ui: &mut egui::Ui,
         devices: &[BtDevice],
+        settings: &Settings,
         skin: &DesktopSkinPalette,
         dom: &crate::ui::island_paint::PageDomainColors,
         s: f32,
@@ -505,7 +777,15 @@ impl PawPanelState {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for dev in devices {
-                    if self.render_wireless_tile(ui, dev, Vec2::new(tile_w, tile_h), skin, dom, s) {
+                    if self.render_wireless_tile(
+                        ui,
+                        dev,
+                        settings,
+                        Vec2::new(tile_w, tile_h),
+                        skin,
+                        dom,
+                        s,
+                    ) {
                         *picked = Some(dev.id.clone());
                     }
                 }
@@ -540,10 +820,12 @@ impl PawPanelState {
         clicked_id
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_wireless_tile(
         &self,
         ui: &mut egui::Ui,
         dev: &BtDevice,
+        settings: &Settings,
         size: Vec2,
         skin: &DesktopSkinPalette,
         dom: &crate::ui::island_paint::PageDomainColors,
@@ -566,7 +848,13 @@ impl PawPanelState {
             let ring_r = 24.0 * s;
             let ring_sw = 3.8 * s;
             let ring_c = Pos2::new(draw_r.center().x, draw_r.top() + ring_r + 6.0 * s);
-            let bat_col = wireless_battery_color(dev.battery, dev.is_receiver_24g, skin);
+            let bat_col = wireless_battery_color_with_thresholds(
+                dev.battery,
+                dev.is_receiver_24g,
+                settings.wireless_warn_pct,
+                settings.wireless_critical_pct,
+                skin,
+            );
             let track_col = if skin.is_dark {
                 mix_rgb(dom.card_bg, bat_col, 0.18)
             } else {
@@ -596,16 +884,32 @@ impl PawPanelState {
 
             let val_y = ring_c.y + ring_r + 6.0 * s;
             let val_ink = ensure_contrast_over(bat_col, skin.surface, 4.5);
-            let val_text = match dev.battery {
-                Some(pct) => format!("{pct}%"),
-                None => "已连接".to_owned(),
-            };
-            let val_font = if dev.battery.is_some() {
-                tfont_w(Surface::Panel, TypeRole::Headline, Weight::Bold, s)
+            let tws_summary = dev
+                .tws_battery
+                .filter(|t| t.has_any())
+                .map(|t| tws_compact_overview_line(&t))
+                .filter(|s| !s.is_empty());
+            let (val_text, val_font) = if let Some(line) = tws_summary {
+                (line, tfont_w(Surface::Panel, TypeRole::Caption, Weight::Bold, s))
             } else {
-                tfont_w(Surface::Panel, TypeRole::Body, Weight::Bold, s)
+                let text = match dev.battery {
+                    Some(pct) => format!("{pct}%"),
+                    None => "已连接".to_owned(),
+                };
+                let font = if dev.battery.is_some() {
+                    tfont_w(Surface::Panel, TypeRole::Headline, Weight::Bold, s)
+                } else {
+                    tfont_w(Surface::Panel, TypeRole::Body, Weight::Bold, s)
+                };
+                (text, font)
             };
-            let val_g = p.layout_no_wrap(val_text, val_font, val_ink);
+            let val_g = fit_single_line_galley(
+                p,
+                &val_text,
+                val_font,
+                val_ink,
+                (draw_r.width() - 6.0 * s).max(40.0),
+            );
             let val_h = val_g.size().y;
             paint_crisp_galley(
                 p,
@@ -645,6 +949,65 @@ mod tests {
             source: BatterySource::Windows,
             is_receiver_24g: kind == BtDeviceKind::Receiver24G,
             updated_unix: 0,
+            airpods_detail: None,
+            tws_battery: None,
+        }
+    }
+
+    #[test]
+    fn tws_split_detail_renders_left_right_and_case_rings_with_honest_dashes() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts_and_theme(&ctx);
+        let mut buds = sample_bt_device(
+            "bose",
+            "Bose Open Earbuds Ultra",
+            BtDeviceKind::OpenEar,
+            Some(75),
+        );
+        buds.source = BatterySource::Gatt;
+        buds.tws_battery = Some(TwsBattery {
+            left: Some(85),
+            right: Some(75),
+            case: None,
+            left_charging: false,
+            right_charging: true,
+            case_charging: false,
+        });
+        let panel = PawPanelState::default();
+        let settings = Settings::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            let skin = active_desktop_skin(ctx);
+            let dom = page_domain_colors(PawTab::Wireless, &skin);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(360.0);
+                let mut clear_focus = false;
+                let mut frame_out = PawFrameOutput::default();
+                panel.render_wireless_detail(
+                    ui,
+                    &buds,
+                    &settings,
+                    &skin,
+                    &dom,
+                    false,
+                    1.0,
+                    &mut clear_focus,
+                    &mut frame_out,
+                );
+            });
+        });
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        for expected in ["左耳", "右耳", "充电仓", "85%", "75%", "--"] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "TWS 三环详情应展示 `{expected}`: {texts:?}"
+            );
         }
     }
 
@@ -841,7 +1204,15 @@ mod tests {
                         .frame(egui::Frame::NONE)
                         .show(ctx, |ui| {
                             ui.set_width(panel_w);
-                            let picked = panel.render_wireless_overview(ui, &devices, &skin, &dom, 1.0);
+                            let settings = Settings::default();
+                            let picked = panel.render_wireless_overview(
+                                ui,
+                                &devices,
+                                &settings,
+                                &skin,
+                                &dom,
+                                1.0,
+                            );
                             assert!(picked.is_none());
                         });
                 },

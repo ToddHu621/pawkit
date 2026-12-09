@@ -44,14 +44,9 @@ pub(super) fn validate_cover_url(value: &str) -> Option<String> {
         .or_else(|| trimmed.strip_prefix("HTTPS://"))
     {
         r
-    } else if let Some(r) = trimmed
+    } else { trimmed
         .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("HTTP://"))
-    {
-        r
-    } else {
-        return None;
-    };
+        .or_else(|| trimmed.strip_prefix("HTTP://"))? };
     let (authority, path_and_more) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
@@ -649,8 +644,7 @@ impl Reader {
         self.prefix = prefix;
         if size > self.offset {
             let initial_replay = self.offset == 0;
-            let window = if initial_replay { MAX_READ } else { MAX_READ };
-            let start = self.offset.max(size.saturating_sub(window));
+            let start = self.offset.max(size.saturating_sub(MAX_READ));
             if start > self.offset {
                 self.carry.clear();
                 self.skip_line = true;

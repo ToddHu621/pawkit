@@ -6,7 +6,10 @@ use super::layout::{
     compute_inline_quick_notice_width, compute_modular_capsule_width,
     is_compact_single_line_live_notice,
 };
-use super::surface_paint::paint_top_island_capsule_with_surface;
+use super::surface_paint::{
+    ai_notice_count_width, paint_center_snap_feedback, paint_top_island_capsule_with_surface,
+};
+use super::super::ai_notices::{AiNoticeCard, AiNoticeHit, AiNoticePopover};
 use super::super::bag_events::CompactHudVisual;
 use super::super::*;
 use super::{CapsuleExtras, TopCapsuleZones};
@@ -196,6 +199,7 @@ impl PawPanelState {
         stage_bounds: Rect,
         show_collapsed_capsule: bool,
         hovering_files: bool,
+        ai_wakes_top: bool,
         cap_s: f32,
         reduce_motion: bool,
         out: &mut PawFrameOutput,
@@ -256,6 +260,7 @@ impl PawPanelState {
             && !self.dragging_top_paw
             && !cursor_wakes_top
             && !hovering_files
+            && !ai_wakes_top
             && !live_banner_wakes_top;
         out.animating |= step_spring_1d(
             &mut self.top_avoid_slim_t,
@@ -296,6 +301,8 @@ impl PawPanelState {
         inline_quick_notice: Option<&(PawBagPendingItem, bool)>,
         compact_hud: Option<&CompactHudVisual>,
         compact_single_line_live: Option<&PawBagPendingItem>,
+        ai_notice: Option<&AiNoticeCard>,
+        ai_notice_count: usize,
         stage_bounds: Rect,
         is_top_capsule: bool,
         is_notch: bool,
@@ -344,6 +351,8 @@ impl PawPanelState {
             (348.0 * cap_s).clamp(260.0, 372.0)
         } else if let Some((notice, can_snooze)) = inline_quick_notice {
             compute_inline_quick_notice_width(ctx, notice, *can_snooze, cap_s)
+        } else if ai_notice.is_some() {
+            332.0 * cap_s
         } else {
             let extras = CapsuleExtras {
                 weather: input.weather,
@@ -358,7 +367,7 @@ impl PawPanelState {
                 plugin_capsules: &self.plugin_capsules,
                 toolbox_state: Some(&self.toolbox_state),
             };
-            compute_modular_capsule_width(
+            let base_width = compute_modular_capsule_width(
                 ctx,
                 input.now,
                 input.settings,
@@ -369,7 +378,8 @@ impl PawPanelState {
                 &extras,
                 self.pure_capsule_mode,
                 cap_s,
-            )
+            );
+            base_width + if ai_notice_count > 0 { ai_notice_count_width(cap_s) } else { 0.0 }
         };
         self.last_desired_capsule_w_pt = desired_full_w;
 
@@ -496,12 +506,14 @@ impl PawPanelState {
         slim_t: f32,
         morph_t: f32,
         hovered: bool,
+        over_paw_orb: bool,
         over_music: bool,
         over_notice_or_inline: bool,
         live_notice: Option<&PawBagPendingItem>,
         out: &mut PawFrameOutput,
     ) {
-        // 顶栏/任务栏灵动胶囊鼠标放上自动展开并直达对应组件页（留出 180ms 从容起手窗口，细条刚唤醒后预留 500ms 冷却，按下/拖拽/悬停在未读提醒上绝不抢手展开）
+        // 顶栏/任务栏灵动胶囊鼠标放上自动展开并直达对应组件页：
+        // 组件区保留 180ms 轻快起手；左侧猫爪球放宽至 320ms，既保留悬停展开手感，又留出从容快双击切纯胶囊/拖动的窗口。
         if show_collapsed_capsule
             && !self.pure_capsule_mode
             && input.settings.paw_capsule_hover_expand
@@ -510,6 +522,7 @@ impl PawPanelState {
             && morph_t > 0.80
             && hovered
             && !over_notice_or_inline
+            && self.ai_notices.popover.is_none()
             && live_notice.is_none()
             && !self.notice_popover_open
             && !self.show_context_menu
@@ -521,7 +534,8 @@ impl PawPanelState {
         {
             self.top_hover_dwell += input.dt_anim;
             out.animating = true;
-            if self.top_hover_dwell >= 0.18 {
+            let expand_dwell = if over_paw_orb { 0.32 } else { 0.18 };
+            if self.top_hover_dwell >= expand_dwell {
                 let mut opened_target = false;
                 if let Some(probe) = hover_probe {
                     if let Some((r, pid)) = zones.plugin_hit.as_ref() {
@@ -689,6 +703,7 @@ impl PawPanelState {
                         PawBagAction::OpenTab(_)
                         | PawBagAction::OpenAiSession { .. }
                         | PawBagAction::OpenLocalPath(_)
+                        | PawBagAction::ContextAction(_)
                         | PawBagAction::PluginAction { .. } => {
                             self.execute_reminder_item(
                                 item.clone(),
@@ -849,6 +864,8 @@ impl PawPanelState {
         live_notice: Option<&PawBagPendingItem>,
         inline_quick_notice: Option<&(PawBagPendingItem, bool)>,
         has_compact_single_line_live: bool,
+        ai_notice: Option<&AiNoticeCard>,
+        ai_notice_count: usize,
         morph_t: f32,
         slim_t: f32,
         cap_s: f32,
@@ -856,6 +873,7 @@ impl PawPanelState {
         close_now: &mut bool,
         out: &mut PawFrameOutput,
     ) {
+        let previous_popover_rect = self.top_last_popover_rect;
         let bridge_hovered = geom
             .bridge_rect
             .zip(input.cursor_in_window)
@@ -910,10 +928,24 @@ impl PawPanelState {
                     };
                     let notch_cfg = is_notch
                         .then_some((geom.collapsed_notch_flare, geom.collapsed_notch_flare_h));
+                    let center_snap = active_center_snap(ctx);
+                    let snap_dip_y = center_snap
+                        .filter(|fb| fb.active && fb.snapped && !reduce_motion)
+                        .map(|fb| {
+                            let t = fb.snapped_elapsed;
+                            if t < 0.26 {
+                                let dir = if input.placement.panel_opens_upward { -1.0 } else { 1.0 };
+                                dir * 1.5 * cap_s * (t / 0.26 * std::f32::consts::PI).sin()
+                            } else {
+                                0.0
+                            }
+                        })
+                        .unwrap_or(0.0);
+                    let capsule_draw_r = alloc_r.translate(Vec2::new(0.0, snap_dip_y));
                     zones = paint_top_island_capsule_with_surface(
                         ui.painter(),
                         &surface_painter,
-                        alloc_r,
+                        capsule_draw_r,
                         style,
                         skin,
                         self.top_hover_t,
@@ -936,8 +968,22 @@ impl PawPanelState {
                         interact_pos,
                         input.life_time,
                         self.pure_capsule_mode,
+                        ai_notice,
+                        ai_notice_count,
                         cap_s,
                     );
+                    if let Some(fb) = center_snap.filter(|fb| fb.active) {
+                        out.animating |= paint_center_snap_feedback(
+                            &surface_painter,
+                            capsule_draw_r,
+                            fb,
+                            skin,
+                            self.top_paw_alpha,
+                            reduce_motion,
+                            input.placement.panel_opens_upward,
+                            cap_s,
+                        );
+                    }
                     out.animating |= zones.marquee_animating;
                 } else {
                     let (mag_off, mag_anim) = magnetic_pull_offset(
@@ -1098,8 +1144,60 @@ impl PawPanelState {
                 };
                 let over_notice_or_inline = inline_quick_notice.is_some()
                     || over_inline_btn
-                    || interact_pos.is_some_and(&notice_hit_at)
-                    || (hovered && hover_probe.is_some_and(&notice_hit_at));
+                    || interact_pos.is_some_and(notice_hit_at)
+                    || (hovered && hover_probe.is_some_and(notice_hit_at));
+                let ai_target = interact_pos.and_then(|pos| {
+                    if zones.ai_notice_dismiss.is_some_and(|r| r.contains(pos)) {
+                        ai_notice.map(|card| AiNoticeHit::Dismiss(card.key.clone()))
+                    } else if zones.ai_notice_count.is_some_and(|r| r.contains(pos)) {
+                        Some(AiNoticeHit::Popover(AiNoticePopover::List))
+                    } else if zones.ai_notice_summary.is_some_and(|r| r.contains(pos)) {
+                        ai_notice.map(|card| AiNoticeHit::Popover(AiNoticePopover::Detail(card.key.clone())))
+                    } else {
+                        None
+                    }
+                });
+                let mut ai_focused = false;
+                let ai_keyboard_target = [
+                    zones.ai_notice_summary.zip(ai_notice).map(|(rect, card)| {
+                        (rect, AiNoticeHit::Popover(AiNoticePopover::Detail(card.key.clone())))
+                    }),
+                    zones
+                        .ai_notice_count
+                        .map(|rect| (rect, AiNoticeHit::Popover(AiNoticePopover::List))),
+                    zones.ai_notice_dismiss.zip(ai_notice).map(|(rect, card)| {
+                        (rect, AiNoticeHit::Dismiss(card.key.clone()))
+                    }),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(|(rect, target)| {
+                    let id = match &target {
+                        AiNoticeHit::Popover(AiNoticePopover::List) => {
+                            Id::new("pawkit_ai_notice_count")
+                        }
+                        AiNoticeHit::Popover(AiNoticePopover::Detail(key)) => {
+                            Id::new("pawkit_ai_notice_summary").with(key)
+                        }
+                        AiNoticeHit::Dismiss(key) => {
+                            Id::new("pawkit_ai_notice_dismiss").with(key)
+                        }
+                    };
+                    let button = ui.interact(rect, id, Sense::click());
+                    if button.has_focus() {
+                        ai_focused = true;
+                        ui.painter().rect_stroke(rect.shrink(2.0), 8.0, Stroke::new(1.0_f32, skin.sapphire), egui::StrokeKind::Inside);
+                    }
+                    (button.has_focus() && ctx.input(|i| {
+                        i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)
+                    })).then_some(target)
+                });
+                self.ai_notices.hold_key = ai_notice.filter(|_| ai_target.is_some() || ai_focused)
+                    .map(|card| card.key.clone());
+                if ai_target.is_some() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let over_notice_or_inline = over_notice_or_inline || ai_target.is_some();
                 let over_sub_btn = over_notice_or_inline
                     || interact_pos.is_some_and(|cur| {
                         zones
@@ -1115,6 +1213,14 @@ impl PawPanelState {
                                 .is_some_and(|r| r.expand(2.0).contains(cur))
                     });
 
+                let over_paw_orb = interact_pos.is_some_and(|cur| {
+                    if show_collapsed_capsule && morph_t > 0.14 {
+                        zones.paw_orb.is_some_and(|r| r.expand(3.5 * cap_s).contains(cur))
+                    } else {
+                        alloc_r.expand(2.0).contains(cur)
+                    }
+                });
+
                 self.handle_collapsed_capsule_hover_expand(
                     ctx,
                     input,
@@ -1124,6 +1230,7 @@ impl PawPanelState {
                     slim_t,
                     morph_t,
                     hovered,
+                    over_paw_orb,
                     over_music,
                     over_notice_or_inline,
                     live_notice,
@@ -1136,17 +1243,11 @@ impl PawPanelState {
                         i.pointer.button_pressed(egui::PointerButton::Secondary),
                     )
                 });
-                let over_paw_orb = interact_pos.is_some_and(|cur| {
-                    if show_collapsed_capsule && morph_t > 0.14 {
-                        zones.paw_orb.is_some_and(|r| r.expand(3.0).contains(cur))
-                    } else {
-                        alloc_r.expand(2.0).contains(cur)
-                    }
-                });
                 if pri_pressed {
+                    self.ai_notices.pressed_target = ai_target.clone();
                     self.note_paw_orb_press(over_paw_orb);
                 }
-                if hovered || resp.is_pointer_button_down_on() {
+                if hovered || resp.is_pointer_button_down_on() || over_paw_orb {
                     let allow_capsule_drag = if show_collapsed_capsule && morph_t > 0.14 {
                         over_paw_orb
                     } else {
@@ -1182,6 +1283,39 @@ impl PawPanelState {
                 let pressed_notice_id = Id::new("peeko_top_pressed_notice_key");
                 let pri_released =
                     ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+                let pointer_target = if pri_released {
+                    self.ai_notices.pressed_target.take().filter(|pressed| ai_target.as_ref() == Some(pressed))
+                } else { None };
+                let ai_handled = if let Some(hit) = pointer_target.or(ai_keyboard_target) {
+                    match hit {
+                        AiNoticeHit::Dismiss(key) => {
+                            self.ai_notices.dismiss_banner(&key);
+                            if self.reminder_dispatch_key.as_deref() == Some(key.as_str()) {
+                                self.reminder_dispatch_key = None;
+                            }
+                            out.commands.push(StageCommand::DismissReminder { id: key });
+                            self.hover_rearm_needed = true;
+                            out.animating = true;
+                            ctx.request_repaint();
+                        }
+                        AiNoticeHit::Popover(target) => {
+                            let next_popover = if self.ai_notices.popover.as_ref() == Some(&target) {
+                                None
+                            } else {
+                                Some(target)
+                            };
+                            if next_popover.is_some() {
+                                self.notice_popover_open = false;
+                                self.notice_popover_item = None;
+                            }
+                            self.ai_notices.popover = next_popover;
+                            self.ai_notices.capture_started = false;
+                            self.hover_rearm_needed = true;
+                            ctx.request_repaint();
+                        }
+                    }
+                    true
+                } else { false };
                 if pri_pressed {
                     self.pressed_top_messenger = selected_notice
                         .map(|item| &item.action)
@@ -1206,7 +1340,9 @@ impl PawPanelState {
                 };
 
                 // 消息在按下时选中目标，松开时确认仍是同一个入口。
-                let handled_sub_click = if (resp.clicked() || fallback_notice_click)
+                let handled_sub_click = if ai_handled {
+                    true
+                } else if ai_target.is_none() && (resp.clicked() || fallback_notice_click)
                     && !resp.dragged()
                     && !self.dragging_top_paw
                 {
@@ -1283,6 +1419,7 @@ impl PawPanelState {
         if !self.open
             && slim_t < 0.35
             && self.notice_popover_open
+            && self.ai_notices.popover.is_none()
             && !bag.items.is_empty()
             && !wants_inline_popover_now
         {
@@ -1301,6 +1438,21 @@ impl PawPanelState {
             }
         } else {
             self.top_last_popover_rect = None;
+        }
+        if show_collapsed_capsule && self.ai_notices.popover.is_some() {
+            let outside = input.pointer_pressed && interact_pos.is_some_and(|pt| {
+                !geom.paw_rect.contains(pt)
+                    && !previous_popover_rect.is_some_and(|rect| rect.contains(pt))
+            });
+            if ctx.input(|i| i.key_pressed(Key::Escape)) || outside {
+                self.ai_notices.popover = None;
+                self.hover_rearm_needed = true;
+            } else if let Some(rect) = self.render_ai_notice_popover(
+                ctx, stage_bounds, geom.paw_rect, input.placement.panel_opens_upward, skin, out,
+            ) {
+                self.top_last_popover_rect = Some(rect);
+                out.interactive_rects.push(rect);
+            }
         }
     }
 
@@ -1322,6 +1474,7 @@ impl PawPanelState {
         hovering_files: bool,
         cover_tex: Option<&TextureHandle>,
         live_notice: Option<&PawBagPendingItem>,
+        inline_quick_notice: Option<&(PawBagPendingItem, bool)>,
         progress: f32,
         morph_t: f32,
         slim_t: f32,
@@ -1509,11 +1662,13 @@ impl PawPanelState {
                 bag,
                 &extras,
                 live_notice,
-                None,
+                inline_quick_notice.map(|(item, snooze)| (item, *snooze)),
                 self.live_notice_elapsed,
                 None,
                 input.life_time,
                 self.pure_capsule_mode,
+                None,
+                0,
                 cap_s,
             );
             if hovering_files {
@@ -1571,6 +1726,7 @@ impl PawPanelState {
         input: &TopFixedPawInput<'_>,
         paw_rect: Rect,
         is_top_capsule: bool,
+        was_open: bool,
         close_now: bool,
         hovering_files: bool,
         dropped_files: bool,
@@ -1701,7 +1857,7 @@ impl PawPanelState {
                     }
                 }
             }
-        } else if self.notice_popover_open {
+        } else if self.notice_popover_open && !was_open {
             if !ime_active && ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.notice_popover_open = false;
                 self.notice_popover_item = None;
@@ -1730,6 +1886,7 @@ impl PawPanelState {
         ctx: &egui::Context,
         mut input: TopFixedPawInput<'_>,
     ) -> PawFrameOutput {
+        self.last_top_cursor_in_window = input.cursor_in_window;
         let mut out = PawFrameOutput::default();
         let now_min = (input.now.hour() * 60 + input.now.minute()) as u16;
         let skin = resolve_effective_desktop_skin(
@@ -1789,6 +1946,23 @@ impl PawPanelState {
         let progress = self.panel_t.clamp(0.0, 1.0);
         let showing_top_panel = is_top_capsule && (was_open || progress > 0.004);
         let cap_s = ui_s.min(1.06);
+        let ai_enabled = show_collapsed_capsule
+            && input.settings.paw_treasure_bag_events
+            && input.settings.reminder_targets(crate::config::ReminderGroup::Other, true, true).1
+            && !self.ai_notices.locked
+            && input.settings.paw_visibility != PawVisibility::Hidden
+            && !self.show_context_menu && !hovering_files;
+        let ai_notice = (ai_enabled && input.top_presents).then(|| {
+            let key = self.reminder_dispatch_key.as_deref()?;
+            self.ai_notices.get(key).cloned()
+        }).flatten();
+        let ai_notice_count = if ai_enabled {
+            self.ai_notices.badge_count(ai_notice.as_ref().map(|card| card.key.as_str()))
+        } else {
+            self.ai_notices.popover = None;
+            self.ai_notices.hold_key = None;
+            0
+        };
         let multiple_notices = bag.items.len() > 1;
 
         let (slim_t, live_banner_wakes_top) = self.step_top_avoid_slim(
@@ -1797,6 +1971,7 @@ impl PawPanelState {
             stage_bounds,
             show_collapsed_capsule,
             hovering_files,
+            ai_notice.is_some() || (ai_enabled && self.ai_notices.popover.is_some()),
             cap_s,
             reduce_motion,
             &mut out,
@@ -1806,12 +1981,15 @@ impl PawPanelState {
             && is_top_capsule
             && (slim_t < 0.35 || live_banner_wakes_top)
             && !self.notice_popover_open
+            && ai_notice.is_none()
             && !self.show_context_menu
             && (self.reminders_managed
                 || !multiple_notices
                 || self.synced_bubble_notice.as_ref().is_some_and(|n| {
                     matches!(n.icon, PawBagIcon::Calendar | PawBagIcon::TencentMeeting)
                         || n.is_messenger()
+                        || matches!(n.action, PawBagAction::ContextAction(_))
+                        || n.key.starts_with("ctx:")
                 }));
         let (live_notice, _, bell_anim) = self.step_notice_lifecycle(
             ctx,
@@ -1874,6 +2052,8 @@ impl PawPanelState {
             inline_quick_notice.as_ref(),
             compact_hud.as_ref(),
             compact_single_line_live,
+            ai_notice.as_ref(),
+            ai_notice_count,
             stage_bounds,
             is_top_capsule,
             is_notch,
@@ -1895,6 +2075,7 @@ impl PawPanelState {
                     || self.bag_is_presenting
                     || !bag.items.is_empty()
                     || live_notice.is_some()
+                    || ai_notice.is_some() || ai_notice_count > 0
                     || hovering_files
                     || input
                         .cursor_in_window
@@ -1922,6 +2103,7 @@ impl PawPanelState {
             && is_top_capsule
             && slim_t <= 0.45
             && live_notice.is_none()
+            && ai_notice.is_none()
             && inline_quick_notice.is_none()
         {
             self.ensure_cover_texture(ctx, input.media)
@@ -1948,6 +2130,8 @@ impl PawPanelState {
                 live_notice.as_ref(),
                 inline_quick_notice.as_ref(),
                 has_compact_single_line_live,
+                ai_notice.as_ref(),
+                ai_notice_count,
                 morph_t,
                 slim_t,
                 cap_s,
@@ -1955,6 +2139,9 @@ impl PawPanelState {
                 &mut close_now,
                 &mut out,
             );
+            if let Some(card) = &ai_notice {
+                self.ai_notices.mark_presented(&card.key);
+            }
         } else {
             self.top_last_paw_rect = None;
             self.top_last_popover_rect = None;
@@ -1987,6 +2174,7 @@ impl PawPanelState {
                 hovering_files,
                 cover_tex.as_ref(),
                 live_notice.as_ref(),
+                inline_quick_notice.as_ref(),
                 progress,
                 morph_t,
                 slim_t,
@@ -2024,11 +2212,30 @@ impl PawPanelState {
             self.top_last_ctx_menu_rect = None;
         }
 
+        if self.open && !out.editing_text && enabled_tabs.len() > 1 {
+            let (nav_left, nav_right) = ctx.input(|i| {
+                (
+                    i.key_pressed(Key::ArrowLeft),
+                    i.key_pressed(Key::ArrowRight),
+                )
+            });
+            if nav_left {
+                self.active_tab = self.active_tab.prev_in(&enabled_tabs);
+                self.measured_tab_panel_h = None;
+                ctx.request_repaint();
+            } else if nav_right {
+                self.active_tab = self.active_tab.next_in(&enabled_tabs);
+                self.measured_tab_panel_h = None;
+                ctx.request_repaint();
+            }
+        }
+
         self.update_open_panel_dismiss_and_hover_guard(
             ctx,
             &input,
             geom.paw_rect,
             is_top_capsule,
+            was_open,
             close_now,
             hovering_files,
             dropped_files,

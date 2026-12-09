@@ -6,19 +6,19 @@ use super::super::paw_layout::TopFixedPlacement;
 use super::region::{empty_region, set_stage_region, StageRegion};
 use super::{
     apply_window_style, enable_alpha_composition, ensure_topmost_if_buried,
-    guard_windowpos_topmost, TOP_PAW_HWND, TOP_PAW_KEEP_ABOVE_TASKBAR, TOP_PAW_KEEP_TOPMOST,
+    find_process_window_by_title, guard_windowpos_topmost, remove_from_taskbar,
+    taskbar_generation, TOP_PAW_HWND, TOP_PAW_KEEP_ABOVE_TASKBAR, TOP_PAW_KEEP_TOPMOST,
     TOP_PAW_SUBCLASS_ID,
 };
 use eframe::egui::Pos2;
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS,
     MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -86,41 +86,6 @@ unsafe extern "system" fn top_paw_subclass_proc(
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
-fn find_process_window_by_title(title: &str) -> Option<HWND> {
-    struct Search<'a> {
-        pid: u32,
-        target: Vec<u16>,
-        found: Option<HWND>,
-        _marker: std::marker::PhantomData<&'a ()>,
-    }
-    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
-        let st = &mut *(lp.0 as *mut Search<'_>);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != st.pid {
-            return BOOL(1);
-        }
-        let mut buf = [0u16; 64];
-        let len = GetWindowTextW(hwnd, &mut buf);
-        if len > 0 && &buf[..len as usize] == st.target.as_slice() {
-            st.found = Some(hwnd);
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-    let target: Vec<u16> = title.encode_utf16().collect();
-    let mut st = Search {
-        pid: unsafe { GetCurrentProcessId() },
-        target,
-        found: None,
-        _marker: std::marker::PhantomData,
-    };
-    unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&mut st as *mut Search<'_> as isize));
-    }
-    st.found
-}
-
 /// 管理顶部固定模式下独立透明猫爪/音乐栏/展开面板窗口的原生样式、点击穿透与全屏避让。
 pub struct TopPawStage {
     hwnd: Option<HWND>,
@@ -132,6 +97,9 @@ pub struct TopPawStage {
     backdrop: Option<crate::shell::backdrop::GlassBackdrop>,
     backdrop_failed: bool,
     backdrop_active: bool,
+    vd_pin: super::VirtualDesktopPin,
+    seen_taskbar_gen: u64,
+    last_taskbar_monitor: isize,
 }
 
 impl Default for TopPawStage {
@@ -146,6 +114,9 @@ impl Default for TopPawStage {
             backdrop: None,
             backdrop_failed: false,
             backdrop_active: false,
+            vd_pin: super::VirtualDesktopPin::default(),
+            seen_taskbar_gen: taskbar_generation(),
+            last_taskbar_monitor: 0,
         }
     }
 }
@@ -173,6 +144,8 @@ impl TopPawStage {
         self.applied_topmost = None;
         self.fullscreen_hidden = false;
         self.was_hidden = false;
+        self.vd_pin.reset();
+        self.last_taskbar_monitor = 0;
         *top_paw_hit_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = HitSnapshot::default();
@@ -268,8 +241,31 @@ impl TopPawStage {
             let force_z = self.applied_topmost != Some(topmost) || exited_hidden;
             self.applied_topmost = Some(topmost);
             apply_window_style(hwnd, editing && !effective_hidden, topmost, force_z);
+            let tb_gen = taskbar_generation();
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize;
+            if tb_gen != self.seen_taskbar_gen || mon != self.last_taskbar_monitor {
+                self.seen_taskbar_gen = tb_gen;
+                self.last_taskbar_monitor = mon;
+                remove_from_taskbar(hwnd);
+            }
+            let want_click_through =
+                super::TOP_PAW_CLICK_THROUGH.load(Ordering::Relaxed) && !editing && !effective_hidden;
+            let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let has_trans = (cur_ex & WS_EX_TRANSPARENT.0 as isize) != 0;
+            if want_click_through != has_trans {
+                let next_ex = if want_click_through {
+                    cur_ex | WS_EX_TRANSPARENT.0 as isize
+                } else {
+                    cur_ex & !(WS_EX_TRANSPARENT.0 as isize)
+                };
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+            }
             if keep_topmost {
                 let _ = ensure_topmost_if_buried(hwnd, guard_taskbar);
+            }
+            if !effective_hidden {
+                self.vd_pin
+                    .sync(hwnd, super::pin_across_virtual_desktops_enabled());
             }
         }
 

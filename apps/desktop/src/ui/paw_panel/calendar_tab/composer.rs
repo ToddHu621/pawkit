@@ -458,7 +458,7 @@ impl PawPanelState {
         let chip_galleys: Vec<_> = REMIND_CHIPS
             .iter()
             .map(|&(lbl, val)| {
-                let selected = draft.remind_mins == val;
+                let selected = draft.remind_choice == val;
                 let weight = if selected {
                     Weight::Medium
                 } else {
@@ -482,7 +482,7 @@ impl PawPanelState {
             .clamp(3.0 * s, 8.0 * s);
         let mut chip_x = fields_left;
         for (idx, (&(lbl, val), galley)) in REMIND_CHIPS.iter().zip(chip_galleys).enumerate() {
-            let selected = draft.remind_mins == val;
+            let selected = draft.remind_choice == val;
             let chip_w = galley.size().x + chip_pad_x * 2.0;
             let chip_rect = Rect::from_min_size(Pos2::new(chip_x, chip_top), Vec2::new(chip_w, chip_h));
             let resp = ui
@@ -519,7 +519,7 @@ impl PawPanelState {
                 fg,
             );
             if resp.clicked() {
-                draft.remind_mins = val;
+                draft.remind_choice = val;
             }
             chip_x = chip_rect.right() + chip_gap;
         }
@@ -680,7 +680,7 @@ impl PawPanelState {
                     end_unix,
                     all_day: false,
                     location: draft.location.trim().to_string(),
-                    reminder_mins: draft.remind_mins,
+                    reminder_choice: draft.remind_choice,
                 });
                 self.calendar_selected_day = Some(start_day);
                 self.calendar_view_month = Some(month_start(start_day));

@@ -20,10 +20,12 @@ fn speech_bubble_never_occludes_pet_head_across_all_poses_and_compact_mode() {
     b.automatic = false;
     let mut stage = StageEvaluator::new(atlas, b);
 
-    let mut settings = Settings::default();
-    settings.office_mode = false;
-    settings.stage_scale = 1.0;
-    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
+    let mut settings = Settings {
+        office_mode: false,
+        stage_scale: 1.0,
+        paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
+        ..Settings::default()
+    };
     let mut daily = DailyState::load("2026-11-13");
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -209,10 +211,12 @@ fn drawer_auto_close_non_overlap_no_clipping_and_post_click_shield() {
     behavior.y = 286.0;
     let stage = StageEvaluator::new(atlas, behavior);
 
-    let mut settings = Settings::default();
-    settings.compact_mode = true;
-    settings.office_mode = false;
-    settings.stage_scale = scale;
+    let settings = Settings {
+        compact_mode: true,
+        office_mode: false,
+        stage_scale: scale,
+        ..Settings::default()
+    };
     let mut daily = DailyState::load("2026-11-15");
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -801,19 +805,21 @@ fn drawer_auto_close_non_overlap_no_clipping_and_post_click_shield() {
     let _ = pawkit::shell::native_stage::take_foreground_changed();
     let _ = pawkit::shell::native_stage::take_outside_drawer_dismiss();
     let app_ctx = egui::Context::default();
-    let mut app_settings = Settings::default();
-    app_settings.compact_mode = true;
-    app_settings.office_mode = false;
-    app_settings.stage_scale = scale;
-    app_settings.auto_schedule = false;
-    app_settings.offwork_remind_enabled = false;
-    app_settings.water_enabled = false;
-    app_settings.sedentary_enabled = false;
-    app_settings.system_status_remind = false;
-    app_settings.wechat_flash_enabled = false;
-    app_settings.bluetooth_battery_remind = false;
-    app_settings.weather_enabled = false;
-    app_settings.paw_visibility = pawkit::config::PawVisibility::Hidden;
+    let app_settings = Settings {
+        compact_mode: true,
+        office_mode: false,
+        stage_scale: scale,
+        auto_schedule: false,
+        offwork_remind_enabled: false,
+        water_enabled: false,
+        sedentary_enabled: false,
+        system_status_remind: false,
+        wechat_flash_enabled: false,
+        bluetooth_battery_remind: false,
+        weather_enabled: false,
+        paw_visibility: pawkit::config::PawVisibility::Hidden,
+        ..Settings::default()
+    };
     let mut app = CompanionApp::new(&app_ctx, app_settings, false).unwrap();
     app.last_work_area_px = Some((0, 0, 1920, 1040));
     app.stage.behavior.x = 140.0;

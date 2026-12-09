@@ -1,9 +1,9 @@
+pub mod i18n;
 pub mod island_paint;
 pub mod motion;
 pub mod notch_shape;
 pub(crate) mod office;
 pub mod paw_panel;
-pub(crate) mod settings_studio;
 pub mod settings_view;
 pub mod settings_window;
 pub mod share_card;

@@ -17,7 +17,55 @@ use crate::assist::stock_watch::{
     default_indices, DataFreshness, IntradaySeries, QuoteSnapshot, QuoteStatus, SecurityId,
     StockHolding, StockStateSnapshot,
 };
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::theme::{tfont, tfont_w, tjob, Surface, TypeRole, Weight};
+
+fn stock_home_tab_label(tab: StockHomeTab, loc: AppLocale) -> &'static str {
+    match tab {
+        StockHomeTab::Watchlist => l_loc(loc, "我的自选", "Watchlist"),
+        StockHomeTab::Holdings => l_loc(loc, "我的持仓", "Holdings"),
+        StockHomeTab::DailyPnl => l_loc(loc, "当日收益", "Daily P&L"),
+    }
+}
+
+fn index_display_name(default_name: &'static str, loc: AppLocale) -> &'static str {
+    if !loc.is_english() {
+        return default_name;
+    }
+    match default_name {
+        "上证指数" => "SSE",
+        "深证成指" => "SZSE",
+        "创业板指" => "ChiNext",
+        _ => default_name,
+    }
+}
+
+fn format_shares_label_loc(shares: f64, loc: AppLocale) -> String {
+    if !loc.is_english() {
+        return format_shares_label(shares);
+    }
+    if !shares.is_finite() || shares <= 0.0 {
+        return "0 sh".to_owned();
+    }
+    if (shares - shares.round()).abs() < 1e-4 {
+        format!("{} sh", shares.round() as i64)
+    } else {
+        format!("{shares:.2} sh")
+    }
+}
+
+fn format_market_value_loc(val: Option<f64>, loc: AppLocale) -> String {
+    if !loc.is_english() {
+        return format_market_value(val);
+    }
+    if let Some(v) = val.filter(|v| v.is_finite() && *v >= 1e8) {
+        if v >= 1e9 {
+            return format!("¥{:.2}B", v / 1e9);
+        }
+        return format!("¥{:.1}M", v / 1e6);
+    }
+    format_market_value(val)
+}
 
 impl PawPanelState {
     pub(super) fn render_stock_home(
@@ -62,8 +110,9 @@ impl PawPanelState {
             Vec2::new(avail_w, sec_h),
         );
 
+        let loc = active_locale(ui.ctx());
         let btn_h = 20.0 * s;
-        let add_label = "+ 添加";
+        let add_label = l_loc(loc, "+ 添加", "+ Add");
         let add_w = measure_pill_w(ui, add_label, TypeRole::Caption, Weight::Medium, 8.5 * s, s);
         let add_rect = Rect::from_min_size(
             Pos2::new(sec_rect.right() - add_w, sec_rect.center().y - btn_h * 0.5 - 0.5 * s),
@@ -115,7 +164,11 @@ impl PawPanelState {
             ref_resp = ref_resp.on_hover_cursor(CursorIcon::PointingHand);
         }
         ref_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, !refreshing, "刷新行情")
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                !refreshing,
+                l_loc(loc, "刷新行情", "Refresh quotes"),
+            )
         });
         if ui.is_rect_visible(ref_rect) {
             let hovered = !refreshing && (ref_resp.hovered() || ref_resp.has_focus());
@@ -166,8 +219,9 @@ impl PawPanelState {
         let mut tx = sec_rect.left() + 1.0 * s;
         for tab in StockHomeTab::ALL {
             let active = self.stock_state.home_tab == tab;
+            let tab_lbl = stock_home_tab_label(tab, loc);
             let measure_g = ui.painter().layout_no_wrap(
-                tab.label().to_owned(),
+                tab_lbl.to_owned(),
                 tfont_w(
                     Surface::Panel,
                     tab_role,
@@ -189,7 +243,7 @@ impl PawPanelState {
                 )
                 .on_hover_cursor(CursorIcon::PointingHand);
             resp.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, tab.label())
+                egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, tab_lbl)
             });
             if ui.is_rect_visible(tab_rect) {
                 let hovered = resp.hovered() || resp.has_focus();
@@ -200,7 +254,7 @@ impl PawPanelState {
                 };
                 let g = fit_single_line_galley(
                     ui.painter(),
-                    tab.label(),
+                    tab_lbl,
                     tfont_w(
                         Surface::Panel,
                         tab_role,
@@ -272,11 +326,16 @@ impl PawPanelState {
         s: f32,
         out: &mut PawFrameOutput,
     ) {
+        let loc = active_locale(ui.ctx());
         if cfg.watchlist.is_empty() {
             if ui.is_rect_visible(list_rect) {
                 let hint_g = fit_single_line_galley(
                     ui.painter(),
-                    "添加关注的沪深个股，点击任意标的查看分时与 K 线",
+                    l_loc(
+                        loc,
+                        "添加关注的沪深个股，点击任意标的查看分时与 K 线",
+                        "Add stocks to view intraday & candlestick charts",
+                    ),
                     tfont(Surface::Panel, TypeRole::Callout, s),
                     pal.text_muted,
                     (list_rect.width() - 12.0 * s).max(80.0),
@@ -291,7 +350,7 @@ impl PawPanelState {
                     pal.text_muted,
                 );
             }
-            let cta_label = "添加自选";
+            let cta_label = l_loc(loc, "添加自选", "Add Stock");
             let cta_h = 25.0 * s;
             let cta_w = measure_pill_w(ui, cta_label, TypeRole::Callout, Weight::Medium, 14.0 * s, s)
                 .clamp(82.0 * s, (list_rect.width() - 16.0 * s).max(82.0 * s));
@@ -327,7 +386,11 @@ impl PawPanelState {
             let cy = hdr_rect.center().y;
             let x0 = hdr_rect.left();
 
-            let name_h = ui.painter().layout_no_wrap("名称 / 代码".to_owned(), hdr_font.clone(), pal.text_muted);
+            let name_h = ui.painter().layout_no_wrap(
+                l_loc(loc, "名称 / 代码", "Symbol").to_owned(),
+                hdr_font.clone(),
+                pal.text_muted,
+            );
             paint_crisp_galley(
                 ui.painter(),
                 Pos2::new(x0 + cols.left_x, cy - name_h.size().y * 0.5),
@@ -335,7 +398,11 @@ impl PawPanelState {
                 pal.text_muted,
             );
             if let Some((sl, sr)) = cols.spark_x {
-                let sp_h = ui.painter().layout_no_wrap("分时".to_owned(), hdr_font.clone(), pal.text_muted);
+                let sp_h = ui.painter().layout_no_wrap(
+                    l_loc(loc, "分时", "Trend").to_owned(),
+                    hdr_font.clone(),
+                    pal.text_muted,
+                );
                 paint_crisp_galley(
                     ui.painter(),
                     Pos2::new(x0 + (sl + sr) * 0.5 - sp_h.size().x * 0.5, cy - sp_h.size().y * 0.5),
@@ -343,14 +410,22 @@ impl PawPanelState {
                     pal.text_muted,
                 );
             }
-            let pr_h = ui.painter().layout_no_wrap("现价".to_owned(), hdr_font.clone(), pal.text_muted);
+            let pr_h = ui.painter().layout_no_wrap(
+                l_loc(loc, "现价", "Price").to_owned(),
+                hdr_font.clone(),
+                pal.text_muted,
+            );
             paint_crisp_galley(
                 ui.painter(),
                 Pos2::new(x0 + cols.price_right_x - pr_h.size().x, cy - pr_h.size().y * 0.5),
                 pr_h,
                 pal.text_muted,
             );
-            let pct_h = ui.painter().layout_no_wrap("涨跌幅".to_owned(), hdr_font, pal.text_muted);
+            let pct_h = ui.painter().layout_no_wrap(
+                l_loc(loc, "涨跌幅", "Chg%").to_owned(),
+                hdr_font,
+                pal.text_muted,
+            );
             paint_crisp_galley(
                 ui.painter(),
                 Pos2::new(
@@ -446,11 +521,16 @@ impl PawPanelState {
             super::super::mark_panel_wheel_owned(ui.ctx());
         }
 
+        let loc = active_locale(ui.ctx());
         // 1. Empty Holdings State
         if cfg.holdings.is_empty() {
             if ui.is_rect_visible(list_rect) {
                 let job = tjob(
-                    "记录持仓股数与成本价，自动跟踪持仓与当日收益",
+                    l_loc(
+                        loc,
+                        "记录持仓股数与成本价，自动跟踪持仓与当日收益",
+                        "Log shares & cost to track total & daily P&L",
+                    ),
                     Surface::Panel,
                     TypeRole::Callout,
                     s,
@@ -469,7 +549,7 @@ impl PawPanelState {
                     pal.text_muted,
                 );
             }
-            let cta_label = "添加持仓";
+            let cta_label = l_loc(loc, "添加持仓", "Add Holding");
             let cta_h = 25.0 * s;
             let cta_w = measure_pill_w(ui, cta_label, TypeRole::Callout, Weight::Medium, 14.0 * s, s)
                 .clamp(82.0 * s, (list_rect.width() - 16.0 * s).max(82.0 * s));
@@ -510,21 +590,33 @@ impl PawPanelState {
             let hdr_font = tfont(Surface::Panel, TypeRole::Caption, s);
             let cy = hdr_rect.center().y;
             let x0 = hdr_rect.left();
-            let h1 = ui.painter().layout_no_wrap("名称 / 持仓".to_owned(), hdr_font.clone(), pal.text_muted);
+            let h1 = ui.painter().layout_no_wrap(
+                l_loc(loc, "名称 / 持仓", "Holding").to_owned(),
+                hdr_font.clone(),
+                pal.text_muted,
+            );
             paint_crisp_galley(
                 ui.painter(),
                 Pos2::new(x0 + left_x, cy - h1.size().y * 0.5),
                 h1,
                 pal.text_muted,
             );
-            let h2 = ui.painter().layout_no_wrap("现价 / 市值".to_owned(), hdr_font.clone(), pal.text_muted);
+            let h2 = ui.painter().layout_no_wrap(
+                l_loc(loc, "现价 / 市值", "Price / Val").to_owned(),
+                hdr_font.clone(),
+                pal.text_muted,
+            );
             paint_crisp_galley(
                 ui.painter(),
                 Pos2::new(x0 + mid_right_x - h2.size().x, cy - h2.size().y * 0.5),
                 h2,
                 pal.text_muted,
             );
-            let h3 = ui.painter().layout_no_wrap("持仓盈亏".to_owned(), hdr_font, pal.text_muted);
+            let h3 = ui.painter().layout_no_wrap(
+                l_loc(loc, "持仓盈亏", "Total P&L").to_owned(),
+                hdr_font,
+                pal.text_muted,
+            );
             paint_crisp_galley(
                 ui.painter(),
                 Pos2::new(x0 + pnl_right_x - h3.size().x, cy - h3.size().y * 0.5),
@@ -600,7 +692,11 @@ impl PawPanelState {
                         )
                         .on_hover_cursor(CursorIcon::PointingHand);
                     edit_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "编辑持仓")
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            l_loc(loc, "编辑持仓", "Edit holding"),
+                        )
                     });
                     let del_resp = ui
                         .interact(
@@ -610,7 +706,11 @@ impl PawPanelState {
                         )
                         .on_hover_cursor(CursorIcon::PointingHand);
                     del_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "删除持仓")
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            l_loc(loc, "删除持仓", "Delete holding"),
+                        )
                     });
 
                     let hovered = main_resp.hovered()
@@ -659,7 +759,15 @@ impl PawPanelState {
                             name_g,
                             pal.text_primary,
                         );
-                        let sub_str = format!("{} · 成本{:.2}", format_shares_label(h.shares), h.cost_price);
+                        let sub_str = if loc.is_english() {
+                            format!(
+                                "{} · Cost {:.2}",
+                                format_shares_label_loc(h.shares, loc),
+                                h.cost_price
+                            )
+                        } else {
+                            format!("{} · 成本{:.2}", format_shares_label(h.shares), h.cost_price)
+                        };
                         let sub_g = fit_single_line_galley(
                             &lp,
                             &sub_str,
@@ -676,7 +784,7 @@ impl PawPanelState {
 
                         // Col 2: Bold current price + muted market value (¥51,615)
                         let price_str = if is_suspended {
-                            "停牌".to_owned()
+                            l_loc(loc, "停牌", "Halted").to_owned()
                         } else {
                             format_price(price_opt)
                         };
@@ -697,7 +805,7 @@ impl PawPanelState {
                             if is_suspended { pal.text_muted } else { pal.text_primary },
                         );
                         let mv_g = ui.painter().layout_no_wrap(
-                            format_market_value(mv_opt),
+                            format_market_value_loc(mv_opt, loc),
                             tfont(Surface::Panel, TypeRole::Footnote, s),
                             pal.text_muted,
                         );
@@ -814,10 +922,15 @@ impl PawPanelState {
         s: f32,
         out: &mut PawFrameOutput,
     ) {
+        let loc = active_locale(ui.ctx());
         if cfg.holdings.is_empty() {
             if ui.is_rect_visible(list_rect) {
                 let job = tjob(
-                    "添加持仓后自动核算当日预估收益与个股贡献",
+                    l_loc(
+                        loc,
+                        "添加持仓后自动核算当日预估收益与个股贡献",
+                        "Add holdings to estimate daily P&L & breakdown",
+                    ),
                     Surface::Panel,
                     TypeRole::Callout,
                     s,
@@ -836,7 +949,7 @@ impl PawPanelState {
                     pal.text_muted,
                 );
             }
-            let cta_label = "去添加持仓";
+            let cta_label = l_loc(loc, "去添加持仓", "Add Holding");
             let cta_h = 25.0 * s;
             let cta_w = measure_pill_w(ui, cta_label, TypeRole::Callout, Weight::Medium, 14.0 * s, s)
                 .clamp(86.0 * s, (list_rect.width() - 16.0 * s).max(86.0 * s));
@@ -883,7 +996,7 @@ impl PawPanelState {
 
             // Left: "当日预估收益" caption + big bold signed amount + soft pct pill
             let cap_g = ui.painter().layout_no_wrap(
-                "当日预估收益".to_owned(),
+                l_loc(loc, "当日预估收益", "Est. Daily P&L").to_owned(),
                 tfont(Surface::Panel, TypeRole::Caption, s),
                 pal.text_muted,
             );
@@ -936,12 +1049,12 @@ impl PawPanelState {
 
             // Right: 2 compact aligned rows ("总市值" & "累计盈亏")
             let mv_val_g = ui.painter().layout_no_wrap(
-                format_market_value(summary.total_market_val),
+                format_market_value_loc(summary.total_market_val, loc),
                 tfont_w(Surface::Panel, TypeRole::Callout, Weight::Bold, s),
                 pal.text_primary,
             );
             let mv_lbl_g = ui.painter().layout_no_wrap(
-                "总市值".to_owned(),
+                l_loc(loc, "总市值", "Value").to_owned(),
                 tfont(Surface::Panel, TypeRole::Caption, s),
                 pal.text_muted,
             );
@@ -967,7 +1080,7 @@ impl PawPanelState {
                 cum_col,
             );
             let cum_lbl_g = ui.painter().layout_no_wrap(
-                "累计盈亏".to_owned(),
+                l_loc(loc, "累计盈亏", "Total P&L").to_owned(),
                 tfont(Surface::Panel, TypeRole::Caption, s),
                 pal.text_muted,
             );
@@ -1002,21 +1115,33 @@ impl PawPanelState {
             let hdr_font = tfont(Surface::Panel, TypeRole::Caption, s);
             let cy = hdr_rect.center().y;
             let x0 = hdr_rect.left();
-            let h1 = ui.painter().layout_no_wrap("名称 / 持仓".to_owned(), hdr_font.clone(), pal.text_muted);
+            let h1 = ui.painter().layout_no_wrap(
+                l_loc(loc, "名称 / 持仓", "Holding").to_owned(),
+                hdr_font.clone(),
+                pal.text_muted,
+            );
             paint_crisp_galley(
                 ui.painter(),
                 Pos2::new(x0 + left_x, cy - h1.size().y * 0.5),
                 h1,
                 pal.text_muted,
             );
-            let h2 = ui.painter().layout_no_wrap("当日盈亏".to_owned(), hdr_font.clone(), pal.text_muted);
+            let h2 = ui.painter().layout_no_wrap(
+                l_loc(loc, "当日盈亏", "Daily P&L").to_owned(),
+                hdr_font.clone(),
+                pal.text_muted,
+            );
             paint_crisp_galley(
                 ui.painter(),
                 Pos2::new(x0 + pnl_right_x - h2.size().x, cy - h2.size().y * 0.5),
                 h2,
                 pal.text_muted,
             );
-            let h3 = ui.painter().layout_no_wrap("当日涨跌".to_owned(), hdr_font, pal.text_muted);
+            let h3 = ui.painter().layout_no_wrap(
+                l_loc(loc, "当日涨跌", "Day%").to_owned(),
+                hdr_font,
+                pal.text_muted,
+            );
             paint_crisp_galley(
                 ui.painter(),
                 Pos2::new(x0 + pct_right_x - h3.size().x, cy - h3.size().y * 0.5),
@@ -1134,7 +1259,7 @@ impl PawPanelState {
                         );
                         let sub_g = fit_single_line_galley(
                             &lp,
-                            &format_shares_label(item.shares),
+                            &format_shares_label_loc(item.shares, loc),
                             tfont(Surface::Panel, TypeRole::Footnote, s),
                             pal.text_muted,
                             left_w,
@@ -1183,6 +1308,7 @@ impl PawPanelState {
         s: f32,
         out: &mut PawFrameOutput,
     ) {
+        let loc = active_locale(ui.ctx());
         let radius = 9.0 * s;
         let r_u8 = radius.round().clamp(0.0, 255.0) as u8;
         let col_w = rect.width() / 3.0;
@@ -1192,6 +1318,7 @@ impl PawPanelState {
         }
 
         for (i, (id, default_name)) in default_indices().into_iter().enumerate() {
+            let idx_name = index_display_name(default_name, loc);
             let x0 = rect.left() + col_w * i as f32;
             let x1 = if i == 2 {
                 rect.right()
@@ -1207,7 +1334,7 @@ impl PawPanelState {
                 )
                 .on_hover_cursor(CursorIcon::PointingHand);
             resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), default_name)
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), idx_name)
             });
 
             if ui.is_rect_visible(col_rect) {
@@ -1236,12 +1363,12 @@ impl PawPanelState {
                 let status_tag: Option<&'static str> = quote.and_then(|q| {
                     if matches!(q.status, QuoteStatus::Failed | QuoteStatus::AuthInvalid) {
                         if q.price.is_some() {
-                            Some("旧价")
+                            Some(l_loc(loc, "旧价", "Stale"))
                         } else {
-                            Some("失败")
+                            Some(l_loc(loc, "失败", "Err"))
                         }
                     } else if matches!(q.freshness, DataFreshness::Stale | DataFreshness::Error) {
-                        Some("旧价")
+                        Some(l_loc(loc, "旧价", "Stale"))
                     } else {
                         None
                     }
@@ -1262,7 +1389,7 @@ impl PawPanelState {
                 let name_max_w = (inner.width() - tag_reserve).max(24.0 * s);
                 let name_g = fit_single_line_galley(
                     &clip_painter,
-                    default_name,
+                    idx_name,
                     tfont_w(Surface::Panel, TypeRole::Callout, Weight::Medium, s),
                     pal.text_primary,
                     name_max_w,
@@ -1435,11 +1562,12 @@ impl PawPanelState {
         id: &SecurityId,
         quote: Option<&QuoteSnapshot>,
         intraday: Option<&IntradaySeries>,
-        is_pinned: bool,
+        _is_pinned: bool,
         pal: StockPalette,
         s: f32,
         out: &mut PawFrameOutput,
     ) {
+        let loc = active_locale(ui.ctx());
         let x0 = row.left();
         let del_rect = Rect::from_min_size(
             Pos2::new(x0 + cols.del_left_x, row.center().y - cols.del_sz * 0.5),
@@ -1470,7 +1598,11 @@ impl PawPanelState {
             )
             .on_hover_cursor(CursorIcon::PointingHand);
         del_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "移除自选")
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                l_loc(loc, "移除自选", "Remove stock"),
+            )
         });
 
         let is_focused_row = self.stock_state.focused_row_index == Some(idx);
@@ -1535,7 +1667,7 @@ impl PawPanelState {
 
             // Column 3: Bold dark primary price aligned to cols.price_right_x
             let price_str = if is_suspended {
-                "停牌".to_owned()
+                l_loc(loc, "停牌", "Halted").to_owned()
             } else {
                 format_price(quote.and_then(|q| q.price))
             };
@@ -1562,48 +1694,22 @@ impl PawPanelState {
                 price_ink,
             );
 
-            // Column 1: Bold stock name + optional "常驻" badge on top line, canonical code below
+            // Column 1: Bold stock name on top line, canonical code below
             let left_x = x0 + cols.left_x;
             let left_max_x = x0 + cols.left_max_x;
             let left_w = (left_max_x - left_x).max(24.0 * s);
             let left_clip = Rect::from_min_max(Pos2::new(left_x, row.top()), Pos2::new(left_max_x, row.bottom()));
             let lp = ui.painter().with_clip_rect(left_clip);
 
-            let pin_reserve = if is_pinned { 32.0 * s } else { 0.0 };
             let name_g = fit_single_line_galley(
                 &lp,
                 &display_name,
                 tfont_w(Surface::Panel, TypeRole::Body, Weight::Bold, s),
                 pal.text_primary,
-                (left_w - pin_reserve).max(20.0 * s),
+                left_w.max(20.0 * s),
             );
-            let name_w = name_g.size().x;
             let name_y = row.top() + 2.0 * s;
             paint_crisp_galley(&lp, Pos2::new(left_x, name_y), name_g, pal.text_primary);
-
-            if is_pinned {
-                let badge_h = 14.0 * s;
-                let badge_g = lp.layout_no_wrap(
-                    "常驻".to_owned(),
-                    tfont(Surface::Panel, TypeRole::Caption, s),
-                    pal.pin_fg,
-                );
-                let badge_w = badge_g.size().x + 6.0 * s;
-                let bx = left_x + name_w + 4.0 * s;
-                if bx + badge_w <= left_max_x + 1.0 {
-                    let b_rect = Rect::from_min_size(
-                        Pos2::new(bx, name_y + 0.5 * s),
-                        Vec2::new(badge_w, badge_h),
-                    );
-                    lp.rect_filled(b_rect, badge_h * 0.5, pal.pin_bg);
-                    paint_crisp_galley(
-                        &lp,
-                        b_rect.center() - badge_g.mesh_bounds.center().to_vec2(),
-                        badge_g,
-                        pal.pin_fg,
-                    );
-                }
-            }
 
             let code_g = fit_single_line_galley(
                 &lp,

@@ -152,6 +152,9 @@ mod windows_worker {
                 .spawn(move || {
                     let apartment = WorkerApartment::enter();
                     let mut audio = AudioReader::default();
+                    let mut published_audio: Option<super::super::model::AudioOutput> = None;
+                    let mut pending_audio_endpoint: Option<String> = None;
+                    let mut audio_none_streak: u8 = 0;
                     let mut generation = 0_u64;
                     let mut last_reliable = None::<Instant>;
 
@@ -222,8 +225,49 @@ mod windows_worker {
                                 != Some((caps_now, num_now));
 
                             if legacy_due || lock_changed {
+                                let raw_output = apartment.as_ref().and_then(|_| audio.read());
+                                let stabilized_output = match raw_output {
+                                    Some(next) => {
+                                        audio_none_streak = 0;
+                                        match published_audio.as_ref() {
+                                            None => {
+                                                pending_audio_endpoint = None;
+                                                published_audio = Some(next.clone());
+                                                Some(next)
+                                            }
+                                            Some(cur) if cur.endpoint == next.endpoint => {
+                                                // 同一端点音量/静音变化立即透传
+                                                pending_audio_endpoint = None;
+                                                published_audio = Some(next.clone());
+                                                Some(next)
+                                            }
+                                            Some(_) => {
+                                                // 端点 GUID 变化需连续两次轮询（~240ms）确认，过滤蓝牙音频单帧瞬态抖动
+                                                if pending_audio_endpoint.as_deref()
+                                                    == Some(next.endpoint.as_str())
+                                                {
+                                                    pending_audio_endpoint = None;
+                                                    published_audio = Some(next.clone());
+                                                    Some(next)
+                                                } else {
+                                                    pending_audio_endpoint =
+                                                        Some(next.endpoint.clone());
+                                                    published_audio.clone()
+                                                }
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        pending_audio_endpoint = None;
+                                        audio_none_streak = audio_none_streak.saturating_add(1);
+                                        if audio_none_streak >= 3 {
+                                            published_audio = None;
+                                        }
+                                        published_audio.clone()
+                                    }
+                                };
                                 let status = SystemStatus {
-                                    output: apartment.as_ref().and_then(|_| audio.read()),
+                                    output: stabilized_output,
                                     caps_lock: caps_now,
                                     num_lock: num_now,
                                 };
@@ -257,6 +301,9 @@ mod windows_worker {
                             last_reliable = None;
                             last_legacy_poll = None;
                             audio = AudioReader::default();
+                            published_audio = None;
+                            pending_audio_endpoint = None;
+                            audio_none_streak = 0;
                             if let Ok(mut value) = legacy_out.lock() {
                                 *value = None;
                             }

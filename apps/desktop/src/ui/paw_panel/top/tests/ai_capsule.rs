@@ -70,6 +70,7 @@ fn ai_sessions_capsule_badge_is_zero_width_when_disabled_and_opens_sessions_on_c
         last_scan_ts: Some(ts),
         last_error: None,
         generation: 1,
+        ..Default::default()
     });
     let idle_snap = Arc::new(AgentSessionSnapshot {
         enabled: true,
@@ -152,8 +153,10 @@ fn ai_sessions_capsule_badge_is_zero_width_when_disabled_and_opens_sessions_on_c
         paw_reduce_motion: true,
         ..Default::default()
     };
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
 
     // 1. Disabled by default -> 0.0pt width contribution even with active snapshot
     let _ = run_step(&mut panel, &settings, &mut daily, None, None, 0.02);
@@ -616,8 +619,10 @@ fn capsule_shows_all_enabled_ai_quota_rings_and_routes_clicks_per_ring() {
         "2 枚 AI 额度环总宽应精确等于 2*23 + 5 = 51pt"
     );
 
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     panel.set_ai_sessions_snapshot(Some(Arc::new(AgentSessionSnapshot {
         enabled: true,
         sessions: vec![AgentSession {
@@ -792,8 +797,10 @@ fn ai_quota_low_red_dot_clears_after_viewing_quota_while_ring_keeps_critical_tra
     let clip_svc = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::default();
 
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     panel.set_ai_quota_snapshot(build_ai_quota_snapshot(
         "acc-low",
         2.0,
@@ -832,11 +839,13 @@ fn ai_quota_low_red_dot_clears_after_viewing_quota_while_ring_keeps_critical_tra
     let preview_ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&preview_ctx);
     set_desktop_skin(&preview_ctx, skin);
-    let mut preview_panel = PawPanelState::default();
-    preview_panel.open = true;
-    preview_panel.active_tab = PawTab::AiQuota;
-    preview_panel.ai_subtab = AiSubTab::Quota;
-    preview_panel.ai_quota_snapshot = panel.ai_quota_snapshot.clone();
+    let mut preview_panel = PawPanelState {
+        open: true,
+        active_tab: PawTab::AiQuota,
+        ai_subtab: AiSubTab::Quota,
+        ai_quota_snapshot: panel.ai_quota_snapshot.clone(),
+        ..Default::default()
+    };
     let _ = preview_ctx.run(
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 200.0))),
@@ -907,8 +916,10 @@ fn ai_quota_sessions_subtab_does_not_clear_dot_and_clicking_capsule_ring_opens_q
     let clip_svc = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::default();
 
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     panel.set_ai_quota_snapshot(build_ai_quota_snapshot(
         "acc-low",
         12.0,
@@ -1069,8 +1080,10 @@ fn ai_quota_red_dot_rearms_after_recovery_or_new_reset_window() {
     let clip_svc = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::default();
 
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     panel.set_ai_quota_snapshot(build_ai_quota_snapshot(
         "acc-low",
         12.0,
@@ -1202,8 +1215,10 @@ fn ai_quota_low_remind_disabled_and_exact_threshold_control_red_dot() {
 
     // 1. low_quota_remind == false suppresses red dot even when remaining_pct <= threshold.
     let mut settings = make_ai_quota_test_settings("acc-low", 20, false);
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     panel.set_ai_quota_snapshot(build_ai_quota_snapshot(
         "acc-low",
         5.0,
@@ -1385,8 +1400,10 @@ fn capsule_ai_session_pills_and_merged_rings_route_to_exact_provider_filter() {
         is_stale_running: false,
     };
 
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     panel.set_ai_sessions_snapshot(Some(Arc::new(AgentSessionSnapshot {
         enabled: true,
         sessions: vec![

@@ -5,6 +5,7 @@ use crate::assist::ai_quota::{
     format_compact_tokens, format_money, AiAccount, AiAccountSnapshot, AiAccountStatus,
     AiDisplayMode, AiQuotaWindow,
 };
+use crate::ui::i18n::{l_loc, AppLocale};
 use chrono::{Datelike, TimeZone, Weekday};
 
 /// 选取主视图展示的核心配额窗口（保证左环百分比、左标题与重置时间 100% 同源）：
@@ -60,6 +61,10 @@ fn short_pool_chip_label(label: &str) -> String {
         "7天",
         " 本月",
         "本月",
+        " Weekly",
+        " Wk",
+        " 7d",
+        " Monthly",
     ] {
         if let Some(prefix) = trimmed.strip_suffix(suffix) {
             let p = prefix.trim().trim_end_matches('·').trim();
@@ -94,14 +99,77 @@ pub(super) fn collect_weekly_switch_options(windows: &[AiQuotaWindow]) -> Vec<(&
     opts
 }
 
+fn localize_window_label_en(label: &str) -> String {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return "Quota".to_string();
+    }
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    match compact.as_str() {
+        "7天" | "周额度" | "本周" | "7天额度" => return "7-Day".to_string(),
+        "5小时" | "5小时额度" => return "5-Hour".to_string(),
+        "24小时" | "1天" | "今日" | "24小时额度" => return "24-Hour".to_string(),
+        "30天" | "月额度" | "本月" | "30天额度" => return "30-Day".to_string(),
+        _ => {}
+    }
+    for (suffix, en_suffix) in [
+        (" 本周", " Wk"),
+        ("本周", " Wk"),
+        (" 周额度", " Wk"),
+        ("周额度", " Wk"),
+        (" 本月", " Mo"),
+        ("本月", " Mo"),
+        (" 月额度", " Mo"),
+        ("月额度", " Mo"),
+        (" 今日", " Today"),
+        ("今日", " Today"),
+        (" 5 小时", " 5h"),
+        (" 5小时", " 5h"),
+        ("5小时", " 5h"),
+        (" 24 小时", " 24h"),
+        (" 24小时", " 24h"),
+        ("24小时", " 24h"),
+        (" 7 天", " 7d"),
+        (" 7天", " 7d"),
+        ("7天", " 7d"),
+        (" 30 天", " 30d"),
+        (" 30天", " 30d"),
+        ("30天", " 30d"),
+        ("额度", ""),
+        ("配额", ""),
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(suffix) {
+            let p = prefix.trim().trim_end_matches('·').trim();
+            if !p.is_empty() {
+                return format!("{p}{en_suffix}");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 /// 将短窗口标签规范化为清晰可读的主标题（如 `"7天"` -> `"7 天额度"`，`"5小时"` -> `"5 小时额度"`；
 /// 已包含模型池与周期的复合标签如 `"Claude/GPT 本周"` / `"Gemini 5 小时"` 直接保留原义避免冗余截断）。
 pub(crate) fn format_primary_window_title(win: &AiQuotaWindow) -> String {
+    format_primary_window_title_for(win, AppLocale::ZhCn)
+}
+
+#[allow(dead_code)]
+pub(crate) fn format_primary_window_title_for(win: &AiQuotaWindow, locale: AppLocale) -> String {
     let trimmed = win.label.trim();
     if trimmed.is_empty() {
-        return "当前额度".to_string();
+        return l_loc(locale, "当前额度", "Current Quota").to_string();
     }
     let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if locale.is_english() {
+        return match compact.as_str() {
+            "7天" | "周额度" | "本周" | "7天额度" => "7-Day Quota".to_string(),
+            "5小时" | "5小时额度" => "5-Hour Quota".to_string(),
+            "24小时" | "1天" | "今日" | "24小时额度" => "24-Hour Quota".to_string(),
+            "30天" | "月额度" | "本月" | "30天额度" => "30-Day Quota".to_string(),
+            _ => localize_window_label_en(trimmed),
+        };
+    }
     match compact.as_str() {
         "7天" | "周额度" | "本周" | "7天额度" => "7 天额度".to_string(),
         "5小时" | "5小时额度" => "5 小时额度".to_string(),
@@ -130,6 +198,15 @@ pub(crate) fn format_primary_window_title(win: &AiQuotaWindow) -> String {
 
 /// 格式化重置时间（如 `周三 03:41 重置`；同一自然日则显示 `今日 HH:MM 重置`；无时间戳时返回空串）。
 pub(crate) fn format_reset_schedule(reset_at_ts: Option<i64>, now_ts: i64) -> String {
+    format_reset_schedule_for(reset_at_ts, now_ts, AppLocale::ZhCn)
+}
+
+#[allow(dead_code)]
+pub(crate) fn format_reset_schedule_for(
+    reset_at_ts: Option<i64>,
+    now_ts: i64,
+    locale: AppLocale,
+) -> String {
     let Some(reset_ts) = reset_at_ts else {
         return String::new();
     };
@@ -139,8 +216,24 @@ pub(crate) fn format_reset_schedule(reset_at_ts: Option<i64>, now_ts: i64) -> St
     let hm = reset_dt.format("%H:%M");
     if let Some(now_dt) = Local.timestamp_opt(now_ts, 0).single() {
         if reset_dt.date_naive() == now_dt.date_naive() {
-            return format!("今日 {hm} 重置");
+            return if locale.is_english() {
+                format!("Resets today {hm}")
+            } else {
+                format!("今日 {hm} 重置")
+            };
         }
+    }
+    if locale.is_english() {
+        let wd = match reset_dt.weekday() {
+            Weekday::Mon => "Mon",
+            Weekday::Tue => "Tue",
+            Weekday::Wed => "Wed",
+            Weekday::Thu => "Thu",
+            Weekday::Fri => "Fri",
+            Weekday::Sat => "Sat",
+            Weekday::Sun => "Sun",
+        };
+        return format!("Resets {wd} {hm}");
     }
     let wd = match reset_dt.weekday() {
         Weekday::Mon => "周一",
@@ -160,8 +253,18 @@ pub(crate) fn format_strip_status_text(
     refreshing: bool,
     recent_hint: bool,
 ) -> (String, bool) {
+    format_strip_status_text_for(status, refreshing, recent_hint, AppLocale::ZhCn)
+}
+
+#[allow(dead_code)]
+pub(crate) fn format_strip_status_text_for(
+    status: Option<&AiAccountStatus>,
+    refreshing: bool,
+    recent_hint: bool,
+    locale: AppLocale,
+) -> (String, bool) {
     if refreshing {
-        return ("同步中…".to_string(), false);
+        return (l_loc(locale, "同步中…", "Syncing…").to_string(), false);
     }
     match status {
         Some(AiAccountStatus::Stale { snapshot, .. }) => {
@@ -174,8 +277,15 @@ pub(crate) fn format_strip_status_text(
                 })
                 .flatten();
             match hm {
-                Some(t) => (format!("缓存 {t}"), true),
-                None => ("缓存记录".to_string(), true),
+                Some(t) => (
+                    if locale.is_english() {
+                        format!("Cached {t}")
+                    } else {
+                        format!("缓存 {t}")
+                    },
+                    true,
+                ),
+                None => (l_loc(locale, "缓存记录", "Cached").to_string(), true),
             }
         }
         Some(AiAccountStatus::Live(snap)) => {
@@ -188,16 +298,25 @@ pub(crate) fn format_strip_status_text(
                 })
                 .flatten();
             match hm {
-                Some(t) => (format!("{t} 更新"), false),
-                None => ("已同步".to_string(), false),
+                Some(t) => (
+                    if locale.is_english() {
+                        format!("Upd {t}")
+                    } else {
+                        format!("{t} 更新")
+                    },
+                    false,
+                ),
+                None => (l_loc(locale, "已同步", "Synced").to_string(), false),
             }
         }
-        Some(AiAccountStatus::Error(_)) => ("同步异常".to_string(), false),
+        Some(AiAccountStatus::Error(_)) => {
+            (l_loc(locale, "同步异常", "Sync err").to_string(), false)
+        }
         Some(AiAccountStatus::Loading) | None => {
             if recent_hint {
-                ("已同步".to_string(), false)
+                (l_loc(locale, "已同步", "Synced").to_string(), false)
             } else {
-                ("同步中…".to_string(), false)
+                (l_loc(locale, "同步中…", "Syncing…").to_string(), false)
             }
         }
     }
@@ -231,24 +350,72 @@ pub(super) fn build_right_detail_model_with_primary(
     mode: AiDisplayMode,
     primary_win: Option<&AiQuotaWindow>,
 ) -> RightDetailModel {
-    // Case A: 本机 Token（优先对齐图 1）
+    build_right_detail_model_with_primary_for(acc, snap, mode, primary_win, AppLocale::ZhCn)
+}
+
+#[allow(dead_code)]
+pub(super) fn build_right_detail_model_with_primary_for(
+    acc: &AiAccount,
+    snap: &AiAccountSnapshot,
+    mode: AiDisplayMode,
+    primary_win: Option<&AiQuotaWindow>,
+    locale: AppLocale,
+) -> RightDetailModel {
+    // Case A: 本机 Token（优先对齐图 1，并按需附加公开单价 USD 估算与主力模型分解）
     if let Some(tok) = &snap.local_tokens {
+        let today_val = if tok.today_cost_usd >= 0.01 {
+            format!(
+                "{} · {}",
+                format_compact_tokens(tok.today_tokens),
+                format_money("$", tok.today_cost_usd)
+            )
+        } else {
+            format_compact_tokens(tok.today_tokens)
+        };
+        let week_val = if tok.week_cost_usd >= 0.01 {
+            format!(
+                "{} · {}",
+                format_compact_tokens(tok.week_tokens),
+                format_money("$", tok.week_cost_usd)
+            )
+        } else {
+            format_compact_tokens(tok.week_tokens)
+        };
+        let mut rows = vec![
+            DetailMetricRow {
+                label: l_loc(locale, "今日", "Today").to_string(),
+                value: today_val,
+                alert_used_pct: None,
+                select_window_label: None,
+            },
+            DetailMetricRow {
+                label: l_loc(locale, "近 7 天", "Last 7d").to_string(),
+                value: week_val,
+                alert_used_pct: None,
+                select_window_label: None,
+            },
+        ];
+        if let Some(top_m) = tok.by_model.first() {
+            let short_lbl: String = top_m.model.chars().take(14).collect();
+            let val = if top_m.week_cost_usd >= 0.01 {
+                format!(
+                    "{} · {}",
+                    format_compact_tokens(top_m.week_tokens),
+                    format_money("$", top_m.week_cost_usd)
+                )
+            } else {
+                format_compact_tokens(top_m.week_tokens)
+            };
+            rows.push(DetailMetricRow {
+                label: short_lbl,
+                value: val,
+                alert_used_pct: None,
+                select_window_label: None,
+            });
+        }
         return RightDetailModel {
-            title: "本机 Token",
-            rows: vec![
-                DetailMetricRow {
-                    label: "今日".to_string(),
-                    value: format_compact_tokens(tok.today_tokens),
-                    alert_used_pct: None,
-                    select_window_label: None,
-                },
-                DetailMetricRow {
-                    label: "近 7 天".to_string(),
-                    value: format_compact_tokens(tok.week_tokens),
-                    alert_used_pct: None,
-                    select_window_label: None,
-                },
-            ],
+            title: l_loc(locale, "本机 Token", "Local Tokens"),
+            rows,
         };
     }
 
@@ -290,8 +457,13 @@ pub(super) fn build_right_detail_model_with_primary(
                 } else {
                     format!("{:.0}%", win.display_pct(mode).round())
                 };
+                let display_label = if locale.is_english() {
+                    localize_window_label_en(&win.label)
+                } else {
+                    win.label.clone()
+                };
                 DetailMetricRow {
-                    label: win.label.clone(),
+                    label: display_label,
                     value: val,
                     alert_used_pct: (win.remaining_pct <= 0.05 || used >= 70.0).then_some(used),
                     select_window_label: Some(win.label.clone()),
@@ -299,7 +471,7 @@ pub(super) fn build_right_detail_model_with_primary(
             })
             .collect();
         return RightDetailModel {
-            title: "窗口明细",
+            title: l_loc(locale, "窗口明细", "Windows"),
             rows,
         };
     }
@@ -308,54 +480,59 @@ pub(super) fn build_right_detail_model_with_primary(
     if let Some(wallet) = &snap.wallet {
         let depleted = !wallet.unlimited && wallet.remaining <= 0.0;
         let bal_val = if wallet.unlimited {
-            "无限".to_string()
+            l_loc(locale, "无限", "Unlimited").to_string()
         } else {
             format_money(&wallet.currency_symbol, wallet.remaining)
         };
         let mut rows = vec![DetailMetricRow {
-            label: "当前余额".to_string(),
+            label: l_loc(locale, "当前余额", "Balance").to_string(),
             value: bal_val,
             alert_used_pct: depleted.then_some(100.0),
             select_window_label: None,
         }];
         if let Some(d) = wallet.today_spend {
             rows.push(DetailMetricRow {
-                label: "今日消耗".to_string(),
+                label: l_loc(locale, "今日消耗", "Today").to_string(),
                 value: format_money(&wallet.currency_symbol, d),
                 alert_used_pct: None,
                 select_window_label: None,
             });
         } else if let Some(m) = wallet.month_spend {
             rows.push(DetailMetricRow {
-                label: "本月消耗".to_string(),
+                label: l_loc(locale, "本月消耗", "Month").to_string(),
                 value: format_money(&wallet.currency_symbol, m),
                 alert_used_pct: None,
                 select_window_label: None,
             });
         } else if let Some(g) = wallet.granted {
             rows.push(DetailMetricRow {
-                label: "赠金".to_string(),
+                label: l_loc(locale, "赠金", "Bonus").to_string(),
                 value: format_money(&wallet.currency_symbol, g),
                 alert_used_pct: None,
                 select_window_label: None,
             });
         } else if let Some(t) = wallet.topped_up {
             rows.push(DetailMetricRow {
-                label: if t < 0.0 { "现金" } else { "充值" }.to_string(),
+                label: if t < 0.0 {
+                    l_loc(locale, "现金", "Cash")
+                } else {
+                    l_loc(locale, "充值", "Top-up")
+                }
+                .to_string(),
                 value: format_money(&wallet.currency_symbol, t),
                 alert_used_pct: None,
                 select_window_label: None,
             });
         } else {
             rows.push(DetailMetricRow {
-                label: "满额基准".to_string(),
+                label: l_loc(locale, "满额基准", "Target").to_string(),
                 value: format_money(&wallet.currency_symbol, acc.target_balance),
                 alert_used_pct: None,
                 select_window_label: None,
             });
         }
         return RightDetailModel {
-            title: "账户余额",
+            title: l_loc(locale, "账户余额", "Balance"),
             rows,
         };
     }
@@ -364,13 +541,13 @@ pub(super) fn build_right_detail_model_with_primary(
     if let Some(win) = snap.windows.first() {
         let row1 = match mode {
             AiDisplayMode::Remaining => DetailMetricRow {
-                label: "已用占比".to_string(),
+                label: l_loc(locale, "已用占比", "Used").to_string(),
                 value: format!("{:.0}%", win.used_pct().round()),
                 alert_used_pct: (win.used_pct() >= 70.0).then_some(win.used_pct()),
                 select_window_label: None,
             },
             AiDisplayMode::Used => DetailMetricRow {
-                label: "可用占比".to_string(),
+                label: l_loc(locale, "可用占比", "Left").to_string(),
                 value: format!("{:.0}%", win.remaining_pct.clamp(0.0, 100.0).round()),
                 alert_used_pct: (win.remaining_pct <= 30.0).then_some(win.used_pct()),
                 select_window_label: None,
@@ -378,8 +555,8 @@ pub(super) fn build_right_detail_model_with_primary(
         };
         let row2 = if let Some((rem, lim, unit)) = &win.count_detail {
             let (lbl, num) = match mode {
-                AiDisplayMode::Remaining => ("剩余次数", *rem),
-                AiDisplayMode::Used => ("已用次数", (lim - rem).max(0.0)),
+                AiDisplayMode::Remaining => (l_loc(locale, "剩余次数", "Left"), *rem),
+                AiDisplayMode::Used => (l_loc(locale, "已用次数", "Used"), (lim - rem).max(0.0)),
             };
             DetailMetricRow {
                 label: lbl.to_string(),
@@ -389,9 +566,9 @@ pub(super) fn build_right_detail_model_with_primary(
             }
         } else {
             DetailMetricRow {
-                label: "当前方案".to_string(),
+                label: l_loc(locale, "当前方案", "Plan").to_string(),
                 value: if snap.plan.trim().is_empty() {
-                    "实时同步".to_string()
+                    l_loc(locale, "实时同步", "Live").to_string()
                 } else {
                     snap.plan.trim().to_string()
                 },
@@ -400,24 +577,24 @@ pub(super) fn build_right_detail_model_with_primary(
             }
         };
         return RightDetailModel {
-            title: "配额详情",
+            title: l_loc(locale, "配额详情", "Details"),
             rows: vec![row1, row2],
         };
     }
 
     RightDetailModel {
-        title: "配额详情",
+        title: l_loc(locale, "配额详情", "Details"),
         rows: vec![
             DetailMetricRow {
-                label: "状态".to_string(),
-                value: "已同步".to_string(),
+                label: l_loc(locale, "状态", "Status").to_string(),
+                value: l_loc(locale, "已同步", "Synced").to_string(),
                 alert_used_pct: None,
                 select_window_label: None,
             },
             DetailMetricRow {
-                label: "方案".to_string(),
+                label: l_loc(locale, "方案", "Plan").to_string(),
                 value: if snap.plan.trim().is_empty() {
-                    "实时同步".to_string()
+                    l_loc(locale, "实时同步", "Live").to_string()
                 } else {
                     snap.plan.trim().to_string()
                 },
@@ -444,9 +621,20 @@ pub(super) fn hero_ring_metrics_for_window(
     acc: &AiAccount,
     mode: AiDisplayMode,
 ) -> (f32, f32, String, String, bool) {
+    hero_ring_metrics_for_window_for(primary_win, snap, acc, mode, AppLocale::ZhCn)
+}
+
+#[allow(dead_code)]
+pub(super) fn hero_ring_metrics_for_window_for(
+    primary_win: Option<&AiQuotaWindow>,
+    snap: &AiAccountSnapshot,
+    acc: &AiAccount,
+    mode: AiDisplayMode,
+    locale: AppLocale,
+) -> (f32, f32, String, String, bool) {
     let mode_sub = match mode {
-        AiDisplayMode::Remaining => "可用额度",
-        AiDisplayMode::Used => "已用额度",
+        AiDisplayMode::Remaining => l_loc(locale, "可用额度", "Left"),
+        AiDisplayMode::Used => l_loc(locale, "已用额度", "Used"),
     };
 
     if let Some(win) = primary_win {
@@ -455,7 +643,7 @@ pub(super) fn hero_ring_metrics_for_window(
         let shown = win.display_pct(mode).clamp(0.0, 100.0);
         let pct_int = shown.round() as i32;
         let sub = if depleted && mode == AiDisplayMode::Remaining {
-            "已用尽".to_string()
+            l_loc(locale, "已用尽", "Depleted").to_string()
         } else {
             mode_sub.to_string()
         };
@@ -464,13 +652,31 @@ pub(super) fn hero_ring_metrics_for_window(
 
     if let Some(w) = &snap.wallet {
         if w.unlimited {
-            return (1.0, 0.0, "∞".to_string(), "无限额度".to_string(), false);
+            return (
+                1.0,
+                0.0,
+                "∞".to_string(),
+                l_loc(locale, "无限额度", "Unlimited").to_string(),
+                false,
+            );
         }
         if w.remaining < 0.0 {
-            return (0.0, 100.0, "欠费".to_string(), "需充值".to_string(), true);
+            return (
+                0.0,
+                100.0,
+                l_loc(locale, "欠费", "Due").to_string(),
+                l_loc(locale, "需充值", "Top up").to_string(),
+                true,
+            );
         }
         if w.remaining <= 0.0 {
-            return (0.0, 100.0, "0%".to_string(), "已耗尽".to_string(), true);
+            return (
+                0.0,
+                100.0,
+                "0%".to_string(),
+                l_loc(locale, "已耗尽", "Empty").to_string(),
+                true,
+            );
         }
         let rem_pct =
             ((w.remaining / acc.target_balance.max(1.0)) * 100.0).clamp(0.0, 100.0) as f32;
@@ -499,7 +705,7 @@ pub(super) fn hero_ring_metrics_for_window(
             frac,
             0.0,
             format_compact_tokens(tok.today_tokens),
-            "今日用量".to_string(),
+            l_loc(locale, "今日用量", "Today").to_string(),
             false,
         );
     }

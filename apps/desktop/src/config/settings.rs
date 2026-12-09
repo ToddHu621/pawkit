@@ -2,10 +2,10 @@
 
 use super::{
     atomic_write, config_dir, default_care_tasks, CapsuleWidget, CareTask, ConfigBackupBundle,
-    DesktopSkinPreset, EdgeDock, FoodTracker, OfficeDeskColors, PawAnchorMode, PawColor,
-    PawMusicBarMode, PawPreset, PawTab, PawTopShape, PawVisibility, PetDisplayMode, PetProfile,
-    ReminderGroup, ReminderRoute, ReminderRouting, SettingsTheme, ToolboxConfig,
-    CONFIG_BACKUP_FORMAT, CONFIG_BACKUP_VERSION,
+    DesktopSkinPreset, EdgeDock, FoodTracker, IslandSoundConfig, OfficeDeskColors, PawAnchorMode,
+    PawColor, PawMusicBarMode, PawPreset, PawTab, PawTopShape, PawVisibility, PerfCoreDisplayMode,
+    PetDisplayMode, PetProfile, ReminderGroup, ReminderRoute, ReminderRouting, SettingsTheme,
+    ToolboxConfig, CONFIG_BACKUP_FORMAT, CONFIG_BACKUP_VERSION,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,18 @@ pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
 
 fn default_legacy_schema_version() -> u32 {
     1
+}
+
+fn default_clipboard_retention_days() -> u16 {
+    30
+}
+
+fn default_wireless_warn_pct() -> u8 {
+    25
+}
+
+fn default_wireless_critical_pct() -> u8 {
+    15
 }
 
 fn deserialize_plugin_configs_lossy<'de, D>(
@@ -113,6 +125,8 @@ pub struct Settings {
     pub paw_topmost: Option<bool>,
     pub hide_in_fullscreen: bool,
     pub render_compat: bool,
+    #[serde(default)]
+    pub render_prefer_vulkan: bool,
     pub render_compat_reason: String,
     pub settings_theme: SettingsTheme,
     #[serde(default)]
@@ -141,6 +155,12 @@ pub struct Settings {
     pub paw_emphasis_enabled: bool,
     #[serde(default = "default_true_flag")]
     pub paw_top_auto_avoid: bool,
+    #[serde(default)]
+    pub paw_avoid_full_hide: bool,
+    #[serde(default)]
+    pub paw_click_through_mode: bool,
+    #[serde(default = "default_true_flag")]
+    pub paw_hotkey_enabled: bool,
     pub paw_top_avoid_browsers: bool,
     pub paw_top_avoid_apps: Vec<String>,
     #[serde(default = "default_paw_free_return_mins")]
@@ -157,6 +177,8 @@ pub struct Settings {
     #[serde(default = "default_true_flag")]
     pub paw_treasure_bag_events: bool,
     pub reminder_routing: ReminderRouting,
+    #[serde(default)]
+    pub island_sound: IslandSoundConfig,
 
     // 宠物档案与日常自主陪伴
     pub profile: PetProfile,
@@ -186,6 +208,10 @@ pub struct Settings {
     pub care_tasks: Vec<CareTask>,
     pub food: FoodTracker,
     pub weather_enabled: bool,
+    #[serde(default)]
+    pub weather_source: crate::care::WeatherSource,
+    #[serde(default)]
+    pub qweather_api_host: String,
     pub weather_alerts_enabled: bool,
     pub office_city: String,
     #[serde(default)]
@@ -202,6 +228,10 @@ pub struct Settings {
     pub lyrics_local_dir: String,
     #[serde(default)]
     pub lyrics_online_default_v2: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_pinned_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub music_ignored_apps: Vec<String>,
     pub calendar_enabled: bool,
     pub calendar_network_enabled: bool,
     pub calendar_local_ics_path: String,
@@ -239,6 +269,16 @@ pub struct Settings {
     pub bluetooth_connection_remind: bool,
     pub bluetooth_battery_remind: bool,
     pub safe_clipboard_enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub clipboard_click_to_paste: bool,
+    #[serde(default = "default_clipboard_retention_days")]
+    pub clipboard_retention_days: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clipboard_ignored_apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clipboard_snippets: Vec<crate::assist::safe_clipboard::ClipSnippet>,
+    #[serde(default)]
+    pub shelf_swap_drag_buttons: bool,
     pub mail_otp: crate::assist::mail_otp::MailOtpConfig,
     #[serde(default)]
     pub ai_quota: crate::assist::ai_quota::AiQuotaConfig,
@@ -246,6 +286,14 @@ pub struct Settings {
     pub ai_sessions: crate::assist::ai_sessions::AiSessionsConfig,
     #[serde(default)]
     pub stock_watch: crate::assist::stock_watch::StockWatchConfig,
+    #[serde(default = "default_true_flag")]
+    pub perf_monitor_enabled: bool,
+    #[serde(default)]
+    pub perf_core_display: PerfCoreDisplayMode,
+    #[serde(default)]
+    pub perf_show_remaining: bool,
+    #[serde(default)]
+    pub perf_traffic_period_days: u8,
     #[serde(default)]
     pub toolbox: ToolboxConfig,
     #[serde(default)]
@@ -254,6 +302,8 @@ pub struct Settings {
     pub wireless_tab_migrated_v1: bool,
     #[serde(default)]
     pub toolbox_tab_migrated_v1: bool,
+    #[serde(default)]
+    pub perf_tab_migrated_v1: bool,
     pub active_petpack_dir: String,
 
     // 顶部灵动胶囊组件编排与无线设备常驻配置
@@ -282,11 +332,25 @@ pub struct Settings {
     #[serde(default)]
     pub capsule_show_stock: bool,
     #[serde(default)]
+    pub capsule_show_input_lamp: bool,
+    #[serde(default)]
+    pub capsule_perf_metrics: Vec<crate::assist::PerfMetricKind>,
+    #[serde(default)]
     pub capsule_wireless_ring_only: bool,
     #[serde(default)]
     pub capsule_wireless_pinned: Vec<String>,
     #[serde(default)]
     pub capsule_wireless_only_selected: bool,
+    #[serde(default = "default_wireless_warn_pct")]
+    pub wireless_warn_pct: u8,
+    #[serde(default = "default_wireless_critical_pct")]
+    pub wireless_critical_pct: u8,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wireless_device_aliases: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wireless_hidden_devices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wireless_device_order: Vec<String>,
 
     // 插件化架构 v2 扩展域（向后兼容 v1 无损升级）
     #[serde(default = "default_legacy_schema_version")]
@@ -320,6 +384,8 @@ pub struct Settings {
     #[serde(default)]
     pub oled_pixel_shift: bool,
     #[serde(default = "default_true_flag")]
+    pub pin_across_virtual_desktops: bool,
+    #[serde(default = "default_true_flag")]
     pub backdrop_luma_adapt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_skin_opacity_pct: Option<u8>,
@@ -329,10 +395,40 @@ pub struct Settings {
     pub notice_api_enabled: bool,
     #[serde(default = "default_notice_api_port")]
     pub notice_api_port: u16,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub mcp_allow_notify: bool,
+    #[serde(default = "default_true_flag")]
+    pub mcp_allow_calendar_create: bool,
+    #[serde(default = "default_true_flag")]
+    pub mcp_allow_todo_add: bool,
+    #[serde(default = "default_true_flag")]
+    pub mcp_allow_todo_manage: bool,
     #[serde(default = "default_true_flag")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub auto_install_update_on_exit: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ignored_update_version: String,
+    #[serde(default)]
+    pub locale: crate::ui::i18n::AppLocale,
+
+    // 全屏防打扰、双击修饰键唤起、灵动岛上下文感知与按需调试日志（v3 原生交互升级）
+    #[serde(default)]
+    pub game_mode_enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub ignore_hotkeys_on_fullscreen: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wakeup_blacklist_apps: Vec<String>,
+    #[serde(default)]
+    pub double_tap_modifier: crate::shell::quick_trigger::DoubleTapModifier,
+    #[serde(default)]
+    pub double_tap_action: crate::shell::quick_trigger::DoubleTapAction,
+    #[serde(default = "default_true_flag")]
+    pub context_capsule_enabled: bool,
+    #[serde(default)]
+    pub debug_logging_enabled: bool,
 }
 
 impl Default for Settings {
@@ -354,6 +450,7 @@ impl Default for Settings {
             paw_topmost: Some(true),
             hide_in_fullscreen: true,
             render_compat: false,
+            render_prefer_vulkan: false,
             render_compat_reason: String::new(),
             settings_theme: SettingsTheme::CreamLight,
             desktop_skin: DesktopSkinPreset::FluidCloud,
@@ -373,6 +470,9 @@ impl Default for Settings {
             paw_slingshot_hint_shown: false,
             paw_emphasis_enabled: true,
             paw_top_auto_avoid: true,
+            paw_avoid_full_hide: false,
+            paw_click_through_mode: false,
+            paw_hotkey_enabled: true,
             paw_top_avoid_browsers: true,
             paw_top_avoid_apps: Vec::new(),
             paw_free_return_mins: default_paw_free_return_mins(),
@@ -384,6 +484,7 @@ impl Default for Settings {
             paw_enabled_tabs: Self::default_paw_enabled_tabs(),
             paw_treasure_bag_events: true,
             reminder_routing: ReminderRouting::default(),
+            island_sound: IslandSoundConfig::default(),
 
             profile: PetProfile::default(),
             auto_schedule: true,
@@ -410,6 +511,8 @@ impl Default for Settings {
             care_tasks: default_care_tasks(&today),
             food: FoodTracker::default(),
             weather_enabled: true,
+            weather_source: crate::care::WeatherSource::OpenMeteo,
+            qweather_api_host: String::new(),
             weather_alerts_enabled: true,
             office_city: String::new(),
             office_position: None,
@@ -422,6 +525,8 @@ impl Default for Settings {
             lyrics_offset_ms: 0,
             lyrics_local_dir: String::new(),
             lyrics_online_default_v2: true,
+            music_pinned_app: None,
+            music_ignored_apps: Vec::new(),
             calendar_enabled: false,
             calendar_network_enabled: false,
             calendar_local_ics_path: String::new(),
@@ -444,14 +549,24 @@ impl Default for Settings {
             bluetooth_connection_remind: true,
             bluetooth_battery_remind: true,
             safe_clipboard_enabled: true,
+            clipboard_click_to_paste: true,
+            clipboard_retention_days: default_clipboard_retention_days(),
+            clipboard_ignored_apps: Vec::new(),
+            clipboard_snippets: Vec::new(),
+            shelf_swap_drag_buttons: false,
             mail_otp: crate::assist::mail_otp::MailOtpConfig::default(),
             ai_quota: crate::assist::ai_quota::AiQuotaConfig::default(),
             ai_sessions: crate::assist::ai_sessions::AiSessionsConfig::default(),
             stock_watch: crate::assist::stock_watch::StockWatchConfig::default(),
+            perf_monitor_enabled: true,
+            perf_core_display: PerfCoreDisplayMode::Auto,
+            perf_show_remaining: false,
+            perf_traffic_period_days: 0,
             toolbox: ToolboxConfig::default(),
             ai_quota_tab_migrated_v1: true,
             wireless_tab_migrated_v1: true,
             toolbox_tab_migrated_v1: true,
+            perf_tab_migrated_v1: true,
             active_petpack_dir: String::new(),
             capsule_order: Self::default_capsule_order(),
             capsule_show_clock: true,
@@ -465,22 +580,44 @@ impl Default for Settings {
             capsule_show_wireless: true,
             capsule_show_ai_quota: true,
             capsule_show_stock: false,
+            capsule_show_input_lamp: false,
+            capsule_perf_metrics: Vec::new(),
             capsule_wireless_ring_only: false,
             capsule_wireless_pinned: Vec::new(),
             capsule_wireless_only_selected: false,
+            wireless_warn_pct: default_wireless_warn_pct(),
+            wireless_critical_pct: default_wireless_critical_pct(),
+            wireless_device_aliases: BTreeMap::new(),
+            wireless_hidden_devices: Vec::new(),
+            wireless_device_order: Vec::new(),
             schema_version: SETTINGS_SCHEMA_VERSION,
             plugin_configs: BTreeMap::new(),
             disabled_plugins: BTreeSet::new(),
             enabled_external_plugins: BTreeSet::new(),
             custom_theme_pack_id: None,
             oled_pixel_shift: false,
+            pin_across_virtual_desktops: true,
             backdrop_luma_adapt: true,
             desktop_skin_opacity_pct: None,
             desktop_skin_blur_override: None,
             notice_api_enabled: false,
             notice_api_port: default_notice_api_port(),
+            mcp_enabled: false,
+            mcp_allow_notify: true,
+            mcp_allow_calendar_create: true,
+            mcp_allow_todo_add: true,
+            mcp_allow_todo_manage: true,
             auto_check_updates: true,
+            auto_install_update_on_exit: false,
             ignored_update_version: String::new(),
+            locale: crate::ui::i18n::AppLocale::ZhCn,
+            game_mode_enabled: false,
+            ignore_hotkeys_on_fullscreen: true,
+            wakeup_blacklist_apps: Vec::new(),
+            double_tap_modifier: crate::shell::quick_trigger::DoubleTapModifier::default(),
+            double_tap_action: crate::shell::quick_trigger::DoubleTapAction::default(),
+            context_capsule_enabled: true,
+            debug_logging_enabled: false,
         }
     }
 }
@@ -507,6 +644,37 @@ impl Settings {
             .into_iter()
             .filter(|&c| self.messenger_client_enabled(c))
             .collect()
+    }
+
+    /// 按用户自定义隐藏名单、别名与排序整理已连接的无线设备列表。
+    pub fn apply_wireless_device_prefs(
+        &self,
+        raw: Vec<crate::assist::BtDevice>,
+    ) -> Vec<crate::assist::BtDevice> {
+        let mut out: Vec<crate::assist::BtDevice> = raw
+            .into_iter()
+            .filter(|d| !self.wireless_hidden_devices.iter().any(|id| id == &d.id))
+            .map(|mut d| {
+                if let Some(alias) = self
+                    .wireless_device_aliases
+                    .get(&d.id)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    d.name = alias.to_owned();
+                }
+                d
+            })
+            .collect();
+        if !self.wireless_device_order.is_empty() {
+            out.sort_by_key(|d| {
+                self.wireless_device_order
+                    .iter()
+                    .position(|id| id == &d.id)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        out
     }
     pub const LYRICS_OFFSET_MS_RANGE: std::ops::RangeInclusive<i32> = -15_000..=15_000;
     pub const LYRICS_OFFSET_STEP_MS: i32 = 100;
@@ -681,6 +849,7 @@ impl Settings {
         portable.paw_top_monitor = None;
         portable.paw_top_display_id = None;
         portable.paw_free_monitor = None;
+        portable.render_prefer_vulkan = false;
         portable.render_compat_reason.clear();
         portable.sanitize();
         ConfigBackupBundle {

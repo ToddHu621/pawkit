@@ -1,6 +1,7 @@
 //! Codex 提示词清洗、来源分类、Rollout / `session_index.jsonl` 行解析与目录收集。
 
 use crate::model::{validate_thread_id, SessionOrigin};
+use crate::notice::{SessionNotice, SessionNoticeKind};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -8,7 +9,7 @@ use std::time::UNIX_EPOCH;
 const MAX_DIR_SCAN_FILES: usize = 4096;
 const MAX_ROLLOUT_WALK_DEPTH: usize = 8;
 
-pub(super) const ROLLOUT_EVENT_NEEDLES: [&[u8]; 15] = [
+pub(super) const ROLLOUT_EVENT_NEEDLES: [&[u8]; 16] = [
     b"event_msg",
     b"task_started",
     b"turn_started",
@@ -24,6 +25,7 @@ pub(super) const ROLLOUT_EVENT_NEEDLES: [&[u8]; 15] = [
     b"item_completed",
     b"user_message",
     b"token_count",
+    b"function_call_output",
 ];
 
 #[derive(Debug)]
@@ -35,14 +37,23 @@ pub(super) enum ParsedRolloutEvent {
     Blocked {
         turn_id: Option<String>,
         reason: String,
+        notice: SessionNotice,
         ts: i64,
     },
     TurnComplete {
         turn_id: Option<String>,
+        notice: SessionNotice,
         ts: i64,
     },
     TurnAborted {
         turn_id: Option<String>,
+        failed: bool,
+        ts: i64,
+    },
+    RequestResolved {
+        turn_id: Option<String>,
+        notice: SessionNotice,
+        explicit: bool,
         ts: i64,
     },
     Activity {
@@ -321,42 +332,38 @@ pub(super) fn truncate_reason(raw: &str, max_chars: usize) -> String {
     out
 }
 
-fn extract_blocked_reason(payload: &Value, default_reason: &str) -> String {
-    for key in ["reason", "question", "prompt", "message", "title"] {
-        if let Some(s) = payload
-            .get(key)
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return truncate_reason(s, 80);
-        }
-    }
-    if let Some(q) = payload
-        .pointer("/questions/0/question")
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return truncate_reason(q, 80);
-    }
-    if let Some(cmd) = payload.get("command") {
-        if let Some(s) = cmd.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            return truncate_reason(&format!("批准命令: {s}"), 80);
-        }
-        if let Some(arr) = cmd.as_array() {
-            let parts: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
-            if !parts.is_empty() {
-                return truncate_reason(&format!("批准命令: {}", parts.join(" ")), 80);
-            }
-        }
-    }
-    default_reason.to_string()
-}
-
 pub(super) fn parse_rollout_event_line(line: &str, fallback_ts: i64) -> Option<ParsedRolloutEvent> {
     let v: Value = serde_json::from_str(line).ok()?;
     let outer_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+    if outer_type == "response_item" {
+        let item = v.get("payload")?;
+        let ts = v.get("timestamp").and_then(parse_timestamp_ts).unwrap_or(fallback_ts);
+        let turn_id = item.get("turn_id").or_else(|| v.get("turn_id"))
+            .and_then(Value::as_str).filter(|id| validate_thread_id(id)).map(str::to_owned);
+        let request = item.get("call_id").and_then(Value::as_str).filter(|id| validate_thread_id(id))?;
+        return match item.get("type").and_then(Value::as_str) {
+            Some("function_call") if matches!(
+                item.get("name").and_then(Value::as_str),
+                Some("request_user_input" | "functions.request_user_input" | "functions.request_user_input_async")
+            ) => {
+                let arguments = item.get("arguments").and_then(Value::as_str)
+                    .filter(|s| s.len() <= 32 * 1024)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                let notice = SessionNotice::question(turn_id.as_deref(), Some(request), arguments.as_ref().unwrap_or(&Value::Null));
+                Some(ParsedRolloutEvent::Blocked {
+                    turn_id,
+                    reason: "等待你回复".into(),
+                    notice,
+                    ts,
+                })
+            }
+            Some("function_call_output") => {
+                let notice = SessionNotice::new(SessionNoticeKind::Resolved, turn_id.as_deref(), Some(request));
+                Some(ParsedRolloutEvent::RequestResolved { turn_id, notice, explicit: false, ts })
+            }
+            _ => None,
+        };
+    }
     let (ev_type, payload) = if outer_type == "event_msg" {
         let p = v.get("payload")?;
         let t = p.get("type").and_then(|x| x.as_str())?;
@@ -368,6 +375,7 @@ pub(super) fn parse_rollout_event_line(line: &str, fallback_ts: i64) -> Option<P
             | "task_complete"
             | "turn_complete"
             | "turn_aborted"
+            | "turn_failed"
             | "exec_approval_request"
             | "apply_patch_approval_request"
             | "approval_required"
@@ -377,6 +385,8 @@ pub(super) fn parse_rollout_event_line(line: &str, fallback_ts: i64) -> Option<P
             | "question_pending"
             | "waiting_for_input"
             | "elicitation_request"
+            | "request_user_input_resolved"
+            | "approval_resolved"
     ) {
         (outer_type, v.get("payload").unwrap_or(&v))
     } else {
@@ -394,37 +404,46 @@ pub(super) fn parse_rollout_event_line(line: &str, fallback_ts: i64) -> Option<P
         .or_else(|| v.get("turn_id"))
         .and_then(|x| x.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| validate_thread_id(s))
         .map(str::to_string);
 
+    let request_id = ["request_id", "call_id", "item_id"].into_iter()
+        .find_map(|key| payload.get(key).and_then(Value::as_str));
+    let waiting = |kind, reason: &str| {
+        let notice = if kind == SessionNoticeKind::Question {
+            SessionNotice::question(turn_id.as_deref(), request_id, payload)
+        } else {
+            SessionNotice::new(kind, turn_id.as_deref(), request_id)
+        };
+        ParsedRolloutEvent::Blocked { turn_id: turn_id.clone(), reason: reason.into(), notice, ts }
+    };
     match ev_type {
         "task_started" | "turn_started" => Some(ParsedRolloutEvent::TurnStarted { turn_id, ts }),
-        "exec_approval_request" => Some(ParsedRolloutEvent::Blocked {
+        "exec_approval_request" | "apply_patch_approval_request"
+        | "approval_required" | "request_permissions" | "permission_request" => {
+            Some(waiting(SessionNoticeKind::Approval, "等待审批"))
+        }
+        "request_user_input" | "question_pending" | "elicitation_request" => {
+            Some(waiting(SessionNoticeKind::Question, "等待你回复"))
+        }
+        "waiting_for_input" => Some(waiting(SessionNoticeKind::Waiting, "等待操作")),
+        "request_user_input_resolved" | "approval_resolved" => {
+            let notice = SessionNotice::new(SessionNoticeKind::Resolved, turn_id.as_deref(), request_id);
+            notice.request_id.as_ref()?;
+            Some(ParsedRolloutEvent::RequestResolved { turn_id, notice, explicit: true, ts })
+        }
+        "task_complete" | "turn_complete" => {
+            let notice = SessionNotice::new(SessionNoticeKind::Completed, turn_id.as_deref(), None)
+                .with_text(payload.get("last_agent_message").and_then(Value::as_str));
+            Some(ParsedRolloutEvent::TurnComplete { turn_id, notice, ts })
+        }
+        "turn_aborted" | "turn_failed" => Some(ParsedRolloutEvent::TurnAborted {
             turn_id,
-            reason: extract_blocked_reason(payload, "等待命令审批"),
+            failed: ev_type == "turn_failed" || matches!(
+                payload.get("reason").and_then(Value::as_str), Some("error" | "failed")
+            ),
             ts,
         }),
-        "apply_patch_approval_request" => Some(ParsedRolloutEvent::Blocked {
-            turn_id,
-            reason: extract_blocked_reason(payload, "等待修改审批"),
-            ts,
-        }),
-        "approval_required" | "request_permissions" | "permission_request" => {
-            Some(ParsedRolloutEvent::Blocked {
-                turn_id,
-                reason: extract_blocked_reason(payload, "等待权限审批"),
-                ts,
-            })
-        }
-        "request_user_input" | "question_pending" | "waiting_for_input" | "elicitation_request" => {
-            Some(ParsedRolloutEvent::Blocked {
-                turn_id,
-                reason: extract_blocked_reason(payload, "等待你回复"),
-                ts,
-            })
-        }
-        "task_complete" | "turn_complete" => Some(ParsedRolloutEvent::TurnComplete { turn_id, ts }),
-        "turn_aborted" => Some(ParsedRolloutEvent::TurnAborted { turn_id, ts }),
         "user_message" => {
             let title_hint = payload
                 .get("message")
@@ -454,7 +473,7 @@ pub(super) fn collect_recent_rollout_files(
 ) -> Vec<(PathBuf, i64)> {
     let mut all: Vec<(PathBuf, i64, u32)> = Vec::new();
     walk_rollout_dir(root, cutoff_ts, MAX_DIR_SCAN_FILES, 0, &mut all);
-    all.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+    all.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
     all.truncate(limit);
     all.into_iter().map(|(p, ts, _)| (p, ts)).collect()
 }

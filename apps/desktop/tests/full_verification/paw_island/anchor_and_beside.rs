@@ -286,15 +286,17 @@ fn paw_cushion_presets_color_visibility_panel_esc_edge_and_cat_non_interference(
     let app_ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&app_ctx);
 
-    let mut settings = Settings::default();
-    settings.stage_scale = 0.65;
-    settings.auto_schedule = false;
-    settings.wechat_flash_enabled = false;
-    settings.bluetooth_battery_remind = false;
-    settings.weather_enabled = false;
-    settings.paw_music_bar_mode = PawMusicBarMode::Hidden;
-    settings.paw_visibility = PawVisibility::Always;
-    settings.paw_anchor_mode = PawAnchorMode::BesideCat;
+    let settings = Settings {
+        stage_scale: 0.65,
+        auto_schedule: false,
+        wechat_flash_enabled: false,
+        bluetooth_battery_remind: false,
+        weather_enabled: false,
+        paw_music_bar_mode: PawMusicBarMode::Hidden,
+        paw_visibility: PawVisibility::Always,
+        paw_anchor_mode: PawAnchorMode::BesideCat,
+        ..Settings::default()
+    };
 
     let mut app = CompanionApp::new(&app_ctx, settings, false).unwrap();
     app.notify_queue.dismiss_active();
@@ -454,7 +456,11 @@ fn paw_cushion_presets_color_visibility_panel_esc_edge_and_cat_non_interference(
             location: "会议室".into(),
             source: CalendarSource::LocalJson,
             reminder_mins: Some(10),
+            remind_at_start: false,
             meeting_provider: Default::default(),
+            origin_key: None,
+            created_by: None,
+            user_modified: false,
         }],
         ..Default::default()
     };
@@ -479,9 +485,11 @@ fn paw_cushion_presets_color_visibility_panel_esc_edge_and_cat_non_interference(
     let now = Local.with_ymd_and_hms(2026, 11, 16, 15, 0, 0).unwrap();
 
     for ppp in [0.65f32, 1.0, 1.25] {
-        let mut s = Settings::default();
-        s.stage_scale = 0.65;
-        s.paw_visibility = PawVisibility::Always;
+        let s = Settings {
+            stage_scale: 0.65,
+            paw_visibility: PawVisibility::Always,
+            ..Settings::default()
+        };
         let sw = 660.0;
         let sh = 470.0;
         let vp = StageViewport {
@@ -750,9 +758,11 @@ fn floating_paw_does_not_expand_edge_docked_pet() {
     use pawkit::config::{EdgeDock, PawAnchorMode, Settings};
 
     let ctx = egui::Context::default();
-    let mut settings = Settings::default();
-    settings.edge_dock = Some(EdgeDock::Left);
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
+    let settings = Settings {
+        edge_dock: Some(EdgeDock::Left),
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        ..Settings::default()
+    };
     let mut app = CompanionApp::new(&ctx, settings, false).unwrap();
     assert!(!app.peek_drawer_expanded());
     app.renderer.paw_panel.open_with_tab(None, app.settings.paw_default_tab);

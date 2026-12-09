@@ -68,7 +68,7 @@ mod tests {
             assert_eq!(stroll.phase, Phase::Rest);
             assert_eq!(stroll.stroll_legs, 1, "一次只走一段散步并停顿，不再连续往返多趟");
             assert_eq!(stroll.stroll_stops, 1);
-            assert!(max_speed <= 62.5 && max_speed >= 45.0);
+            assert!((45.0..=62.5).contains(&max_speed));
         }
 
         let mut interrupted = Behavior::new(17, Personality::Gentle);

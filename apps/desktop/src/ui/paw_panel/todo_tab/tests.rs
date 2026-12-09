@@ -1,37 +1,5 @@
 use super::*;
-use crate::config::DesktopSkinPreset;
-
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct TempDataDirGuard {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    prev: Option<std::ffi::OsString>,
-    dir: std::path::PathBuf,
-}
-
-impl TempDataDirGuard {
-    fn new(tag: &str) -> Self {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        let prev = std::env::var_os("PEEKO_DATA_DIR");
-        let dir = std::env::temp_dir().join(format!(
-            "pawkit-todo-redesign-test-{tag}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("PEEKO_DATA_DIR", &dir);
-        Self { _lock: lock, prev, dir }
-    }
-}
-
-impl Drop for TempDataDirGuard {
-    fn drop(&mut self) {
-        match &self.prev {
-            Some(value) => std::env::set_var("PEEKO_DATA_DIR", value),
-            None => std::env::remove_var("PEEKO_DATA_DIR"),
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
+use crate::config::{DesktopSkinPreset, TestDataDirGuard as TempDataDirGuard};
 
 fn key_press(key: Key) -> egui::Event {
     egui::Event::Key {
@@ -83,8 +51,10 @@ impl TodoHarness {
         let env = TempDataDirGuard::new(tag);
         let ctx = egui::Context::default();
         crate::ui::theme::install_fonts_and_theme(&ctx);
-        let mut settings = Settings::default();
-        settings.paw_reduce_motion = true;
+        let settings = Settings {
+            paw_reduce_motion: true,
+            ..Default::default()
+        };
         Self {
             _env: env,
             ctx,

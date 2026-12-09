@@ -11,11 +11,16 @@ pub use pawkit_plugin_calendar as calendar;
 pub use pawkit_plugin_lyrics as lyrics;
 pub use pawkit_plugin_mail_otp as mail_otp;
 pub use pawkit_plugin_messenger as messenger;
+pub use pawkit_plugin_perf_monitor as perf_monitor;
 pub use pawkit_plugin_clipboard as safe_clipboard;
 pub use pawkit_plugin_stock_watch as stock_watch;
 pub mod audio_mixer;
+pub mod island_sound;
+pub mod offline_translate;
+pub mod screenshot;
 pub(crate) mod shelf_metadata;
 pub mod toolbox_data;
+pub mod window_pin;
 
 pub use ai_quota::{
     discover_local_accounts, AiAccount, AiAccountSnapshot, AiAccountStatus, AiDisplayMode,
@@ -30,12 +35,17 @@ pub use ai_sessions::{
 pub use bluetooth::{BluetoothCareService, BtDevice, BtDeviceKind};
 pub use calendar::{
     CalendarConfig, CalendarConnectionStatus, CalendarEvent, CalendarMeetingReminder,
-    CalendarService, CalendarSnapshot, CalendarSource,
+    CalendarReminderChoice, CalendarService, CalendarSnapshot, CalendarSource,
+    UndoLocalCalendarOutcome,
 };
 pub use lyrics::{
     LyricLine, LyricsConfig, LyricsDoc, LyricsService, LyricsSnapshot, SyncState,
 };
 pub use messenger::{MessengerClient, MessengerFlashService, MessengerTickOutcome, UnreadItem};
+pub use perf_monitor::{
+    CapsulePerfText, DiskDriveItem, GpuEngineItem, PerfMetricKind, PerfMonitorService,
+    PerfSampleDemand, PerfSnapshot, ProcessPerfItem, PERF_HISTORY_LEN,
+};
 pub use stock_watch::{
     default_index_ids, default_indices, AdjustMode, BatchPasteEntry, DailyBar, DataFreshness,
     KlineSeries, Market, QuoteSnapshot, QuoteStatus, SearchCandidate, SecurityId, SecurityKind,
@@ -47,9 +57,14 @@ use crate::shell::resources::{FILE_DIALOG, SHELL_OPEN};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 
-/// 在模态 `SHDoDragDrop` 期间在指针旁显示轻巧透明、不抢焦点且穿透点击的“复制”浮标。
+/// 在模态 `SHDoDragDrop` 期间在指针旁显示轻巧透明、不抢焦点且穿透点击的操作浮标（复制 / 移动）。
 #[cfg(windows)]
-fn spawn_drag_copy_hint() -> Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)> {
+fn spawn_drag_copy_hint(
+    hint_label: String,
+) -> Option<(
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+)> {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -71,11 +86,11 @@ fn spawn_drag_copy_hint() -> Option<(std::sync::Arc<std::sync::atomic::AtomicBoo
             use windows::Win32::UI::HiDpi::GetDpiForWindow;
             use windows::Win32::UI::WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-                PeekMessageW, RegisterClassW, SetLayeredWindowAttributes, SetWindowPos,
-                ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE,
-                SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNA, WM_ERASEBKGND, WM_PAINT, WNDCLASSW,
-                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                WS_EX_TRANSPARENT, WS_POPUP,
+                GetWindowLongPtrW, PeekMessageW, RegisterClassW, SetLayeredWindowAttributes,
+                SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA,
+                HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNA,
+                WM_ERASEBKGND, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
             };
 
             unsafe extern "system" fn hint_wndproc(
@@ -92,12 +107,12 @@ fn spawn_drag_copy_hint() -> Option<(std::sync::Arc<std::sync::atomic::AtomicBoo
                     let hdc = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
                     let mut rc = RECT::default();
                     let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
-                    let bg = CreateSolidBrush(COLORREF(0x00F6_FBFF)); // 暖奶油 #FFFBF6
+                    let bg = CreateSolidBrush(COLORREF(0x00F6_FBFF));
                     FillRect(hdc, &rc, bg);
                     let _ = DeleteObject(bg);
 
                     let border_rgn = CreateRoundRectRgn(0, 0, rc.right, rc.bottom, 14, 14);
-                    let border_br = CreateSolidBrush(COLORREF(0x0092_ADC6)); // #C6AD92
+                    let border_br = CreateSolidBrush(COLORREF(0x0092_ADC6));
                     let _ = FrameRgn(hdc, border_rgn, border_br, 1, 1);
                     let _ = DeleteObject(border_br);
                     let _ = DeleteObject(border_rgn);
@@ -122,15 +137,19 @@ fn spawn_drag_copy_hint() -> Option<(std::sync::Arc<std::sync::atomic::AtomicBoo
                     );
                     let old_f: HGDIOBJ = SelectObject(hdc, font);
                     SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, COLORREF(0x0016_1F2C)); // COCOA #2C1F16
-                    let mut txt: Vec<u16> = "复制 · 拖入接收\0".encode_utf16().collect();
-                    let txt_len = txt.len() - 1;
-                    let _ = DrawTextW(
-                        hdc,
-                        &mut txt[..txt_len],
-                        &mut rc,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
+                    SetTextColor(hdc, COLORREF(0x0016_1F2C));
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Vec<u16>;
+                    let mut fallback: Vec<u16> = "复制 · 拖入接收\0".encode_utf16().collect();
+                    let buf: &mut [u16] = if !ptr.is_null() {
+                        let v = &*ptr;
+                        fallback = v.clone();
+                        let len = fallback.len().saturating_sub(1);
+                        &mut fallback[..len]
+                    } else {
+                        let len = fallback.len() - 1;
+                        &mut fallback[..len]
+                    };
+                    let _ = DrawTextW(hdc, buf, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     SelectObject(hdc, old_f);
                     let _ = DeleteObject(font);
                     let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
@@ -151,6 +170,10 @@ fn spawn_drag_copy_hint() -> Option<(std::sync::Arc<std::sync::atomic::AtomicBoo
             };
             let _ = RegisterClassW(&wc);
 
+            let label_wide: Box<Vec<u16>> =
+                Box::new(hint_label.encode_utf16().chain(Some(0)).collect());
+            let label_ptr = Box::into_raw(label_wide);
+
             let Ok(hwnd) = CreateWindowExW(
                 WS_EX_LAYERED
                     | WS_EX_TRANSPARENT
@@ -162,17 +185,19 @@ fn spawn_drag_copy_hint() -> Option<(std::sync::Arc<std::sync::atomic::AtomicBoo
                 WS_POPUP,
                 0,
                 0,
-                118,
+                132,
                 28,
                 None,
                 None,
                 hinst,
                 None,
             ) else {
+                let _ = Box::from_raw(label_ptr);
                 return;
             };
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, label_ptr as isize);
             let dpi = GetDpiForWindow(hwnd).max(96);
-            let w_px = (118 * dpi as i32) / 96;
+            let w_px = (132 * dpi as i32) / 96;
             let h_px = (28 * dpi as i32) / 96;
             let rad_px = (14 * dpi as i32) / 96;
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, w_px, h_px, SWP_NOACTIVATE);
@@ -226,45 +251,88 @@ fn spawn_drag_copy_hint() -> Option<(std::sync::Arc<std::sync::atomic::AtomicBoo
                 }
                 std::thread::sleep(std::time::Duration::from_millis(14));
             }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
+            let _ = Box::from_raw(label_ptr);
         })
         .ok()?;
     Some((stop, handle))
 }
 
-/// 从毛线球收纳篮中以只读复制（`DROPEFFECT_COPY`）模式原生拖出文件，绝不误删移动原文件；
-/// 进入模态 OLE 拖放前临时清空弹出抽屉的鼠标拦截矩形，让下方的微信/桌面窗口可直接接收落点。
-pub fn drag_file_out(path: &Path) {
+/// 从置物架以复制（`DROPEFFECT_COPY`）或移动（`DROPEFFECT_MOVE`）模式原生拖出单个或多个文件。
+pub fn drag_files_out(paths: &[PathBuf], move_mode: bool) {
     #[cfg(windows)]
     unsafe {
         use std::os::windows::ffi::OsStrExt;
         use std::sync::atomic::Ordering;
         use windows::core::PCWSTR;
         use windows::Win32::System::Com::IDataObject;
-        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, DROPEFFECT_COPY};
+        use windows::Win32::System::Ole::{
+            OleInitialize, OleUninitialize, DROPEFFECT_COPY, DROPEFFECT_MOVE,
+        };
+        use windows::Win32::UI::Shell::Common::ITEMIDLIST;
         use windows::Win32::UI::Shell::{
-            ILCreateFromPathW, ILFree, IShellFolder, SHBindToParent, SHDoDragDrop,
+            ILCreateFromPathW, ILFree, IShellFolder, SHBindToParent, SHCreateDataObject,
+            SHDoDragDrop,
         };
 
-        if !path.exists() {
+        let existing: Vec<&PathBuf> = paths.iter().filter(|p| p.exists()).collect();
+        if existing.is_empty() {
             return;
         }
         crate::shell::native_stage::clear_ui_hit_rects_for_ole_drag();
-        let hint = spawn_drag_copy_hint();
+        let verb = if move_mode { "移动" } else { "复制" };
+        let label = if existing.len() > 1 {
+            format!("{verb} {} 项 · 拖入", existing.len())
+        } else {
+            format!("{verb} · 拖入接收")
+        };
+        let hint = spawn_drag_copy_hint(label);
         let ole_ok = OleInitialize(None).is_ok();
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
-        if !pidl.is_null() {
-            let mut child = std::ptr::null_mut();
-            if let Ok(folder) = SHBindToParent::<IShellFolder>(pidl, Some(&mut child)) {
-                let children = [child as *const _];
-                let obj_res: windows::core::Result<IDataObject> =
-                    folder.GetUIObjectOf(None, &children, None);
-                if let Ok(data_obj) = obj_res {
-                    let _ = SHDoDragDrop(None, &data_obj, None, DROPEFFECT_COPY);
-                }
+        let effects = if move_mode {
+            DROPEFFECT_MOVE | DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_COPY
+        };
+
+        // 优先尝试同目录批量绑定；若跨目录则使用顶层绝对 PIDL 构造复合 IDataObject。
+        let mut owned_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(existing.len());
+        for p in &existing {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+            let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+            if !pidl.is_null() {
+                owned_pidls.push(pidl);
             }
-            ILFree(Some(pidl));
+        }
+        if !owned_pidls.is_empty() {
+            let same_parent = existing.len() > 1
+                && existing
+                    .windows(2)
+                    .all(|w| w[0].parent() == w[1].parent());
+            let data_obj: Option<IDataObject> = if owned_pidls.len() == 1 || same_parent {
+                let mut children: Vec<*const ITEMIDLIST> = Vec::with_capacity(owned_pidls.len());
+                let mut parent_folder: Option<IShellFolder> = None;
+                for &pidl in &owned_pidls {
+                    let mut child = std::ptr::null_mut();
+                    if let Ok(folder) = SHBindToParent::<IShellFolder>(pidl, Some(&mut child)) {
+                        if parent_folder.is_none() {
+                            parent_folder = Some(folder);
+                        }
+                        children.push(child as *const _);
+                    }
+                }
+                parent_folder.and_then(|folder| folder.GetUIObjectOf(None, &children, None).ok())
+            } else {
+                let const_pidls: Vec<*const ITEMIDLIST> =
+                    owned_pidls.iter().map(|&p| p as *const _).collect();
+                SHCreateDataObject(None, Some(&const_pidls), None).ok()
+            };
+            if let Some(obj) = data_obj {
+                let _ = SHDoDragDrop(None, &obj, None, effects);
+            }
+            for pidl in owned_pidls {
+                ILFree(Some(pidl));
+            }
         }
         if let Some((stop, handle)) = hint {
             stop.store(true, Ordering::Relaxed);
@@ -276,8 +344,13 @@ pub fn drag_file_out(path: &Path) {
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        let _ = (paths, move_mode);
     }
+}
+
+/// 从毛线球收纳篮中以只读复制（`DROPEFFECT_COPY`）模式原生拖出单个文件。
+pub fn drag_file_out(path: &Path) {
+    drag_files_out(&[path.to_path_buf()], false);
 }
 
 /// 异步单槽位原生文件选择器：在独立 STA 后台线程运行 `IFileOpenDialog`，绝不卡住主窗口动画与绘制。

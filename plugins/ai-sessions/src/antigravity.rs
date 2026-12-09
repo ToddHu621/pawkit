@@ -323,10 +323,7 @@ impl AntigravitySessionEngine {
                         .is_some_and(|r| r.transcript_waiting),
                 )
             } else {
-                let waiting = fp
-                    .is_some()
-                    .then(|| transcript_tail_is_waiting(&transcript_path))
-                    .unwrap_or(false);
+                let waiting = fp.is_some() && transcript_tail_is_waiting(&transcript_path);
                 (fp, waiting)
             }
         } else {
@@ -459,10 +456,7 @@ impl AntigravitySessionEngine {
             return;
         }
         rec.transcript_fp = fp;
-        let waiting = fp
-            .is_some()
-            .then(|| transcript_tail_is_waiting(&transcript_path))
-            .unwrap_or(false);
+        let waiting = fp.is_some() && transcript_tail_is_waiting(&transcript_path);
         if waiting == rec.transcript_waiting {
             return;
         }
@@ -615,6 +609,7 @@ fn maybe_push_transition(
             from: prev_phase,
             to: session.phase,
             reason: session.blocked_reason.clone(),
+            notice: None,
             timestamp_ts: ev_ts,
         });
     }

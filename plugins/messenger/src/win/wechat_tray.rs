@@ -1062,7 +1062,7 @@ fn open_wechat_from_tray(unread: UnreadItem, paths: &[String]) -> Result<(), Str
             // A Windows 11 tray button's bounds can include its flyout or tooltip.
             // Use the visible image for geometry and invoke the named button itself.
             if button.CurrentControlType().ok() != Some(UIA_ButtonControlTypeId)
-                || !button.CurrentClassName().is_ok_and(|name| name.to_string() == "SystemTray.NormalButton")
+                || !button.CurrentClassName().is_ok_and(|name| name == "SystemTray.NormalButton")
             {
                 return None;
             }
@@ -1122,7 +1122,7 @@ fn open_wechat_from_tray(unread: UnreadItem, paths: &[String]) -> Result<(), Str
                         if !legacy
                             && !item
                                 .CurrentClassName()
-                                .is_ok_and(|s| s.to_string() == "SystemTray.NormalButton")
+                                .is_ok_and(|s| s == "SystemTray.NormalButton")
                         {
                             continue;
                         }

@@ -1040,6 +1040,19 @@ fn paint_liquid_glass_shell_with_light(
         let sh = linear_scale_alpha(skin.shadow_rgba, a);
         painter.rect_filled(rect.translate(Vec2::new(0.0, lift.max(0.6) * s)), radius, sh);
     }
+    if skin.is_liquid_glass {
+        let lx = ((light.cursor_world.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let ly = ((light.cursor_world.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let _ = crate::shell::material::pipeline::try_add_liquid_glass_refraction_callback(
+            painter,
+            rect,
+            radius,
+            skin,
+            a,
+            [lx, ly],
+            light.presence,
+        );
+    }
     painter.extend(build_liquid_glass_shell_shapes_with_dynamics(
         rect,
         radius,

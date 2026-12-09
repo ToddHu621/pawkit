@@ -13,7 +13,11 @@ pub use flight::{
     compute_aim_launch_vector, predict_trajectory_points, predict_trajectory_with_taskbar,
     step_flight_euler, step_flight_euler_with_taskbar, FlightStepEvent, TaskbarFlightTarget,
 };
-pub use gesture::{AimOverlaySnapshot, GestureOutcome, PawGestureState, PawPressKind};
+pub use gesture::{
+    step_horizontal_center_snap, AimOverlaySnapshot, CenterSnapFeedback, GestureOutcome,
+    PawGestureState, PawPressKind, CENTER_APPROACH_RADIUS_PT, CENTER_SNAP_ENGAGE_PT,
+    CENTER_SNAP_RELEASE_PT,
+};
 
 use crate::shell::native_stage::MonitorWorkArea;
 use eframe::egui::Pos2;

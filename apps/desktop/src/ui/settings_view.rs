@@ -6,7 +6,7 @@ use crate::assist::{open_file_or_reveal, BtDevice};
 use crate::care::WeatherPairSnapshot;
 use crate::config::{DailyState, PawColor, PawPreset, PawTab, Settings, SettingsTheme};
 use crate::app::petpacks::InstalledPetPackList;
-use crate::ui::settings_studio::collapsible_drawer_header;
+use crate::ui::settings_view::widgets::collapsible_drawer_header;
 use crate::ui::settings_window::{
     SettingsWindowMemory, SETTINGS_DEFAULT_SIZE, SETTINGS_MIN_SIZE,
 };
@@ -19,8 +19,8 @@ use crate::ui::theme::{
 };
 use chrono::{DateTime, Local};
 use eframe::egui::{
-    self, Color32, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, ViewportBuilder,
-    ViewportClass, ViewportCommand, ViewportId,
+    self, Color32, Key, Pos2, Sense, Stroke, StrokeKind, Vec2, ViewportBuilder, ViewportClass,
+    ViewportCommand, ViewportId,
 };
 
 mod ai_quota_settings;
@@ -60,6 +60,7 @@ pub enum SettingsSection {
     PetCare,
     BagPosition,
     ReminderRouting,
+    IslandSound,
     Wireless,
     PetProfile,
     PetDisplay,
@@ -77,7 +78,10 @@ pub enum SettingsSection {
     Todos,
     Shelf,
     AiQuota,
+    AiSessions,
+    McpControl,
     StockWatch,
+    PerfMonitor,
     LyricsAndCalendar,
     TasksAndFiles,
     Plugins,
@@ -134,11 +138,19 @@ pub struct SettingsBookUi {
     calendar_url_dirty_since: Option<std::time::Instant>,
     folder_picker_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     ics_picker_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    sound_wav_picker_rx: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    local_sound_files_cache: Option<(std::time::Instant, Vec<String>)>,
+    sound_check_cache: Option<(
+        crate::config::IslandSoundSource,
+        String,
+        String,
+        std::time::Instant,
+        crate::assist::island_sound::SoundPathCheck,
+    )>,
     avoidance_picker: avoidance_picker::AvoidancePicker,
     ai_quota_draft: ai_quota_settings::AiQuotaDraftState,
     pub(crate) capsule_timer: Option<u32>,
     pub(crate) capsule_media_playing: bool,
-    pub(crate) saved_monitor_available: Option<bool>,
     pub(crate) calendar_sync_summary: Option<String>,
     pub ai_quota_snap: crate::assist::ai_quota::AiQuotaStateSnapshot,
     pub ai_sessions_snap: std::sync::Arc<crate::assist::ai_sessions::AgentSessionSnapshot>,
@@ -148,9 +160,14 @@ pub struct SettingsBookUi {
     pub plugin_load_errors: Vec<(String, String)>,
     pub theme_packs: Vec<pawkit_core::PawThemePack>,
     pub theme_load_errors: Vec<(String, String)>,
+    dismissed_alert_keys: std::collections::HashSet<String>,
+    overview_alerts_expanded: bool,
     plugin_preview_id: Option<String>,
     pending_plugin_settings: Option<String>,
     plugin_filter_query: String,
+    clip_ignore_draft: String,
+    clip_snippet_title_draft: String,
+    clip_snippet_text_draft: String,
 }
 
 impl Default for SettingsBookUi {
@@ -206,11 +223,13 @@ impl Default for SettingsBookUi {
             calendar_url_dirty_since: None,
             folder_picker_rx: None,
             ics_picker_rx: None,
+            sound_wav_picker_rx: None,
+            local_sound_files_cache: None,
+            sound_check_cache: None,
             avoidance_picker: avoidance_picker::AvoidancePicker::default(),
             ai_quota_draft: ai_quota_settings::AiQuotaDraftState::default(),
             capsule_timer: None,
             capsule_media_playing: false,
-            saved_monitor_available: None,
             calendar_sync_summary: None,
             ai_quota_snap: crate::assist::ai_quota::AiQuotaStateSnapshot::default(),
             ai_sessions_snap: std::sync::Arc::default(),
@@ -220,9 +239,14 @@ impl Default for SettingsBookUi {
             plugin_load_errors: Vec::new(),
             theme_packs: Vec::new(),
             theme_load_errors: Vec::new(),
+            dismissed_alert_keys: std::collections::HashSet::new(),
+            overview_alerts_expanded: false,
             plugin_preview_id: None,
             pending_plugin_settings: None,
             plugin_filter_query: String::new(),
+            clip_ignore_draft: String::new(),
+            clip_snippet_title_draft: String::new(),
+            clip_snippet_text_draft: String::new(),
         }
     }
 }
@@ -326,6 +350,7 @@ impl SettingsBookUi {
             SettingsSection::PetCare => SettingGroup::Care,
             SettingsSection::BagPosition => SettingGroup::BagPosition,
             SettingsSection::ReminderRouting => SettingGroup::ReminderRouting,
+            SettingsSection::IslandSound => SettingGroup::IslandSound,
             SettingsSection::Wireless => SettingGroup::Devices,
             SettingsSection::PetProfile => SettingGroup::Profile,
             SettingsSection::PetDisplay => SettingGroup::PetDisplay,
@@ -343,7 +368,10 @@ impl SettingsBookUi {
             SettingsSection::Todos | SettingsSection::TasksAndFiles => SettingGroup::Todos,
             SettingsSection::Shelf => SettingGroup::Shelf,
             SettingsSection::AiQuota => SettingGroup::Ai,
+            SettingsSection::AiSessions => SettingGroup::AiSessions,
+            SettingsSection::McpControl => SettingGroup::McpControl,
             SettingsSection::StockWatch => SettingGroup::StockWatch,
+            SettingsSection::PerfMonitor => SettingGroup::PerfMonitor,
             SettingsSection::Plugins => SettingGroup::PluginManager,
         };
         let was_closed = !self.open;
@@ -439,6 +467,9 @@ impl SettingsBookUi {
                     vctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     vctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     vctx.send_viewport_cmd(ViewportCommand::Focus);
+                    let _ = crate::shell::native_stage::focus_process_window_by_title(
+                        "小兜 · Pawkit · 设置",
+                    );
                 }
             }
 
@@ -572,7 +603,9 @@ impl SettingsBookUi {
                             .return_key(None)
                             .font(sfont(TypeRole::Callout))
                             .frame(false)
-                            .hint_text("搜索设置…"),
+                            .hint_text(super::settings_view::navigation::search_placeholder(
+                                crate::ui::i18n::active_locale(ui.ctx()),
+                            )),
                     );
                     if focus_search {
                         input.request_focus();
@@ -590,7 +623,11 @@ impl SettingsBookUi {
                         let (rect, clear) =
                             ui.allocate_exact_size(Vec2::splat(19.0), Sense::click());
                         clear.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "清空搜索")
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                crate::ui::i18n::l(ui.ctx(), "清空搜索", "Clear search"),
+                            )
                         });
                         if clear.hovered() || clear.has_focus() {
                             ui.painter().rect_filled(rect, 9.5, pal.control_hover);
@@ -665,6 +702,24 @@ impl SettingsBookUi {
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.ics_picker_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.sound_wav_picker_rx {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.sound_wav_picker_rx = None;
+                    if let Some(path) = picked {
+                        settings.island_sound.source = crate::config::IslandSoundSource::CustomPath;
+                        settings.island_sound.custom_wav_path =
+                            path.to_string_lossy().to_string();
+                        self.sound_check_cache = None;
+                        flags.settings_changed = true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.sound_wav_picker_rx = None;
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
@@ -749,9 +804,12 @@ mod tests {
     #[test]
     fn ime_composing_defers_weather_debounce_until_commit() {
         let ctx = egui::Context::default();
-        let mut ui = SettingsBookUi::default();
-        ui.weather_dirty_since =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let mut ui = SettingsBookUi {
+            weather_dirty_since: Some(
+                std::time::Instant::now() - std::time::Duration::from_secs(1),
+            ),
+            ..Default::default()
+        };
 
         let mut flags = SettingsSyncFlags::default();
         let _ = ctx.run(

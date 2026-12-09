@@ -250,9 +250,10 @@ fn font_static_bytes(path: &Path) -> Option<&'static [u8]> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        // 仅允许共享读取（FILE_SHARE_READ），禁止 FILE_SHARE_DELETE 以守住 memmap2 只读映射安全边界。
         if let Ok(file) = std::fs::OpenOptions::new()
             .read(true)
-            .share_mode(0x1 | 0x4)
+            .share_mode(0x1)
             .open(path)
         {
             if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {

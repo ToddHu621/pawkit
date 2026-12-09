@@ -5,29 +5,78 @@ use super::{MAIN_STAGE_HWND, REGION_GENERATION, TOP_PAW_HWND};
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CAPTION_BUTTON_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, DeleteObject, ExtCreateRegion, SetWindowRgn, HRGN, RDH_RECTANGLES,
-    RGNDATAHEADER, RGN_DIFF, RGN_OR,
+    RGNDATAHEADER, RGN_OR,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible,
 };
 
 #[derive(Default)]
 pub(super) struct CaptionButtons {
     frame: Option<(HWND, i32, i32, Instant)>,
     relative: Option<RECT>,
+    yielding: bool,
+}
+
+fn should_yield_to_caption(
+    cursor_in_stage: Option<(i32, i32)>,
+    cut: (i32, i32, i32, i32),
+    over_ui: bool,
+    was_yielding: bool,
+    busy: bool,
+) -> bool {
+    if busy || over_ui {
+        return false;
+    }
+    let Some((cx, cy)) = cursor_in_stage else {
+        return false;
+    };
+    let pad = if was_yielding { 6 } else { 0 };
+    cx >= cut.0 - pad && cx < cut.2 + pad && cy >= cut.1 - pad && cy < cut.3 + pad
+}
+
+struct CaptionOverlap {
+    cut: (i32, i32, i32, i32),
+    pet_origin: (i32, i32),
 }
 
 impl CaptionButtons {
-    pub(super) unsafe fn overlap(
+    pub(super) unsafe fn resolve(
         &mut self,
         stage: HWND,
         snap: &HitSnapshot,
-    ) -> Option<(i32, i32, i32, i32)> {
+        busy: bool,
+    ) -> (Option<(i32, i32, i32, i32)>, bool) {
+        let Some(CaptionOverlap { cut, pet_origin }) = self.overlap_with_origin(stage, snap) else {
+            self.yielding = false;
+            return (None, false);
+        };
+        let mut cursor = POINT::default();
+        let cursor_in_stage = GetCursorPos(&mut cursor)
+            .ok()
+            .map(|_| (cursor.x - pet_origin.0, cursor.y - pet_origin.1));
+        let over_ui = cursor_in_stage.is_some_and(|(cx, cy)| snap.contains_ui_px(cx, cy));
+        let yield_now =
+            should_yield_to_caption(cursor_in_stage, cut, over_ui, self.yielding, busy);
+        self.yielding = yield_now;
+        if yield_now {
+            (Some(cut), true)
+        } else {
+            (None, false)
+        }
+    }
+
+    unsafe fn overlap_with_origin(
+        &mut self,
+        stage: HWND,
+        snap: &HitSnapshot,
+    ) -> Option<CaptionOverlap> {
         let cat = snap.cat_rect_px;
         if snap.hidden || ((cat.0 >= cat.2 || cat.1 >= cat.3) && snap.props.is_empty()) {
             return None;
@@ -95,7 +144,12 @@ impl CaptionButtons {
         );
         let overlaps =
             |(l, t, r, b)| l < r && t < b && l < cut.2 && cut.0 < r && t < cut.3 && cut.1 < b;
-        (overlaps(cat) || snap.props.iter().any(|p| overlaps(p.rect_px))).then_some(cut)
+        (overlaps(cat) || snap.props.iter().any(|p| overlaps(p.rect_px))).then_some(
+            CaptionOverlap {
+                cut,
+                pet_origin: (pet.left, pet.top),
+            },
+        )
     }
 }
 
@@ -349,16 +403,23 @@ unsafe fn build_outline_hrgn(snap: &HitSnapshot, w: i32, h: i32) -> Option<HRGN>
     if snap.hidden || w <= 0 || h <= 0 {
         return empty_region();
     }
-    let cat_row = |y: usize| -> u128 {
-        let bits = &snap.cat_mask.bits;
-        u128::from(bits[y * 2]) | (u128::from(bits[y * 2 + 1]) << 64)
+    // When the pointer hovers an overlapping foreground window's `— □ ×` caption buttons,
+    // step the entire pet & desk aside cleanly instead of slicing a rectangular hole through
+    // the cat's face/keyboard. Explicitly opened Pawkit menus (`ui_rects_px`) stay usable.
+    let base = if snap.caption_yield {
+        empty_region()?
+    } else {
+        let cat_row = |y: usize| -> u128 {
+            let bits = &snap.cat_mask.bits;
+            u128::from(bits[y * 2]) | (u128::from(bits[y * 2 + 1]) << 64)
+        };
+        // A single mask cell around the sprite keeps the antialiased fur edge.
+        let cat = std::array::from_fn(|y: usize| {
+            let bits = cat_row(y.saturating_sub(1)) | cat_row(y) | cat_row((y + 1).min(127));
+            bits | (bits << 1) | (bits >> 1)
+        });
+        region_from_bands(&mask_rects(snap.cat_rect_px, &cat, w, h))?
     };
-    // A single mask cell around the sprite keeps the antialiased fur edge.
-    let cat = std::array::from_fn(|y: usize| {
-        let bits = cat_row(y.saturating_sub(1)) | cat_row(y) | cat_row((y + 1).min(127));
-        bits | (bits << 1) | (bits >> 1)
-    });
-    let base = region_from_bands(&mask_rects(snap.cat_rect_px, &cat, w, h))?;
     let union = |part: HRGN| {
         let _ = CombineRgn(base, base, part, RGN_OR);
         let _ = DeleteObject(part);
@@ -372,12 +433,14 @@ unsafe fn build_outline_hrgn(snap: &HitSnapshot, w: i32, h: i32) -> Option<HRGN>
             }
         }
     };
-    let has_cat = snap.cat_rect_px.2 > snap.cat_rect_px.0
+    let has_cat = !snap.caption_yield
+        && snap.cat_rect_px.2 > snap.cat_rect_px.0
         && snap.cat_rect_px.3 > snap.cat_rect_px.1
         && snap.cat_mask.bits.iter().any(|&b| b != 0);
     // TopPaw-only visual HRGN: pad by +10 physical px so soft outer drop shadows render unclipped
     // while WM_NCHITTEST keeps exact unpadded click-through bounds from HitSnapshot.
     let ui_shadow_pad = if !has_cat
+        && !snap.caption_yield
         && snap.props.is_empty()
         && (!snap.ui_rects_px.is_empty() || !snap.visual_extra_rects_px.is_empty())
     {
@@ -385,37 +448,30 @@ unsafe fn build_outline_hrgn(snap: &HitSnapshot, w: i32, h: i32) -> Option<HRGN>
     } else {
         0
     };
-    for hit in &snap.props {
-        if let Some(prop) = &hit.prop {
-            let (l, t, r, b) = hit.rect_px;
-            if r <= 0 || b <= 0 || l >= w || t >= h {
-                continue;
+    if !snap.caption_yield {
+        for hit in &snap.props {
+            if let Some(prop) = &hit.prop {
+                let (l, t, r, b) = hit.rect_px;
+                if r <= 0 || b <= 0 || l >= w || t >= h {
+                    continue;
+                }
+                let mask = prop.region_mask_rows();
+                if let Some(part) = region_from_bands(&mask_rects(hit.rect_px, &mask, w, h)) {
+                    union(part);
+                }
+            } else {
+                union_rect(hit.rect_px);
             }
-            let mask = prop.region_mask_rows();
-            if let Some(part) = region_from_bands(&mask_rects(hit.rect_px, &mask, w, h)) {
-                union(part);
+        }
+        for &(l, t, r, b) in &snap.visual_extra_rects_px {
+            if r > l && b > t {
+                union_rect((
+                    l - ui_shadow_pad,
+                    t - ui_shadow_pad,
+                    r + ui_shadow_pad,
+                    b + ui_shadow_pad,
+                ));
             }
-        } else {
-            union_rect(hit.rect_px);
-        }
-    }
-    for &(l, t, r, b) in &snap.visual_extra_rects_px {
-        if r > l && b > t {
-            union_rect((
-                l - ui_shadow_pad,
-                t - ui_shadow_pad,
-                r + ui_shadow_pad,
-                b + ui_shadow_pad,
-            ));
-        }
-    }
-    // Caption controls cut through the pet, props and hover art. An explicitly
-    // opened Pawkit menu is added last and still owns its own buttons.
-    if let Some((l, t, r, b)) = snap.caption_buttons_px {
-        let cut = CreateRectRgn(l, t, r, b);
-        if !cut.0.is_null() {
-            let _ = CombineRgn(base, base, cut, RGN_DIFF);
-            let _ = DeleteObject(cut);
         }
     }
     for &(l, t, r, b) in &snap.ui_rects_px {
@@ -572,9 +628,21 @@ fn visual_extra_rects_expand_hrgn_for_notch_ears_without_expanding_hit_test() {
 
 #[cfg(test)]
 #[test]
-fn system_caption_buttons_pass_through_pet_and_props_but_open_menu_stays_usable() {
+fn system_caption_buttons_yield_only_on_hover_without_slicing_the_pet_face() {
     use crate::shell::native_stage::PropHitBox;
     use windows::Win32::Graphics::Gdi::PtInRegion;
+
+    let cut = (50, 20, 110, 45);
+    // Pointer outside caption buttons -> do NOT yield (pet & keyboard stay 100% intact).
+    assert!(!should_yield_to_caption(Some((20, 30)), cut, false, false, false));
+    // Pointer enters caption buttons -> yield cleanly.
+    assert!(should_yield_to_caption(Some((75, 30)), cut, false, false, false));
+    // Hysteresis keeps yield active within 6px while sliding across `— □ ×`.
+    assert!(should_yield_to_caption(Some((46, 30)), cut, false, true, false));
+    assert!(!should_yield_to_caption(Some((40, 30)), cut, false, true, false));
+    // Dragging/editing or hovering an open Pawkit UI card never yields.
+    assert!(!should_yield_to_caption(Some((75, 30)), cut, true, false, false));
+    assert!(!should_yield_to_caption(Some((75, 30)), cut, false, true, true));
 
     let mut snap = HitSnapshot {
         cat_rect_px: (0, 0, 80, 80),
@@ -582,38 +650,41 @@ fn system_caption_buttons_pass_through_pet_and_props_but_open_menu_stays_usable(
             rect_px: (80, 10, 120, 60),
             prop: None,
         }],
-        caption_buttons_px: Some((50, 20, 110, 45)),
+        caption_buttons_px: None,
+        caption_yield: false,
         ui_rects_px: vec![(70, 23, 77, 33)],
         visual_extra_rects_px: vec![(81, 15, 101, 35)],
         ..Default::default()
     };
     snap.cat_mask.bits.fill(u64::MAX);
-    let geometry = snap.outline_signature();
-    for (point, expected) in [
-        ((49, 30), true),
-        ((50, 30), false),
-        ((63, 20), false),
-        ((90, 44), false),
-        ((90, 45), true),
-        ((110, 30), true),
-        ((74, 27), true),
-    ] {
-        assert_eq!(
-            snap.contains_window_px(point.0, point.1),
-            expected,
-            "{point:?}"
-        );
+    let normal_sig = snap.outline_signature();
+
+    // When NOT yielding, the cat & props are never sliced by a caption-button hole.
+    for point in [(49, 30), (63, 20), (90, 44), (74, 27)] {
+        assert!(snap.contains_window_px(point.0, point.1), "{point:?}");
         unsafe {
             let rgn = build_outline_hrgn(&snap, 128, 90).unwrap();
-            assert_eq!(
-                PtInRegion(rgn, point.0, point.1).as_bool(),
-                expected,
-                "{point:?}"
-            );
+            assert!(PtInRegion(rgn, point.0, point.1).as_bool(), "{point:?}");
             let _ = DeleteObject(rgn);
         }
     }
-    snap.caption_buttons_px = None;
-    assert_ne!(snap.outline_signature(), geometry);
-    assert!(snap.contains_window_px(63, 20));
+
+    // When hovering `— □ ×` (`caption_yield = true`), pet & props yield cleanly while
+    // open Pawkit UI menus (`ui_rects_px`) remain visible and interactive.
+    snap.caption_buttons_px = Some(cut);
+    snap.caption_yield = true;
+    assert_ne!(snap.outline_signature(), normal_sig);
+    for (point, expected) in [
+        ((49, 30), false),
+        ((63, 20), false),
+        ((90, 44), false),
+        ((74, 27), true),
+    ] {
+        assert_eq!(snap.contains_window_px(point.0, point.1), expected, "{point:?}");
+        unsafe {
+            let rgn = build_outline_hrgn(&snap, 128, 90).unwrap();
+            assert_eq!(PtInRegion(rgn, point.0, point.1).as_bool(), expected, "{point:?}");
+            let _ = DeleteObject(rgn);
+        }
+    }
 }

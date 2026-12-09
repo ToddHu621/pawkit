@@ -520,14 +520,14 @@ impl Jb6Atlas {
 
     /// 若 GIF 帧自带不透明浅灰/米白矩形背景（未设透明索引），从画布四边泛洪抠除背景以防出现白框。
     fn key_light_neutral_bg_if_opaque(rgba: &mut [u8; FRAME_BYTES]) {
-        if rgba.chunks_exact(4).any(|px| px[3] < 255) {
+        if rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255) {
             return;
         }
         let mut border_light = 0usize;
         let mut border_total = 0usize;
         for y in 0..FRAME_SIZE {
             for x in 0..FRAME_SIZE {
-                if y < 4 || y >= FRAME_SIZE - 4 || x < 4 || x >= FRAME_SIZE - 4 {
+                if !(4..FRAME_SIZE - 4).contains(&y) || !(4..FRAME_SIZE - 4).contains(&x) {
                     let i = (y * FRAME_SIZE + x) * 4;
                     let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
                     let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
@@ -595,11 +595,11 @@ impl Jb6Atlas {
     }
 
     fn soften_binary_gif_alpha(rgba: &mut [u8; FRAME_BYTES]) {
-        if rgba.chunks_exact(4).any(|px| (1..=254).contains(&px[3])) {
+        if rgba.as_chunks::<4>().0.iter().any(|px| (1..=254).contains(&px[3])) {
             return;
         }
         let mut orig_a = [0u8; FRAME_SIZE * FRAME_SIZE];
-        for (dst, src) in orig_a.iter_mut().zip(rgba.chunks_exact(4)) {
+        for (dst, src) in orig_a.iter_mut().zip(rgba.as_chunks::<4>().0) {
             *dst = src[3];
         }
         for y in 0..FRAME_SIZE {

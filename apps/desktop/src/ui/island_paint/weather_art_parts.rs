@@ -52,7 +52,29 @@ fn paint_shaded_disc(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// 柔和的渐变圆头渐细太阳光芒。
+/// 为任意闭合凸/星形多边形外环补齐 1 物理像素透明 AA 羽化裙边（消除无 MSAA 窗口边缘锯齿）。
+fn append_feathered_skirt(mesh: &mut egui::Mesh, center: Pos2, ring_start: u32, ring_len: u32, aa: f32) {
+    if ring_len < 3 || aa <= 0.01 {
+        return;
+    }
+    let outer_start = mesh.vertices.len() as u32;
+    for i in 0..ring_len {
+        let p = mesh.vertices[(ring_start + i) as usize].pos;
+        let out = (p - center).normalized();
+        mesh.colored_vertex(p + out * aa, Color32::TRANSPARENT);
+    }
+    for i in 0..ring_len {
+        let next = (i + 1) % ring_len;
+        let a = ring_start + i;
+        let b = ring_start + next;
+        let oa = outer_start + i;
+        let ob = outer_start + next;
+        mesh.add_triangle(a, b, ob);
+        mesh.add_triangle(a, ob, oa);
+    }
+}
+
+/// 柔和的渐变圆头渐细太阳光芒（带物理像素 AA 羽化外裙，零锯齿）。
 #[allow(clippy::too_many_arguments)]
 fn paint_tapered_ray(
     painter: &egui::Painter,
@@ -69,19 +91,26 @@ fn paint_tapered_ray(
     let perp = Vec2::new(-dir.y, dir.x);
     let p0 = center + dir * r0;
     let p1 = center + dir * r1;
+    let aa = 0.85 / painter.ctx().pixels_per_point().max(0.5);
+    let mid = p0.lerp(p1, 0.5);
 
     let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(p0 - perp * half_w0, col0);
-    mesh.colored_vertex(p0 + perp * half_w0, col0);
-    mesh.colored_vertex(p1 + perp * half_w1, col1);
-    mesh.colored_vertex(p1 - perp * half_w1, col1);
-    // 末端圆润微尖收口，避免生硬方头
-    mesh.colored_vertex(p1 + dir * (half_w1 * 0.95), fade_alpha(col1, 0.85));
-    mesh.colored_vertex(p0 - dir * (half_w0 * 0.75), col0);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    mesh.add_triangle(3, 2, 4);
-    mesh.add_triangle(0, 5, 1);
+    let ring = [
+        (p0 - dir * (half_w0 * 0.75), col0),
+        (p0 - perp * half_w0, col0),
+        (p1 - perp * half_w1, col1),
+        (p1 + dir * (half_w1 * 0.95), fade_alpha(col1, 0.85)),
+        (p1 + perp * half_w1, col1),
+        (p0 + perp * half_w0, col0),
+    ];
+    mesh.colored_vertex(mid, lerp_rgba(col0, col1, 0.5));
+    for (p, c) in ring {
+        mesh.colored_vertex(p, c);
+    }
+    for i in 0..6u32 {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % 6);
+    }
+    append_feathered_skirt(&mut mesh, mid, 1, 6, aa);
     painter.add(egui::Shape::mesh(mesh));
 }
 
@@ -280,6 +309,8 @@ fn paint_sparkle_star(painter: &egui::Painter, c: Pos2, r: f32, color: Color32, 
         let b = 1 + (i + 1) % 8;
         mesh.add_triangle(0, a, b);
     }
+    let aa = (0.75 / painter.ctx().pixels_per_point().max(0.5)).min(r * 0.28);
+    append_feathered_skirt(&mut mesh, c, 1, 8, aa);
     painter.add(egui::Shape::mesh(mesh));
 }
 
@@ -788,20 +819,24 @@ pub(super) fn paint_snowflake_crystal(
         let tip = center + dir * r;
 
         if tier == WeatherTier::Hero {
-            // 棱面渐细冰针主轴 + 末端菱形晶尖
+            // 棱面渐细冰针主轴 + 末端菱形晶尖 + 物理像素 AA 羽化裙边
             let hw_base = main_w * 0.56;
             let hw_mid = main_w * 0.44;
             let p_base = center + dir * (r * 0.18);
             let p_neck = center + dir * (r * 0.84);
+            let arm_mid = p_base.lerp(tip, 0.5);
+            let aa = 0.75 / painter.ctx().pixels_per_point().max(0.5);
             let mut arm = egui::Mesh::default();
+            arm.colored_vertex(arm_mid, lerp_rgba(color, core_col, 0.5));
             arm.colored_vertex(p_base - perp * hw_base, color);
             arm.colored_vertex(p_base + perp * hw_base, core_col);
             arm.colored_vertex(p_neck + perp * hw_mid, core_col);
-            arm.colored_vertex(p_neck - perp * hw_mid, color);
             arm.colored_vertex(tip, core_col);
-            arm.add_triangle(0, 1, 2);
-            arm.add_triangle(0, 2, 3);
-            arm.add_triangle(3, 2, 4);
+            arm.colored_vertex(p_neck - perp * hw_mid, color);
+            for idx in 0..5u32 {
+                arm.add_triangle(0, 1 + idx, 1 + (idx + 1) % 5);
+            }
+            append_feathered_skirt(&mut arm, arm_mid, 1, 5, aa);
             painter.add(egui::Shape::mesh(arm));
         } else {
             painter.line_segment([center, tip], main_st);

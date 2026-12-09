@@ -485,7 +485,7 @@ mod tests {
             // Ear strips come in symmetric left/right pairs with radius == 0.0 and w,h >= 1.0.
             let ears = &pieces[1..];
             assert_eq!(ears.len() % 2, 0);
-            for pair in ears.chunks_exact(2) {
+            for pair in ears.as_chunks::<2>().0 {
                 let (left, right) = (pair[0], pair[1]);
                 assert_eq!(left.radius, 0.0);
                 assert_eq!(right.radius, 0.0);

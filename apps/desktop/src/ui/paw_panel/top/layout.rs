@@ -63,20 +63,38 @@ pub(super) fn compute_modular_capsule_width(
     );
     let ai_session_strip = ai_session_layout.standalone.as_ref();
     let stock_pill = resolve_capsule_stock(settings, extras.stock_snapshot);
+    let perf_metrics = if pure_capsule_mode {
+        &[]
+    } else {
+        super::super::perf_tab::active_capsule_perf_metrics(settings)
+    };
+    let perf_snap = (!perf_metrics.is_empty()).then(|| super::super::active_perf_snapshot(ctx));
     let toolbox_pills = super::super::toolbox_tab::capsule::resolve_capsule_toolbox_pills(
         settings,
         extras.toolbox_state,
         now,
         pure_capsule_mode,
     );
+    let input_lamp = super::super::active_input_lamp(ctx);
+    let input_lamp_w = if settings.capsule_show_input_lamp && !pure_capsule_mode {
+        if input_lamp.caps_lock {
+            34.0 * s
+        } else {
+            21.0 * s
+        }
+    } else {
+        0.0
+    };
     let has_extra_widgets = sys_bat.is_some()
         || weather_city.is_some()
         || ai_active
         || !wireless_devs.is_empty()
         || stock_pill.is_some()
+        || !perf_metrics.is_empty()
         || plugin_cap.is_some()
         || ai_session_strip.is_some()
-        || !toolbox_pills.is_empty();
+        || !toolbox_pills.is_empty()
+        || input_lamp_w > 0.0;
 
     let privacy = super::super::active_privacy_usage(ctx);
     let has_mic = !privacy.mic_apps.is_empty();
@@ -241,6 +259,9 @@ pub(super) fn compute_modular_capsule_width(
                         .x;
                     name_w.max(pct_w) + 8.0 * s
                 }),
+                CapsuleWidget::Perf => perf_snap.as_ref().map(|snap| {
+                    super::super::perf_tab::measure_capsule_perf_width(fonts, perf_metrics, snap, s)
+                }),
             };
             if let Some(w) = w {
                 if item_count > 0 {
@@ -301,8 +322,15 @@ pub(super) fn compute_modular_capsule_width(
         total_w += notice_strip_width(bag.items.len(), s);
     }
 
-    if privacy_dots_w > 0.0 {
+    if input_lamp_w > 0.0 {
         if item_count > 0 || show_right_notices {
+            total_w += 5.5 * s;
+        }
+        total_w += input_lamp_w;
+    }
+
+    if privacy_dots_w > 0.0 {
+        if item_count > 0 || show_right_notices || input_lamp_w > 0.0 {
             total_w += 5.0 * s;
         }
         total_w += privacy_dots_w;
@@ -481,11 +509,29 @@ pub(super) fn is_compact_single_line_live_notice(notice: &PawBagPendingItem) -> 
     {
         return false;
     }
-    if notice.is_messenger() {
+    if notice.is_messenger()
+        || matches!(notice.action, PawBagAction::ContextAction(_))
+        || notice.key.starts_with("ctx:")
+    {
         return true;
     }
     let summary = notice.summary.trim();
     summary.is_empty() || summary == notice.title.as_str()
+}
+
+pub(super) fn inline_primary_action_label(
+    notice: &PawBagPendingItem,
+    is_live_banner: bool,
+) -> Option<&str> {
+    if !notice.action_label.is_empty()
+        && (!is_live_banner || notice.action != PawBagAction::DismissOnly)
+    {
+        Some(notice.action_label.as_str())
+    } else if !is_live_banner && notice.action == PawBagAction::DismissOnly {
+        Some("知道了")
+    } else {
+        None
+    }
 }
 
 pub(super) fn compute_inline_quick_notice_width_ex(
@@ -497,8 +543,8 @@ pub(super) fn compute_inline_quick_notice_width_ex(
     s: f32,
 ) -> f32 {
     let title = notices::inline_notice_title(notice);
-    let has_primary = !notice.action_label.is_empty()
-        && (!is_live_banner || notice.action != PawBagAction::DismissOnly);
+    let primary_label = inline_primary_action_label(notice, is_live_banner);
+    let has_primary = primary_label.is_some();
     let can_ignore = (notice.is_messenger()
         && matches!(notice.action, PawBagAction::OpenMessenger(_)))
         || (matches!(notice.action, PawBagAction::CompleteTodo(_))
@@ -512,10 +558,10 @@ pub(super) fn compute_inline_quick_notice_width_ex(
             )
             .size()
             .x;
-        let pw = if has_primary {
+        let pw = if let Some(label) = primary_label {
             (fonts
                 .layout_no_wrap(
-                    notice.action_label.clone(),
+                    label.to_string(),
                     tfont_w(Surface::Banner, TypeRole::Callout, Weight::Medium, s),
                     Color32::WHITE,
                 )
@@ -597,5 +643,12 @@ pub(super) fn compute_compact_live_notice_width(
     can_snooze: bool,
     s: f32,
 ) -> f32 {
-    compute_inline_quick_notice_width_ex(ctx, notice, can_snooze, true, 290.0, s)
+    let max_w = if matches!(notice.action, PawBagAction::ContextAction(_))
+        || notice.key.starts_with("ctx:")
+    {
+        364.0
+    } else {
+        290.0
+    };
+    compute_inline_quick_notice_width_ex(ctx, notice, can_snooze, true, max_w, s)
 }

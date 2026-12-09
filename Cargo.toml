@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "apps/desktop",
     "crates/pawkit-core",
+    "crates/pawkit-ctl",
     "crates/pawkit-ext",
     "crates/pawkit-pet",
     "plugins/mail-otp",
@@ -15,12 +16,13 @@ members = [
     "plugins/weather",
     "plugins/messenger",
     "plugins/stock-watch",
+    "plugins/perf-monitor",
 ]
 default-members = ["apps/desktop"]
 exclude = ["third_party"]
 
 [workspace.package]
-version = "0.2.3"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.88.0"

@@ -713,3 +713,327 @@ pub(super) fn paint_pencil_glyph(
         st,
     );
 }
+
+/// 区域截图与贴图图标：淡薄荷翠绿底 + 四角取景框 + 中心清透选区与星芒角标。
+pub(super) fn paint_screenshot_app_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    skin: &DesktopSkinPalette,
+    hovered: bool,
+    dimmed: bool,
+    s: f32,
+) {
+    let c = rect.center();
+    let u = rect.width() / 28.0;
+    let _ = paint_pastel_icon_tile(
+        painter,
+        rect,
+        Color32::from_rgb(0xE4, 0xF8, 0xEE),
+        Color32::from_rgb(0xBE, 0xEC, 0xD4),
+        Color32::from_rgb(0x16, 0xA3, 0x4A),
+        hovered,
+        dimmed,
+        skin,
+        s,
+    );
+    let emerald = if dimmed {
+        skin.text_muted
+    } else if skin.is_dark {
+        Color32::from_rgb(0x4A, 0xDE, 0x80)
+    } else {
+        Color32::from_rgb(0x16, 0xA3, 0x4A)
+    };
+    let inner_fill = if dimmed {
+        Color32::TRANSPARENT
+    } else if skin.is_dark {
+        Color32::from_rgba_unmultiplied(74, 222, 128, 34)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+    };
+
+    let box_r = Rect::from_center_size(c, Vec2::new(11.6 * u, 9.6 * u));
+    if inner_fill != Color32::TRANSPARENT {
+        painter.rect_filled(box_r, 2.2 * u, inner_fill);
+    }
+    painter.rect_stroke(
+        box_r,
+        2.2 * u,
+        Stroke::new((1.35 * u).max(0.95), emerald),
+        StrokeKind::Inside,
+    );
+
+    // 四个翠绿取景角与控制圆点
+    let st_corner = Stroke::new((1.65 * u).max(1.1), emerald);
+    let ext = 7.4 * u;
+    let arm = 3.1 * u;
+    for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let corner = Pos2::new(c.x + sx * ext, c.y + sy * (ext * 0.88));
+        painter.line_segment([corner, Pos2::new(corner.x - sx * arm, corner.y)], st_corner);
+        painter.line_segment([corner, Pos2::new(corner.x, corner.y - sy * arm)], st_corner);
+    }
+
+    if !dimmed {
+        let spark_col = if skin.is_dark {
+            Color32::from_rgb(0x86, 0xEF, 0xAC)
+        } else {
+            Color32::from_rgb(0x22, 0xC5, 0x5E)
+        };
+        paint_sparkle_4pt(
+            painter,
+            Pos2::new(c.x + 2.1 * u, c.y - 0.8 * u),
+            2.3 * u,
+            spark_col,
+        );
+    }
+}
+
+/// 窗口图钉图标：淡薰衣草紫底 + 叠层半透明双窗口 + 右上角 45° 倾斜精雕图钉。
+pub(super) fn paint_window_pin_app_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    skin: &DesktopSkinPalette,
+    hovered: bool,
+    dimmed: bool,
+    s: f32,
+) {
+    let c = rect.center();
+    let u = rect.width() / 28.0;
+    let _ = paint_pastel_icon_tile(
+        painter,
+        rect,
+        Color32::from_rgb(0xF2, 0xEC, 0xFF),
+        Color32::from_rgb(0xDC, 0xCD, 0xFF),
+        Color32::from_rgb(0x7C, 0x3A, 0xED),
+        hovered,
+        dimmed,
+        skin,
+        s,
+    );
+
+    let violet = if dimmed {
+        skin.text_muted
+    } else if skin.is_dark {
+        Color32::from_rgb(0xA7, 0x8B, 0xFA)
+    } else {
+        Color32::from_rgb(0x7C, 0x3A, 0xED)
+    };
+    let pin_col = if dimmed {
+        skin.text_muted
+    } else if skin.is_dark {
+        Color32::from_rgb(0xC4, 0xB5, 0xFD)
+    } else {
+        Color32::from_rgb(0x6D, 0x28, 0xD9)
+    };
+    let back_fill = if dimmed {
+        Color32::TRANSPARENT
+    } else if skin.is_dark {
+        Color32::from_rgba_unmultiplied(167, 139, 250, 30)
+    } else {
+        Color32::from_rgba_unmultiplied(124, 58, 237, 26)
+    };
+    let back_rim = Color32::from_rgba_unmultiplied(
+        violet.r(),
+        violet.g(),
+        violet.b(),
+        if dimmed {
+            95
+        } else if skin.is_dark {
+            120
+        } else {
+            108
+        },
+    );
+    let front_fill = if dimmed {
+        ios_well_fill(skin)
+    } else if skin.is_dark {
+        Color32::from_rgb(0x2A, 0x22, 0x3C)
+    } else {
+        Color32::WHITE
+    };
+
+    // 底层半透明副窗口（向左下偏移，表达叠层与透明度调节语义）
+    let back_r = Rect::from_center_size(
+        Pos2::new(c.x - 3.0 * u, c.y + 3.0 * u),
+        Vec2::new(11.0 * u, 8.6 * u),
+    );
+    let back_rad = 2.1 * u;
+    if back_fill != Color32::TRANSPARENT {
+        painter.rect_filled(back_r, back_rad, back_fill);
+    }
+    painter.rect_stroke(
+        back_r,
+        back_rad,
+        Stroke::new((1.05 * u).max(0.8), back_rim),
+        StrokeKind::Inside,
+    );
+
+    // 前景置顶主窗口（带顶栏分隔线与迷你窗控圆点）
+    let front_r = Rect::from_center_size(
+        Pos2::new(c.x - 1.0 * u, c.y + 1.0 * u),
+        Vec2::new(11.6 * u, 9.0 * u),
+    );
+    let front_rad = 2.2 * u;
+    painter.rect_filled(front_r, front_rad, front_fill);
+    let titlebar_sep = Color32::from_rgba_unmultiplied(
+        violet.r(),
+        violet.g(),
+        violet.b(),
+        if dimmed { 68 } else { 82 },
+    );
+    painter.line_segment(
+        [
+            Pos2::new(front_r.left() + 1.0 * u, front_r.top() + 2.8 * u),
+            Pos2::new(front_r.right() - 1.0 * u, front_r.top() + 2.8 * u),
+        ],
+        Stroke::new((0.85 * u).max(0.7), titlebar_sep),
+    );
+    let dot_y = front_r.top() + 1.5 * u;
+    let dot_r = (0.62 * u).max(0.55);
+    painter.circle_filled(Pos2::new(front_r.left() + 2.1 * u, dot_y), dot_r, violet);
+    painter.circle_filled(
+        Pos2::new(front_r.left() + 3.9 * u, dot_y),
+        dot_r,
+        Color32::from_rgba_unmultiplied(violet.r(), violet.g(), violet.b(), 155),
+    );
+    painter.rect_stroke(
+        front_r,
+        front_rad,
+        Stroke::new((1.3 * u).max(0.95), violet),
+        StrokeKind::Inside,
+    );
+
+    // 45° 倾斜精雕图钉（针尖钉入前景窗口右上区域，柄帽舒展于右上留白）
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    let ax = Vec2::new(k, -k);
+    let pr = Vec2::new(-k, -k);
+    let anchor = Pos2::new(c.x + 1.5 * u, c.y - 0.7 * u);
+    let pt = |along: f32, perp: f32| anchor + ax * (along * u) + pr * (perp * u);
+
+    // 针尖落点微影
+    if !dimmed {
+        painter.circle_filled(
+            anchor,
+            (0.9 * u).max(0.65),
+            Color32::from_rgba_unmultiplied(pin_col.r(), pin_col.g(), pin_col.b(), 64),
+        );
+    }
+
+    // 尖锐斜针
+    painter.line_segment(
+        [pt(0.0, 0.0), pt(3.9, 0.0)],
+        Stroke::new((1.45 * u).max(1.0), pin_col),
+    );
+
+    // 宽帽檐 / 压环（圆角胶囊横条）
+    let flange_r = (0.65 * u).max(0.55);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pt(3.4, -3.1),
+            pt(3.4, 3.1),
+            pt(4.7, 3.1),
+            pt(4.7, -3.1),
+        ],
+        pin_col,
+        Stroke::NONE,
+    ));
+    painter.circle_filled(pt(4.05, -3.1), flange_r, pin_col);
+    painter.circle_filled(pt(4.05, 3.1), flange_r, pin_col);
+
+    // 收腰柱颈
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pt(4.5, -2.0),
+            pt(4.5, 2.0),
+            pt(7.5, 1.45),
+            pt(7.5, -1.45),
+        ],
+        pin_col,
+        Stroke::NONE,
+    ));
+
+    // 圆润顶帽
+    let cap_r = (0.75 * u).max(0.6);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pt(7.3, -2.6),
+            pt(7.3, 2.6),
+            pt(8.8, 2.6),
+            pt(8.8, -2.6),
+        ],
+        pin_col,
+        Stroke::NONE,
+    ));
+    painter.circle_filled(pt(8.05, -2.6), cap_r, pin_col);
+    painter.circle_filled(pt(8.05, 2.6), cap_r, pin_col);
+
+    if !dimmed {
+        painter.circle_filled(
+            pt(8.05, 1.05),
+            (0.55 * u).max(0.45),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 180),
+        );
+    }
+}
+
+/// 顶部灵动岛药丸与行内按钮共用的迷你 45° 倾斜图钉矢量字形。
+pub(super) fn paint_window_pin_capsule_glyph(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+    _s: f32,
+) {
+    let u = size / 12.0;
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    let ax = Vec2::new(k, -k);
+    let pr = Vec2::new(-k, -k);
+    let pt = |along: f32, perp: f32| center + ax * (along * u) + pr * (perp * u);
+
+    // 针尖（左下）到压环
+    painter.line_segment(
+        [pt(-5.2, 0.0), pt(-0.8, 0.0)],
+        Stroke::new((1.35 * u).max(1.05), color),
+    );
+
+    // 宽帽檐
+    let flange_r = (0.7 * u).max(0.55);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pt(-1.2, -3.1),
+            pt(-1.2, 3.1),
+            pt(0.2, 3.1),
+            pt(0.2, -3.1),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    painter.circle_filled(pt(-0.5, -3.1), flange_r, color);
+    painter.circle_filled(pt(-0.5, 3.1), flange_r, color);
+
+    // 柱颈
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pt(0.0, -2.0),
+            pt(0.0, 2.0),
+            pt(3.2, 1.45),
+            pt(3.2, -1.45),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+
+    // 圆润顶帽
+    let cap_r = (0.75 * u).max(0.6);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pt(3.0, -2.55),
+            pt(3.0, 2.55),
+            pt(4.5, 2.55),
+            pt(4.5, -2.55),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    painter.circle_filled(pt(3.75, -2.55), cap_r, color);
+    painter.circle_filled(pt(3.75, 2.55), cap_r, color);
+}

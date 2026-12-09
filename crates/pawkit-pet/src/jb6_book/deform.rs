@@ -140,7 +140,7 @@ impl Jb6Atlas {
         let warp = StrideWarp::new(angle, corner);
         let mut pixels: Box<[u8; FRAME_BYTES]> =
             vec![0; FRAME_BYTES].into_boxed_slice().try_into().unwrap();
-        for (i, out) in pixels.chunks_exact_mut(4).enumerate() {
+        for (i, out) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = (i % FRAME_SIZE) as f64;
             let y = (i / FRAME_SIZE) as f64;
             let (sx, sy) = warp.source(if left { 255.0 - x } else { x }, y);
@@ -186,7 +186,7 @@ impl Jb6Atlas {
             let center = |index| {
                 let frame = self.key_frame(crate::window_perch::CLIP, index, false);
                 let (mut x, mut y, mut mass) = (0_u64, 0_u64, 0_u64);
-                for (i, pixel) in frame.pixels.chunks_exact(4).enumerate() {
+                for (i, pixel) in frame.pixels.as_chunks::<4>().0.iter().enumerate() {
                     let a = u64::from(pixel[3]);
                     x += (i % FRAME_SIZE) as u64 * a;
                     y += (i / FRAME_SIZE) as u64 * a;

@@ -4,11 +4,105 @@
 //! - 卡片 3：声明式 `.pawtheme.json` 主题包扫描、示例导出、色点预览与一键切换
 
 use super::*;
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::theme::active_desktop_skin;
 use pawkit_core::{
     parse_hex_rgba, plugins_dir, themes_dir, PawThemePack, PluginCategory, PluginInfoSnapshot,
-    PluginOrigin, PluginRunState, ThemeMode,
+    PluginMeta, PluginOrigin, PluginRunState, ThemeMode,
 };
+
+fn toolbox_tool_display(
+    loc: AppLocale,
+    tool: crate::assist::toolbox_data::ToolboxTool,
+) -> (&'static str, &'static str) {
+    use crate::assist::toolbox_data::ToolboxTool;
+    if !loc.is_english() {
+        return (tool.full_name(), tool.description());
+    }
+    match tool {
+        ToolboxTool::Volume => (
+            "App Volume Mixer",
+            "Per-app volume & mute, live peak meter, 3 step curves, and max volume limiter",
+        ),
+        ToolboxTool::Stopwatch => (
+            "Precision Stopwatch",
+            "Millisecond stopwatch with unlimited laps and best/worst highlights; keeps running in background",
+        ),
+        ToolboxTool::Notes => (
+            "Sticky Notes",
+            "Color-coded quick notes with pinning and one-click copy, auto-saved locally",
+        ),
+        ToolboxTool::Anniversary => (
+            "Anniversaries & Countdowns",
+            "Track anniversaries, birthdays, and countdowns with elapsed days and yearly counts",
+        ),
+        ToolboxTool::Salary => (
+            "Live Earnings Ticker",
+            "Real-time earnings today, hourly rate, and per-second income from your salary & hours",
+        ),
+        ToolboxTool::Muyu => (
+            "Digital Wooden Fish",
+            "Click or press Space for merit with floating text, crisp synthesized sound, and auto-tap",
+        ),
+        ToolboxTool::Screenshot => (
+            "Region Screenshot & Pin",
+            "Zero-latency multi-monitor snip, desktop pin, color picker, annotations, offline OCR, screen translation, and scrolling capture",
+        ),
+        ToolboxTool::WindowPin => (
+            "Window Pin & Opacity",
+            "Pin any external window always-on-top, adjust opacity & click-through in real time, with global hotkey and auto-restore on exit",
+        ),
+    }
+}
+
+fn builtin_plugin_display(loc: AppLocale, meta: &PluginMeta) -> (&str, &str) {
+    if !loc.is_english() {
+        return (meta.name.as_str(), meta.description.as_str());
+    }
+    match meta.id.as_str() {
+        "music" => ("Music & Lyrics", "Live playback controls and synced desktop lyrics"),
+        "todo" => ("To-Do List", "Daily and recurring tasks with quick checkoff across views"),
+        "water" => ("Hydration Reminder", "Timed drink reminders and daily hydration goal tracking"),
+        "focus" => ("Focus Timer", "Distraction-free focus & break countdown shown live in Paw Capsule"),
+        "sedentary" => ("Stretch Reminder", "Desk-time tracking with gentle stand-up and stretch breaks"),
+        "weather" => ("Dual-City Weather", "Live weather & forecasts for two cities with severe alerts"),
+        "calendar" => ("Calendar & Schedule", "Local schedule and ICS subscription reminders"),
+        "shelf" => ("Yarn File Shelf", "Temporary file staging shelf with drag-in and read-only drag-out"),
+        "clipboard" => ("Safe Clipboard", "Clipboard history with automatic filtering of sensitive credentials"),
+        "mail-otp" => ("Email OTP Capture", "Detects verification codes from IMAP mail for one-click copy"),
+        "ai-quota" => ("AI Quota Monitor", "Tracks remaining quotas and balances across AI tools and relays"),
+        "pet-care" => ("Pet Care & Food", "Recurring care check-ins and food bag supply tracking"),
+        "messenger" => ("Messenger Alerts", "Alerts for incoming messages from WeChat, QQ, Lark, DingTalk, and more"),
+        "device-hud" => ("Device & Key Guard", "Bluetooth battery, Caps/Num Lock, IME, network, audio, and USB HUD alerts"),
+        "offwork" => ("Clock-Out Watch", "Gentle pre-offwork and clock-out reminders to wrap up on time"),
+        "stock-watch" => ("Stock Watch", "Live A-share, HK, and US quotes with price alerts"),
+        "ai-sessions" => ("AI Coding Sessions", "Monitors live coding status and completion alerts across AI agents"),
+        "perf-monitor" => ("System Performance", "Real-time CPU, memory, GPU, and network telemetry"),
+        "toolbox-volume" => ("App Volume Mixer", "Per-app volume & mute, live peak meter, and max volume limiter"),
+        "toolbox-stopwatch" => ("Precision Stopwatch", "Millisecond stopwatch with laps; keeps running in background"),
+        "toolbox-notes" => ("Sticky Notes", "Color-coded quick notes with pinning and one-click copy"),
+        "toolbox-anniversary" => ("Anniversaries & Countdowns", "Track anniversaries, birthdays, and one-time countdowns"),
+        "toolbox-salary" => ("Live Earnings Ticker", "Real-time earnings today, hourly rate, and per-second income"),
+        "toolbox-muyu" => ("Digital Wooden Fish", "Click or press Space for merit with sound and auto-tap"),
+        "toolbox-screenshot" => ("Region Screenshot & Pin", "Multi-monitor snip, desktop pin, annotations, offline OCR, translation, and scrolling capture"),
+        "toolbox-window-pin" => ("Window Pin & Opacity", "Pin any window always-on-top, adjust opacity & click-through, with global hotkey and auto-restore on exit"),
+        _ => (meta.name.as_str(), meta.description.as_str()),
+    }
+}
+
+fn plugin_category_label(loc: AppLocale, category: PluginCategory) -> &'static str {
+    if !loc.is_english() {
+        return category.label();
+    }
+    match category {
+        PluginCategory::Health => "Health",
+        PluginCategory::Efficiency => "Productivity",
+        PluginCategory::Info => "Info",
+        PluginCategory::PetCare => "Pet Care",
+        PluginCategory::SystemGuard => "System",
+        PluginCategory::External => "External",
+    }
+}
 
 impl SettingsBookUi {
     pub(super) fn body_plugin_manager(
@@ -53,12 +147,18 @@ impl SettingsBookUi {
         flags: &mut SettingsSyncFlags,
     ) {
         use crate::assist::toolbox_data::ToolboxTool;
+        let loc = active_locale(ui.ctx());
         let total = ToolboxTool::ALL.len();
         let installed_cnt = ToolboxTool::installed_tools(&settings.disabled_plugins).len();
+        let installed_badge = if loc.is_english() {
+            format!("{installed_cnt}/{total} installed")
+        } else {
+            format!("{installed_cnt}/{total} 已安装")
+        };
         ui.horizontal(|ui| {
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("百宝袋小工具插件")
+                    egui::RichText::new(l_loc(loc, "百宝袋小工具插件", "Toolbox Mini-Apps"))
                         .font(sfont_w(TypeRole::Headline, Weight::Bold))
                         .color(pal.text),
                 )
@@ -66,16 +166,18 @@ impl SettingsBookUi {
             );
             status_pill(
                 ui,
-                &format!("{installed_cnt}/{total} 已安装"),
+                &installed_badge,
                 if installed_cnt > 0 { pal.sage } else { pal.muted },
                 if installed_cnt > 0 { pal.sage_soft } else { pal.control_bg },
             );
         });
         ui.add(
             egui::Label::new(
-                egui::RichText::new(
+                egui::RichText::new(l_loc(
+                    loc,
                     "每款小工具均为独立插件，可按需安装或移除；已安装的小工具会以 App 图标形式展示在顶部胶囊「小工具」分页中。",
-                )
+                    "Each mini-app is a standalone plugin you can install or remove. Installed tools appear as app icons in the Capsule \"Toolbox\" tab.",
+                ))
                 .font(sfont(TypeRole::Footnote))
                 .color(pal.muted),
             )
@@ -88,6 +190,7 @@ impl SettingsBookUi {
             }
             let pid = tool.plugin_id();
             let mut installed = tool.is_installed(&settings.disabled_plugins);
+            let (tool_name, tool_desc) = toolbox_tool_display(loc, tool);
             let row_w = ui.available_width();
             let left_w = (row_w - 64.0).max(100.0);
             ui.horizontal(|ui| {
@@ -99,22 +202,22 @@ impl SettingsBookUi {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(tool.full_name())
+                                egui::RichText::new(tool_name)
                                     .font(sfont(TypeRole::Headline))
                                     .color(pal.text),
                             )
                             .truncate(),
                         );
                         let (st_lbl, st_fg, st_bg) = if installed {
-                            ("已安装", pal.sage, pal.sage_soft)
+                            (l_loc(loc, "已安装", "Installed"), pal.sage, pal.sage_soft)
                         } else {
-                            ("未安装", pal.muted, pal.control_bg)
+                            (l_loc(loc, "未安装", "Available"), pal.muted, pal.control_bg)
                         };
                         status_pill(ui, st_lbl, st_fg, st_bg);
                     });
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(tool.description())
+                            egui::RichText::new(tool_desc)
                                 .font(sfont(TypeRole::Footnote))
                                 .color(pal.muted),
                         )
@@ -143,6 +246,7 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let builtins: Vec<PluginInfoSnapshot> = self
             .resolved_builtin_plugins(settings)
             .into_iter()
@@ -153,7 +257,11 @@ impl SettingsBookUi {
             .iter()
             .filter(|p| is_builtin_plugin_enabled(settings, p))
             .count();
-        let header_text = format!("内置能力总开关（{enabled_cnt}/{total} 已启用 · 默认收起）");
+        let header_text = if loc.is_english() {
+            format!("Built-In Skills ({enabled_cnt}/{total} enabled · collapsed)")
+        } else {
+            format!("内置能力总开关（{enabled_cnt}/{total} 已启用 · 默认收起）")
+        };
         egui::CollapsingHeader::new(
             egui::RichText::new(header_text)
                 .font(sfont_w(TypeRole::Callout, Weight::Medium))
@@ -164,9 +272,11 @@ impl SettingsBookUi {
         .show(ui, |ui| {
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(
+                    egui::RichText::new(l_loc(
+                        loc,
                         "日常可在「常用工具 / 提醒与专注 / 消息与设备」分页直接启停对应功能；此处仅供集中查看或批量停用。",
-                    )
+                        "Toggle individual features directly in Tools, Reminders & Focus, or Alerts & Devices; use this list for bulk control.",
+                    ))
                     .font(sfont(TypeRole::Footnote))
                     .color(pal.muted),
                 )
@@ -200,6 +310,7 @@ impl SettingsBookUi {
         builtins: &[PluginInfoSnapshot],
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let has_query = !self.plugin_filter_query.trim().is_empty();
@@ -209,9 +320,14 @@ impl SettingsBookUi {
                 [input_w, 25.0],
                 egui::TextEdit::singleline(&mut self.plugin_filter_query)
                     .font(sfont(TypeRole::Callout))
-                    .hint_text("筛选内置技能名称或分类…"),
+                    .hint_text(l_loc(
+                        loc,
+                        "筛选内置技能名称或分类…",
+                        "Filter built-in skills by name or category…",
+                    )),
             );
-            if has_query && themed_chip_button(ui, "清空", false, pal).clicked() {
+            if has_query && themed_chip_button(ui, l_loc(loc, "清空", "Clear"), false, pal).clicked()
+            {
                 self.plugin_filter_query.clear();
             }
         });
@@ -224,9 +340,13 @@ impl SettingsBookUi {
         if filtered.is_empty() {
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("没有匹配的内置技能插件，可尝试清空筛选关键词。")
-                        .font(sfont(TypeRole::Footnote))
-                        .color(pal.muted),
+                    egui::RichText::new(l_loc(
+                        loc,
+                        "没有匹配的内置技能插件，可尝试清空筛选关键词。",
+                        "No matching built-in skills. Try clearing your filter.",
+                    ))
+                    .font(sfont(TypeRole::Footnote))
+                    .color(pal.muted),
                 )
                 .wrap(),
             );
@@ -243,6 +363,7 @@ impl SettingsBookUi {
             } else {
                 PluginRunState::Disabled
             };
+            let (disp_name, disp_desc) = builtin_plugin_display(loc, &info.meta);
             let row_w = ui.available_width();
             let left_w = (row_w - 56.0).max(100.0);
 
@@ -255,21 +376,26 @@ impl SettingsBookUi {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&info.meta.name)
+                                egui::RichText::new(disp_name)
                                     .font(sfont(TypeRole::Headline))
                                     .color(pal.text),
                             )
                             .truncate(),
                         );
                         let (cat_fg, cat_bg) = category_badge_colors(info.meta.category, pal);
-                        status_pill(ui, info.meta.category.label(), cat_fg, cat_bg);
-                        let (st_label, st_fg, st_bg) = run_state_badge(effective_state, pal);
+                        status_pill(
+                            ui,
+                            plugin_category_label(loc, info.meta.category),
+                            cat_fg,
+                            cat_bg,
+                        );
+                        let (st_label, st_fg, st_bg) = run_state_badge(loc, effective_state, pal);
                         status_pill(ui, st_label, st_fg, st_bg);
                     });
-                    if !info.meta.description.is_empty() {
+                    if !disp_desc.is_empty() {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&info.meta.description)
+                                egui::RichText::new(disp_desc)
                                     .font(sfont(TypeRole::Footnote))
                                     .color(pal.muted),
                             )
@@ -300,13 +426,18 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let builtins = self.resolved_builtin_plugins(settings);
         let total = builtins.len();
         let enabled_cnt = builtins
             .iter()
             .filter(|p| is_builtin_plugin_enabled(settings, p))
             .count();
-        let badge = format!("{enabled_cnt}/{total} 已启用");
+        let badge = if loc.is_english() {
+            format!("{enabled_cnt}/{total} enabled")
+        } else {
+            format!("{enabled_cnt}/{total} 已启用")
+        };
         let (badge_fg, badge_bg) = if enabled_cnt > 0 {
             (pal.sage, pal.sage_soft)
         } else {
@@ -316,7 +447,7 @@ impl SettingsBookUi {
         settings_card(
             ui,
             pal,
-            "内置技能插件",
+            l_loc(loc, "内置技能插件", "Built-In Skill Plugins"),
             Some((badge.as_str(), badge_fg, badge_bg)),
             |ui| {
                 self.render_builtin_plugins_body(ui, pal, settings, &builtins, flags);
@@ -331,6 +462,7 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let externals: Vec<PluginInfoSnapshot> = self
             .plugins_snap
             .plugins
@@ -339,7 +471,9 @@ impl SettingsBookUi {
             .cloned()
             .collect();
         let ext_badge = if externals.is_empty() {
-            "0 个已安装".to_owned()
+            l_loc(loc, "0 个已安装", "0 installed").to_owned()
+        } else if loc.is_english() {
+            format!("{} found", externals.len())
         } else {
             format!("{} 个已发现", externals.len())
         };
@@ -352,12 +486,12 @@ impl SettingsBookUi {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
             ui.label(
-                egui::RichText::new("外部沙箱插件")
+                egui::RichText::new(l_loc(loc, "外部沙箱插件", "External Sandboxed Plugins"))
                     .font(sfont_w(TypeRole::Callout, Weight::Medium))
                     .color(pal.text),
             );
             status_pill(ui, ext_badge.as_str(), badge_fg, badge_bg);
-            if themed_chip_button(ui, "重新扫描", false, pal).clicked() {
+            if themed_chip_button(ui, l_loc(loc, "重新扫描", "Rescan"), false, pal).clicked() {
                 reload_clicked = true;
             }
         });
@@ -376,18 +510,25 @@ impl SettingsBookUi {
         externals: &[PluginInfoSnapshot],
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-            if themed_chip_button(ui, "打开插件目录", false, pal).clicked() {
+            if themed_chip_button(ui, l_loc(loc, "打开插件目录", "Open Folder"), false, pal)
+                .clicked()
+            {
                 let dir = plugins_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 open_file_or_reveal(&dir, false);
             }
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("协议：plugin.json 清单 + 沙箱子进程 JSON 输入输出")
-                        .font(sfont(TypeRole::Footnote))
-                        .color(pal.muted),
+                    egui::RichText::new(l_loc(
+                        loc,
+                        "协议：plugin.json 清单 + 沙箱子进程 JSON 输入输出",
+                        "Protocol: plugin.json manifest + sandboxed subprocess JSON I/O",
+                    ))
+                    .font(sfont(TypeRole::Footnote))
+                    .color(pal.muted),
                 )
                 .wrap(),
             );
@@ -395,9 +536,11 @@ impl SettingsBookUi {
 
         ui.add(
             egui::Label::new(
-                egui::RichText::new(
+                egui::RichText::new(l_loc(
+                    loc,
                     "外部插件在独立子进程中按需运行，支持声明式组件卡片、百宝袋状态徽章与交互动作回传。",
-                )
+                    "External plugins run on demand in isolated subprocesses with declarative cards, capsule badges, and interactive actions.",
+                ))
                 .font(sfont(TypeRole::Footnote))
                 .color(pal.muted),
             )
@@ -414,9 +557,11 @@ impl SettingsBookUi {
                     ui.set_width(ui.available_width());
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(
+                            egui::RichText::new(l_loc(
+                                loc,
                                 "暂未安装外部插件。把插件目录（含 plugin.json）放入插件目录后点击「重新扫描」即可接入。",
-                            )
+                                "No external plugins installed. Place a plugin folder (with plugin.json) into the plugins directory and click \"Rescan\".",
+                            ))
                             .font(sfont(TypeRole::Footnote))
                             .color(pal.muted),
                         )
@@ -488,7 +633,8 @@ impl SettingsBookUi {
                                     .truncate(),
                                 );
                             }
-                            let (st_label, st_fg, st_bg) = run_state_badge(effective_state, pal);
+                            let (st_label, st_fg, st_bg) =
+                                run_state_badge(loc, effective_state, pal);
                             status_pill(ui, st_label, st_fg, st_bg);
                         });
                         if !info.meta.description.is_empty() {
@@ -533,13 +679,24 @@ impl SettingsBookUi {
                     let can_open_panel =
                         is_enabled && (info.meta.has_panel || panel_snap.is_some());
                     ui.add_enabled_ui(can_open_panel, |ui| {
-                        if themed_chip_button(ui, "在面板打开", false, pal).clicked() {
+                        if themed_chip_button(
+                            ui,
+                            l_loc(loc, "在面板打开", "Open in Panel"),
+                            false,
+                            pal,
+                        )
+                        .clicked()
+                        {
                             flags
                                 .extra_commands
                                 .push(StageCommand::OpenPluginPanel(info.meta.id.clone()));
                         }
                     });
-                    let preview_lbl = if preview_open { "收起预览" } else { "预览组件" };
+                    let preview_lbl = if preview_open {
+                        l_loc(loc, "收起预览", "Hide Preview")
+                    } else {
+                        l_loc(loc, "预览组件", "Preview UI")
+                    };
                     if themed_chip_button(ui, preview_lbl, preview_open, pal).clicked() {
                         self.plugin_preview_id = if preview_open {
                             None
@@ -571,9 +728,11 @@ impl SettingsBookUi {
                             } else {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(
+                                        egui::RichText::new(l_loc(
+                                            loc,
                                             "该插件当前尚未输出组件树，启用或点击「重新扫描」后将在此实时预览。",
-                                        )
+                                            "This plugin hasn't emitted a widget tree yet. Enable it or click \"Rescan\" to preview live.",
+                                        ))
                                         .font(sfont(TypeRole::Footnote))
                                         .color(skin.text_muted),
                                     )
@@ -586,7 +745,12 @@ impl SettingsBookUi {
         }
 
         if !self.plugin_load_errors.is_empty() {
-            render_load_error_notice(ui, pal, "外部插件加载异常", &self.plugin_load_errors);
+            render_load_error_notice(
+                ui,
+                pal,
+                l_loc(loc, "外部插件加载异常", "External Plugin Load Errors"),
+                &self.plugin_load_errors,
+            );
         }
     }
 
@@ -598,6 +762,7 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let externals: Vec<PluginInfoSnapshot> = self
             .plugins_snap
             .plugins
@@ -607,7 +772,9 @@ impl SettingsBookUi {
             .collect();
 
         let ext_badge = if externals.is_empty() {
-            "0 个已安装".to_owned()
+            l_loc(loc, "0 个已安装", "0 installed").to_owned()
+        } else if loc.is_english() {
+            format!("{} found", externals.len())
         } else {
             format!("{} 个已发现", externals.len())
         };
@@ -621,9 +788,9 @@ impl SettingsBookUi {
         settings_card_with_action(
             ui,
             pal,
-            "外部沙箱插件",
+            l_loc(loc, "外部沙箱插件", "External Sandboxed Plugins"),
             Some((ext_badge.as_str(), badge_fg, badge_bg)),
-            Some(("重新扫描", &mut reload_clicked)),
+            Some((l_loc(loc, "重新扫描", "Rescan"), &mut reload_clicked)),
             |ui| {
                 self.render_external_plugins_body(ui, pal, settings, &externals, flags);
             },
@@ -642,16 +809,25 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let active_pack = settings
             .custom_theme_pack_id
             .as_deref()
             .and_then(|id| self.theme_packs.iter().find(|p| p.id == id));
         let badge = if let Some(pack) = active_pack {
-            format!("使用中：{}", pack.name)
+            if loc.is_english() {
+                format!("Active: {}", pack.name)
+            } else {
+                format!("使用中：{}", pack.name)
+            }
         } else if !self.theme_packs.is_empty() {
-            format!("{} 款可用", self.theme_packs.len())
+            if loc.is_english() {
+                format!("{} available", self.theme_packs.len())
+            } else {
+                format!("{} 款可用", self.theme_packs.len())
+            }
         } else {
-            "使用内置主题".to_owned()
+            l_loc(loc, "使用内置主题", "Using built-in theme").to_owned()
         };
         let (badge_fg, badge_bg) = if active_pack.is_some() {
             (pal.caramel, pal.caramel_soft)
@@ -664,12 +840,16 @@ impl SettingsBookUi {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
             ui.label(
-                egui::RichText::new("声明式主题包（.pawtheme.json）")
-                    .font(sfont_w(TypeRole::Callout, Weight::Medium))
-                    .color(pal.text),
+                egui::RichText::new(l_loc(
+                    loc,
+                    "声明式主题包（.pawtheme.json）",
+                    "Theme Packs (.pawtheme.json)",
+                ))
+                .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                .color(pal.text),
             );
             status_pill(ui, badge.as_str(), badge_fg, badge_bg);
-            if themed_chip_button(ui, "重新扫描", false, pal).clicked() {
+            if themed_chip_button(ui, l_loc(loc, "重新扫描", "Rescan"), false, pal).clicked() {
                 reload_clicked = true;
             }
         });
@@ -687,18 +867,29 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-            if themed_chip_button(ui, "打开主题目录", false, pal).clicked() {
+            if themed_chip_button(ui, l_loc(loc, "打开主题目录", "Open Folder"), false, pal)
+                .clicked()
+            {
                 let dir = themes_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 open_file_or_reveal(&dir, false);
             }
-            if themed_chip_button(ui, "生成示例主题", false, pal).clicked() {
+            if themed_chip_button(
+                ui,
+                l_loc(loc, "生成示例主题", "Export Sample"),
+                false,
+                pal,
+            )
+            .clicked()
+            {
                 flags.extra_commands.push(StageCommand::ExportSampleThemePack);
             }
             if settings.custom_theme_pack_id.is_some()
-                && themed_chip_button(ui, "切回内置", false, pal).clicked()
+                && themed_chip_button(ui, l_loc(loc, "切回内置", "Use Built-In"), false, pal)
+                    .clicked()
             {
                 settings.custom_theme_pack_id = None;
                 flags.extra_commands.push(StageCommand::SelectThemePack(None));
@@ -717,9 +908,11 @@ impl SettingsBookUi {
                     ui.set_width(ui.available_width());
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(
+                            egui::RichText::new(l_loc(
+                                loc,
                                 "暂未发现外部主题包。点击「生成示例主题」可在主题目录创建 .pawtheme.json 模板，修改色值后点击「重新扫描」即可启用。",
-                            )
+                                "No custom theme packs found. Click \"Export Sample\" to generate a .pawtheme.json template, edit colors, then click \"Rescan\".",
+                            ))
                             .font(sfont(TypeRole::Footnote))
                             .color(pal.muted),
                         )
@@ -750,8 +943,8 @@ impl SettingsBookUi {
                             .truncate(),
                         );
                         let mode_lbl = match pack.mode {
-                            ThemeMode::Dark => "深色",
-                            ThemeMode::Light => "浅色",
+                            ThemeMode::Dark => l_loc(loc, "深色", "Dark"),
+                            ThemeMode::Light => l_loc(loc, "浅色", "Light"),
                         };
                         status_pill(ui, mode_lbl, pal.muted, pal.subtle_bg);
                     });
@@ -800,7 +993,12 @@ impl SettingsBookUi {
         }
 
         if !self.theme_load_errors.is_empty() {
-            render_load_error_notice(ui, pal, "主题包加载异常", &self.theme_load_errors);
+            render_load_error_notice(
+                ui,
+                pal,
+                l_loc(loc, "主题包加载异常", "Theme Pack Load Errors"),
+                &self.theme_load_errors,
+            );
         }
     }
 
@@ -812,16 +1010,25 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let active_pack = settings
             .custom_theme_pack_id
             .as_deref()
             .and_then(|id| self.theme_packs.iter().find(|p| p.id == id));
         let badge = if let Some(pack) = active_pack {
-            format!("使用中：{}", pack.name)
+            if loc.is_english() {
+                format!("Active: {}", pack.name)
+            } else {
+                format!("使用中：{}", pack.name)
+            }
         } else if !self.theme_packs.is_empty() {
-            format!("{} 款可用", self.theme_packs.len())
+            if loc.is_english() {
+                format!("{} available", self.theme_packs.len())
+            } else {
+                format!("{} 款可用", self.theme_packs.len())
+            }
         } else {
-            "使用内置主题".to_owned()
+            l_loc(loc, "使用内置主题", "Using built-in theme").to_owned()
         };
         let (badge_fg, badge_bg) = if active_pack.is_some() {
             (pal.caramel, pal.caramel_soft)
@@ -835,9 +1042,9 @@ impl SettingsBookUi {
         settings_card_with_action(
             ui,
             pal,
-            "声明式主题包（.pawtheme.json）",
+            l_loc(loc, "声明式主题包（.pawtheme.json）", "Theme Packs (.pawtheme.json)"),
             Some((badge.as_str(), badge_fg, badge_bg)),
-            Some(("重新扫描", &mut reload_clicked)),
+            Some((l_loc(loc, "重新扫描", "Rescan"), &mut reload_clicked)),
             |ui| {
                 self.render_theme_packs_body(ui, pal, settings, flags);
             },
@@ -864,6 +1071,8 @@ fn apply_plugin_toggle(
     if plugin_id == "ai-sessions" {
         settings.ai_sessions.enabled = enabled;
         flags.ai_sessions_changed = true;
+    } else if plugin_id == "perf-monitor" {
+        settings.perf_monitor_enabled = enabled;
     }
     flags.extra_commands.push(StageCommand::SetPluginEnabled {
         plugin_id: plugin_id.to_owned(),
@@ -901,15 +1110,16 @@ fn render_theme_pack_actions(
     settings: &mut Settings,
     flags: &mut SettingsSyncFlags,
 ) {
+    let loc = active_locale(ui.ctx());
     if is_active {
-        if themed_chip_button(ui, "切回内置", false, pal).clicked() {
+        if themed_chip_button(ui, l_loc(loc, "切回内置", "Use Built-In"), false, pal).clicked() {
             settings.custom_theme_pack_id = None;
             flags.extra_commands.push(StageCommand::SelectThemePack(None));
             flags.theme_pack_changed = true;
             flags.settings_changed = true;
         }
-        status_pill(ui, "使用中", pal.caramel, pal.caramel_soft);
-    } else if themed_chip_button(ui, "启用", false, pal).clicked() {
+        status_pill(ui, l_loc(loc, "使用中", "Active"), pal.caramel, pal.caramel_soft);
+    } else if themed_chip_button(ui, l_loc(loc, "启用", "Apply"), false, pal).clicked() {
         settings.custom_theme_pack_id = Some(pack.id.clone());
         flags
             .extra_commands
@@ -969,6 +1179,7 @@ fn render_load_error_notice(
     heading: &str,
     errors: &[(String, String)],
 ) {
+    let loc = active_locale(ui.ctx());
     egui::Frame::NONE
         .fill(pal.coral_soft)
         .corner_radius(9.0)
@@ -977,18 +1188,28 @@ fn render_load_error_notice(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 3.0;
+            let count_hdr = if loc.is_english() {
+                format!("{heading} ({})", errors.len())
+            } else {
+                format!("{heading}（{} 条）", errors.len())
+            };
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(format!("{heading}（{} 条）", errors.len()))
+                    egui::RichText::new(count_hdr)
                         .font(sfont_w(TypeRole::Footnote, Weight::Medium))
                         .color(pal.coral),
                 )
                 .wrap(),
             );
             for (source, reason) in errors {
+                let item_txt = if loc.is_english() {
+                    format!("• {source}: {reason}")
+                } else {
+                    format!("• {source}：{reason}")
+                };
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!("• {source}：{reason}"))
+                        egui::RichText::new(item_txt)
                             .font(sfont(TypeRole::Footnote))
                             .color(pal.coral),
                     )
@@ -1009,12 +1230,18 @@ fn category_badge_colors(category: PluginCategory, pal: &SettingsPalette) -> (Co
     }
 }
 
-fn run_state_badge(state: PluginRunState, pal: &SettingsPalette) -> (&'static str, Color32, Color32) {
+fn run_state_badge(
+    loc: AppLocale,
+    state: PluginRunState,
+    pal: &SettingsPalette,
+) -> (&'static str, Color32, Color32) {
     match state {
-        PluginRunState::Active => ("运行中", pal.sage, pal.sage_soft),
-        PluginRunState::Disabled => ("已停用", pal.muted, pal.control_bg),
-        PluginRunState::NeedsConfig => ("待配置", pal.caramel, pal.caramel_soft),
-        PluginRunState::Error => ("异常", pal.coral, pal.coral_soft),
+        PluginRunState::Active => (l_loc(loc, "运行中", "Active"), pal.sage, pal.sage_soft),
+        PluginRunState::Disabled => (l_loc(loc, "已停用", "Off"), pal.muted, pal.control_bg),
+        PluginRunState::NeedsConfig => {
+            (l_loc(loc, "待配置", "Setup"), pal.caramel, pal.caramel_soft)
+        }
+        PluginRunState::Error => (l_loc(loc, "异常", "Error"), pal.coral, pal.coral_soft),
     }
 }
 
@@ -1030,7 +1257,11 @@ fn matches_plugin_filter(info: &PluginInfoSnapshot, raw_query: &str) -> bool {
     let id = info.meta.id.to_lowercase();
     let name = info.meta.name.to_lowercase();
     let desc = info.meta.description.to_lowercase();
+    let (en_name, en_desc) = builtin_plugin_display(AppLocale::EnUs, &info.meta);
+    let en_name = en_name.to_lowercase();
+    let en_desc = en_desc.to_lowercase();
     let cat = info.meta.category.label().to_lowercase();
+    let en_cat = plugin_category_label(AppLocale::EnUs, info.meta.category).to_lowercase();
     let keywords: Vec<String> = info
         .meta
         .keywords
@@ -1042,7 +1273,10 @@ fn matches_plugin_filter(info: &PluginInfoSnapshot, raw_query: &str) -> bool {
         id.contains(term)
             || name.contains(term)
             || desc.contains(term)
+            || en_name.contains(term)
+            || en_desc.contains(term)
             || cat.contains(term)
+            || en_cat.contains(term)
             || keywords.iter().any(|k| k.contains(term))
     })
 }
@@ -1062,6 +1296,7 @@ fn builtin_plugin_effectively_enabled(settings: &Settings, plugin_id: &str) -> b
         "ai-quota" => settings.ai_quota.enabled,
         "ai-sessions" => settings.ai_sessions.enabled,
         "stock-watch" => settings.stock_watch.enabled,
+        "perf-monitor" => settings.perf_monitor_enabled,
         "messenger" => settings.wechat_flash_enabled,
         "device-hud" => {
             settings.bluetooth_battery_remind
@@ -1141,7 +1376,21 @@ mod tests {
         let mut settings = Settings::default();
         settings.disabled_plugins.insert("weather".into());
         let list = fallback_builtin_plugins(&settings);
-        assert_eq!(list.len(), 23);
+        assert_eq!(list.len(), 26);
+        let screenshot = list
+            .iter()
+            .find(|p| p.meta.id == "toolbox-screenshot")
+            .unwrap();
+        assert!(screenshot.enabled);
+        assert!(matches_plugin_filter(screenshot, "截图"));
+        assert!(matches_plugin_filter(screenshot, "OCR"));
+        let window_pin = list
+            .iter()
+            .find(|p| p.meta.id == "toolbox-window-pin")
+            .unwrap();
+        assert!(window_pin.enabled);
+        assert!(matches_plugin_filter(window_pin, "图钉"));
+        assert!(matches_plugin_filter(window_pin, "置顶"));
         let weather = list.iter().find(|p| p.meta.id == "weather").unwrap();
         assert!(!weather.enabled);
         assert_eq!(weather.state, PluginRunState::Disabled);

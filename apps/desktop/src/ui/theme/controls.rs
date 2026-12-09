@@ -362,6 +362,7 @@ fn configure_inline_number_field_visuals(ui: &mut egui::Ui) {
 }
 
 /// 一体化数字步进框：`[ − | 数值 | + ]`，严格保持左减右加顺序。
+#[allow(clippy::too_many_arguments)]
 pub fn number_stepper<N: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
@@ -378,6 +379,7 @@ pub fn number_stepper<N: egui::emath::Numeric>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn number_stepper_with_decimals<N: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,

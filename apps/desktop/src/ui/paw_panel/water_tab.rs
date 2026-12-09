@@ -116,7 +116,7 @@ fn format_with_commas(value: u32) -> String {
     }
     let mut out = String::with_capacity(len + (len - 1) / 3);
     for (idx, ch) in digits.chars().enumerate() {
-        if idx > 0 && (len - idx) % 3 == 0 {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -127,7 +127,7 @@ fn format_with_commas(value: u32) -> String {
 fn format_water_pct(today_ml: u32, goal_ml: u32) -> String {
     let goal = f64::from(goal_ml.max(1));
     let tenths = ((f64::from(today_ml) / goal) * 1000.0).round() as u64;
-    if tenths % 10 == 0 {
+    if tenths.is_multiple_of(10) {
         format!("{}%", tenths / 10)
     } else {
         format!("{}.{}%", tenths / 10, tenths % 10)
@@ -1177,11 +1177,11 @@ mod tests {
         assert_eq!(cup.height, 320);
         assert_eq!(cup.rgba.len(), 226 * 320 * 4);
         assert!(
-            cup.rgba.chunks_exact(4).any(|px| px[3] == 0),
+            cup.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0),
             "cup PNG should preserve transparent background"
         );
         assert!(
-            cup.rgba.chunks_exact(4).any(|px| px[3] == 255),
+            cup.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 255),
             "cup PNG should contain opaque hand-drawn ink strokes"
         );
     }

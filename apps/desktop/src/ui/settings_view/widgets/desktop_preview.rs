@@ -28,7 +28,7 @@ use crate::ui::paw_panel::{
     },
     wireless_tab,
 };
-use crate::ui::settings_studio::paint_preview_notch_shell;
+use super::paint_preview_notch_shell;
 use crate::ui::theme::{
     compact_clock_font, ensure_contrast_over, linear_premul, linear_scale_alpha, mix_rgb,
     paint_crisp_galley, paint_fabric_paw_cushion, paint_paw_icon, paint_top_island_shell,
@@ -255,6 +255,11 @@ pub(in crate::ui::settings_view) fn capsule_widget_preview_active(widget: Capsul
                 && settings.stock_watch.enabled
                 && settings.stock_watch.pinned.is_some()
         }
+        CapsuleWidget::Perf => {
+            settings.perf_monitor_enabled
+                && !settings.disabled_plugins.contains("perf-monitor")
+                && !settings.capsule_perf_metrics.is_empty()
+        }
     }
 }
 
@@ -268,6 +273,7 @@ fn preview_widget_caption(widget: CapsuleWidget) -> &'static str {
         CapsuleWidget::Music => "音乐",
         CapsuleWidget::Focus => "专注",
         CapsuleWidget::Stock => "今日行情",
+        CapsuleWidget::Perf => "系统性能",
     }
 }
 
@@ -614,6 +620,14 @@ fn measure_preview_widget_width(
                 .size()
                 .x;
             name_w.max(pct_w) + 6.0 * s
+        }
+        CapsuleWidget::Perf => {
+            let g = painter.layout_no_wrap(
+                "CPU 24%".to_owned(),
+                tfont_w(Surface::Capsule, TypeRole::Callout, Weight::Medium, s),
+                Color32::WHITE,
+            );
+            g.size().x + 6.0 * s
         }
         CapsuleWidget::Focus => {
             let rem = model.focus_secs;
@@ -1707,6 +1721,19 @@ fn paint_overview_island_contents(
                         dx += item_w;
                     }
                 }
+            }
+            CapsuleWidget::Perf => {
+                let g = cp.layout_no_wrap(
+                    "CPU 24%".to_owned(),
+                    tfont_w(Surface::Capsule, TypeRole::Callout, Weight::Medium, s),
+                    ink,
+                );
+                paint_crisp_galley(
+                    &cp,
+                    Pos2::new(x + 3.0 * s, cy - g.size().y * 0.5),
+                    g,
+                    ink,
+                );
             }
             CapsuleWidget::Stock => {
                 let st = &model.stock;

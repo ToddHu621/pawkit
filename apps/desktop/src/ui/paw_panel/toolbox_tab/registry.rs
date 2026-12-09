@@ -9,8 +9,10 @@ use super::capsule::CapsuleToolboxPill;
 use super::muyu::MuyuTool;
 use super::notes::NotesTool;
 use super::salary::SalaryTool;
+use super::screenshot::ScreenshotTool;
 use super::stopwatch::StopwatchTool;
 use super::volume::VolumeTool;
+use super::window_pin::WindowPinTool;
 use super::ToolboxUiState;
 use crate::assist::toolbox_data::ToolboxTool;
 use chrono::{DateTime, Local};
@@ -153,6 +155,8 @@ static NOTES_TOOL: NotesTool = NotesTool;
 static ANNIVERSARY_TOOL: AnniversaryTool = AnniversaryTool;
 static SALARY_TOOL: SalaryTool = SalaryTool;
 static MUYU_TOOL: MuyuTool = MuyuTool;
+static SCREENSHOT_TOOL: ScreenshotTool = ScreenshotTool;
+static WINDOW_PIN_TOOL: WindowPinTool = WindowPinTool;
 
 pub(super) fn handler(tool: ToolboxTool) -> &'static dyn ToolboxToolModule {
     match tool {
@@ -162,5 +166,7 @@ pub(super) fn handler(tool: ToolboxTool) -> &'static dyn ToolboxToolModule {
         ToolboxTool::Anniversary => &ANNIVERSARY_TOOL,
         ToolboxTool::Salary => &SALARY_TOOL,
         ToolboxTool::Muyu => &MUYU_TOOL,
+        ToolboxTool::Screenshot => &SCREENSHOT_TOOL,
+        ToolboxTool::WindowPin => &WINDOW_PIN_TOOL,
     }
 }

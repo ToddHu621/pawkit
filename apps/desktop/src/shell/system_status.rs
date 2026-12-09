@@ -19,9 +19,9 @@ mod tests;
 #[allow(unused_imports)]
 pub(crate) use model::{
     drive_letters_from_unitmask, friendly_privacy_app_name, ime_mode_from_status,
-    is_chinese_lang_id, AudioOutput, ExtendedSystemObservation, ImeMode, NetworkKind,
-    NetworkState, PowerSnapshot, PrivacyUsage, SystemEnvSnapshot, SystemObservation, SystemStatus,
-    SystemWatchConfig, UsbDriveEvent,
+    is_chinese_lang_id, AudioOutput, ExtendedSystemObservation, ImeMode, InputLampState,
+    NetworkKind, NetworkState, PowerSnapshot, PrivacyUsage, SystemEnvSnapshot, SystemObservation,
+    SystemStatus, SystemWatchConfig, UsbDriveEvent,
 };
 pub(crate) use win_worker::SystemStatusObserver;
 

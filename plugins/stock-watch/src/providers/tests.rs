@@ -9,75 +9,79 @@ use crate::model::{
 };
 use std::sync::{Arc, Mutex};
 
-fn sample_tencent_line(
-    code: &str,
-    name: &str,
-    price: &str,
-    pre_close: &str,
-    open: &str,
-    vol: &str,
-    time: &str,
-    pct: &str,
-    high: &str,
-    low: &str,
-    amount_wan: &str,
-) -> String {
-    let mut f = vec!["0"; 45];
-    f[0] = "1";
-    f[1] = name;
-    f[2] = &code[2..];
-    f[3] = price;
-    f[4] = pre_close;
-    f[5] = open;
-    f[6] = vol;
-    f[30] = time;
-    f[32] = pct;
-    f[33] = high;
-    f[34] = low;
-    f[37] = amount_wan;
-    format!("v_{code}=\"{}\";", f.join("~"))
+struct TencentSample<'a> {
+    code: &'a str,
+    name: &'a str,
+    price: &'a str,
+    pre_close: &'a str,
+    open: &'a str,
+    vol: &'a str,
+    time: &'a str,
+    pct: &'a str,
+    high: &'a str,
+    low: &'a str,
+    amount_wan: &'a str,
 }
 
-fn sample_sina_line(
-    code: &str,
-    name: &str,
-    open: &str,
-    pre_close: &str,
-    price: &str,
-    high: &str,
-    low: &str,
-    vol: &str,
-    amount: &str,
-    date: &str,
-    time: &str,
-) -> String {
+fn sample_tencent_line(s: TencentSample<'_>) -> String {
+    let mut f = vec!["0"; 45];
+    f[0] = "1";
+    f[1] = s.name;
+    f[2] = &s.code[2..];
+    f[3] = s.price;
+    f[4] = s.pre_close;
+    f[5] = s.open;
+    f[6] = s.vol;
+    f[30] = s.time;
+    f[32] = s.pct;
+    f[33] = s.high;
+    f[34] = s.low;
+    f[37] = s.amount_wan;
+    format!("v_{}=\"{}\";", s.code, f.join("~"))
+}
+
+struct SinaSample<'a> {
+    code: &'a str,
+    name: &'a str,
+    open: &'a str,
+    pre_close: &'a str,
+    price: &'a str,
+    high: &'a str,
+    low: &'a str,
+    vol: &'a str,
+    amount: &'a str,
+    date: &'a str,
+    time: &'a str,
+}
+
+fn sample_sina_line(s: SinaSample<'_>) -> String {
     let mut f = vec!["0"; 33];
-    f[0] = name;
-    f[1] = open;
-    f[2] = pre_close;
-    f[3] = price;
-    f[4] = high;
-    f[5] = low;
-    f[8] = vol;
-    f[9] = amount;
-    f[30] = date;
-    f[31] = time;
-    format!("var hq_str_{code}=\"{}\";", f.join(","))
+    f[0] = s.name;
+    f[1] = s.open;
+    f[2] = s.pre_close;
+    f[3] = s.price;
+    f[4] = s.high;
+    f[5] = s.low;
+    f[8] = s.vol;
+    f[9] = s.amount;
+    f[30] = s.date;
+    f[31] = s.time;
+    format!("var hq_str_{}=\"{}\";", s.code, f.join(","))
 }
 
 #[test]
 fn tencent_gbk_parser_covers_indices_normal_suspended_flat_and_missing() {
     let text = [
         // 3 indices
-        sample_tencent_line("sh000001", "上证指数", "3367.99", "3346.01", "3351.20", "450000000", "20261126150000", "0.66", "3372.10", "3345.00", "51234000"),
-        sample_tencent_line("sz399001", "深证成指", "10820.50", "10750.00", "10780.00", "520000000", "20261126150000", "0.66", "10850.00", "10740.00", "68000000"),
-        sample_tencent_line("sz399006", "创业板指", "2250.10", "2260.00", "2255.00", "210000000", "20261126150000", "-0.44", "2265.00", "2240.00", "31000000"),
+        sample_tencent_line(TencentSample { code: "sh000001", name: "上证指数", price: "3367.99", pre_close: "3346.01", open: "3351.20", vol: "450000000", time: "20261126150000", pct: "0.66", high: "3372.10", low: "3345.00", amount_wan: "51234000" }),
+        sample_tencent_line(TencentSample { code: "sz399001", name: "深证成指", price: "10820.50", pre_close: "10750.00", open: "10780.00", vol: "520000000", time: "20261126150000", pct: "0.66", high: "10850.00", low: "10740.00", amount_wan: "68000000" }),
+        sample_tencent_line(TencentSample { code: "sz399006", name: "创业板指", price: "2250.10", pre_close: "2260.00", open: "2255.00", vol: "210000000", time: "20261126150000", pct: "-0.44", high: "2265.00", low: "2240.00", amount_wan: "31000000" }),
         // Normal stock
-        sample_tencent_line("sz000001", "平安银行", "11.55", "11.40", "11.45", "1234567", "20261126145500", "1.32", "11.62", "11.38", "142000"),
+        sample_tencent_line(TencentSample { code: "sz000001", name: "平安银行", price: "11.55", pre_close: "11.40", open: "11.45", vol: "1234567", time: "20261126145500", pct: "1.32", high: "11.62", low: "11.38", amount_wan: "142000" }),
         // Flat 0.00% stock
-        sample_tencent_line("sh600519", "贵州茅台", "1550.00", "1550.00", "1552.00", "35000", "20261126145500", "0.00", "1560.00", "1545.00", "542500"),
+        sample_tencent_line(TencentSample { code: "sh600519", name: "贵州茅台", price: "1550.00", pre_close: "1550.00", open: "1552.00", vol: "35000", time: "20261126145500", pct: "0.00", high: "1560.00", low: "1545.00", amount_wan: "542500" }),
         // Suspended stock (price=0, open=0, vol=0, pre_close>0)
-        sample_tencent_line("sz002594", "停牌测试", "0.00", "280.50", "0.00", "0", "20261126150000", "0.00", "0.00", "0.00", "0"),
+        sample_tencent_line(TencentSample { code: "sz002594", name: "停牌测试", price: "0.00", pre_close: "280.50", open: "0.00", vol: "0", time: "20261126150000", pct: "0.00", high: "0.00", low: "0.00", amount_wan: "0" }),
         // Missing/empty quote
         "v_sz300750=\"\";".to_string(),
     ]
@@ -123,9 +127,9 @@ fn tencent_gbk_parser_covers_indices_normal_suspended_flat_and_missing() {
 #[test]
 fn sina_gbk_parser_handles_units_and_suspended_and_flat() {
     let text = [
-        sample_sina_line("sh000001", "上证指数", "3351.20", "3346.01", "3367.99", "3372.10", "3345.00", "450000000", "512340000000", "2026-11-26", "15:00:00"),
-        sample_sina_line("sz300750", "宁德时代", "240.00", "240.00", "240.00", "245.00", "238.00", "1500000", "360000000", "2026-11-26", "15:00:00"),
-        sample_sina_line("sz002594", "停牌测试", "0.000", "280.500", "0.000", "0.000", "0.000", "0", "0", "2026-11-26", "15:00:00"),
+        sample_sina_line(SinaSample { code: "sh000001", name: "上证指数", open: "3351.20", pre_close: "3346.01", price: "3367.99", high: "3372.10", low: "3345.00", vol: "450000000", amount: "512340000000", date: "2026-11-26", time: "15:00:00" }),
+        sample_sina_line(SinaSample { code: "sz300750", name: "宁德时代", open: "240.00", pre_close: "240.00", price: "240.00", high: "245.00", low: "238.00", vol: "1500000", amount: "360000000", date: "2026-11-26", time: "15:00:00" }),
+        sample_sina_line(SinaSample { code: "sz002594", name: "停牌测试", open: "0.000", pre_close: "280.500", price: "0.000", high: "0.000", low: "0.000", vol: "0", amount: "0", date: "2026-11-26", time: "15:00:00" }),
     ]
     .join("\n");
 

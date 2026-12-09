@@ -63,12 +63,16 @@ impl CodexSessionEngine {
         let sessions = self
             .sessions
             .values()
-            .map(|r| PersistedSessionRecord {
-                session: r.session.clone(),
-                closed_turns: r.closed_turns.iter().cloned().collect(),
-                hook_turn_id: r.hook_turn_id.clone(),
-                hook_ts: r.hook_ts,
-                has_explicit_title: r.has_explicit_title,
+            .map(|r| {
+                let mut session = r.session.clone();
+                session.blocked_reason = None;
+                PersistedSessionRecord {
+                    session,
+                    closed_turns: r.closed_turns.iter().cloned().collect(),
+                    hook_turn_id: r.hook_turn_id.clone(),
+                    hook_ts: r.hook_ts,
+                    has_explicit_title: r.has_explicit_title,
+                }
             })
             .collect();
         let file_states = self
@@ -120,10 +124,11 @@ impl CodexSessionEngine {
             {
                 continue;
             }
-            if rec.session.phase == SessionPhase::Running {
+            if matches!(rec.session.phase, SessionPhase::Running | SessionPhase::Blocked) {
                 rec.session.phase = SessionPhase::Uncertain;
                 rec.session.is_stale_running = true;
             }
+            rec.session.blocked_reason = None;
             rec.session.can_jump = build_deep_link_uri(&rec.session.key).is_some();
             let mut closed_turns = VecDeque::new();
             let mut closed_turn_set = HashSet::new();
@@ -142,6 +147,7 @@ impl CodexSessionEngine {
                     hook_turn_id: rec.hook_turn_id,
                     hook_ts: rec.hook_ts,
                     has_explicit_title: rec.has_explicit_title,
+                    pending_requests: HashMap::new(),
                 },
             );
         }

@@ -12,7 +12,7 @@ pub(super) fn cat_texture_image(rgba: &[u8], sharpen: bool) -> ColorImage {
     }
     let stride = FRAME_SIZE * 4;
     let pixels = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .enumerate()
         .map(|(index, px)| {
             let alpha = px[3];

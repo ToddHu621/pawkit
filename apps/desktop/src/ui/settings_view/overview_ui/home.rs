@@ -1,22 +1,23 @@
 //! 概览首页：运行态异常提示、4 列状态条、百宝袋主题桌面预览与高频快调区块。
 
 use super::summaries::{
-    any_system_alert_enabled, apply_paw_anchor_mode, apply_pet_mode_index, pet_mode_index,
-    render_compact_card_row, set_all_system_alerts,
+    any_system_alert_enabled, apply_paw_anchor_mode, apply_pet_mode_index, paw_preset_label,
+    paw_top_shape_label, pet_mode_index, render_compact_card_row, set_all_system_alerts,
 };
 use super::super::directory_ui::SettingsContent;
-use super::super::navigation::{entry_for, SettingGroup};
+use super::super::navigation::SettingGroup;
 use super::super::widgets::{
     overview_kpi_strip_card, overview_pine_slider, overview_reminder_row, overview_section_header,
     overview_toggle_grid_card, paint_paw_swatch_tile, render_overview_capsule_chips_grid,
-    render_overview_desktop_preview, render_overview_theme_swatches, v2_alert_banner,
-    v2_card_frame, v2_row_divider, v3_apply_locate_effect, v3_expand_body, OverviewKpiItem,
-    OverviewPreviewData, RowIcon,
+    render_overview_desktop_preview, render_overview_theme_swatches, v2_alert_strip_row,
+    v2_card_frame, v2_row_divider, v3_apply_locate_effect, v3_expand_body, AlertRowAction,
+    OverviewKpiItem, OverviewPreviewData, RowIcon,
 };
 use super::super::SettingsBookUi;
 use crate::assist::ai_quota::AiAccountStatus;
 use crate::assist::mail_otp::MailConnectionPhase;
 use crate::config::{CapsuleWidget, PawAnchorMode, PawPreset, PawTab, PawTopShape, Settings};
+use crate::ui::i18n::{active_locale, l_loc};
 use crate::ui::stage_view::StageCommand;
 use crate::ui::theme::{
     animated_switch, paint_crisp_galley, segmented_control, settings_dropdown, sfont, sfont_w,
@@ -25,6 +26,7 @@ use crate::ui::theme::{
 use eframe::egui::{self, Pos2, Sense, Vec2};
 
 pub(in crate::ui::settings_view) struct SettingsAlert {
+    pub key: String,
     pub title: String,
     pub detail: String,
     pub target: SettingGroup,
@@ -32,23 +34,32 @@ pub(in crate::ui::settings_view) struct SettingsAlert {
 }
 
 impl SettingsBookUi {
-    /// 聚合真实运行态异常（无异常时返回空，概览页不占空间）。
+    /// 聚合真实运行态提示（无待处理项或均已暂隐时返回空，概览页完全不占空间）。
     pub(in crate::ui::settings_view) fn collect_actionable_alerts(
         &self,
         data: &SettingsContent<'_>,
     ) -> Vec<SettingsAlert> {
         let mut alerts = Vec::new();
         let settings = &*data.settings;
+        let loc = settings.locale;
+        let en = loc.is_english();
 
         if settings.mail_otp.enabled && matches!(data.mail.phase, MailConnectionPhase::Error) {
             let detail = data.mail.resolved_detail().trim();
+            let detail_text: String = if detail.is_empty() {
+                l_loc(
+                    loc,
+                    "请检查邮箱地址与授权码后重新测试",
+                    "Check your email address and app password, then test again",
+                )
+                .into()
+            } else {
+                detail.chars().take(68).collect()
+            };
             alerts.push(SettingsAlert {
-                title: "邮箱验证码暂时收不到".into(),
-                detail: if detail.is_empty() {
-                    "请检查邮箱地址与授权码后重新测试。".into()
-                } else {
-                    detail.chars().take(68).collect()
-                },
+                key: format!("mail|{detail_text}"),
+                title: l_loc(loc, "邮箱验证码暂未连通", "Email OTP disconnected").into(),
+                detail: detail_text,
                 target: SettingGroup::Mail,
                 is_error: true,
             });
@@ -57,46 +68,91 @@ impl SettingsBookUi {
         if crate::app::plugins::plugin_enabled_in_settings(settings, "ai-quota") {
             let err_acc = settings.ai_quota.enabled_accounts().into_iter().find_map(|acc| {
                 match self.ai_quota_snap.statuses.get(&acc.id) {
-                    Some(AiAccountStatus::Error(msg)) => Some((acc.display_name(), msg.clone())),
+                    Some(AiAccountStatus::Error(msg)) => {
+                        Some((acc.id.clone(), acc.display_name(), msg.clone()))
+                    }
                     _ => None,
                 }
             });
-            if let Some((name, msg)) = err_acc {
+            if let Some((acc_id, name, msg)) = err_acc {
+                let trimmed = msg.trim();
+                let is_local_unlogged = trimmed.contains("未检测到")
+                    || trimmed.contains("未找到")
+                    || trimmed.contains("未登录")
+                    || trimmed.contains("登录缓存");
+                let detail_text: String = if trimmed.is_empty() {
+                    l_loc(
+                        loc,
+                        "检查账号凭据或网络后重试",
+                        "Check account credentials or network and retry",
+                    )
+                    .into()
+                } else {
+                    trimmed.chars().take(68).collect()
+                };
                 alerts.push(SettingsAlert {
-                    title: format!("AI 额度「{name}」获取失败"),
-                    detail: if msg.trim().is_empty() {
-                        "请检查账号凭据或网络后重试。".into()
+                    key: format!("ai|{acc_id}|{detail_text}"),
+                    title: if is_local_unlogged {
+                        if en {
+                            format!("AI Quota \"{name}\" needs sign-in")
+                        } else {
+                            format!("AI 额度「{name}」待登录")
+                        }
+                    } else if en {
+                        format!("AI Quota \"{name}\" unavailable")
                     } else {
-                        msg.chars().take(68).collect()
+                        format!("AI 额度「{name}」暂不可用")
                     },
+                    detail: detail_text,
                     target: SettingGroup::Ai,
-                    is_error: true,
+                    is_error: !is_local_unlogged,
                 });
             }
         }
 
-        if settings.paw_anchor_mode.is_docked() && self.saved_monitor_available == Some(false) {
-            alerts.push(SettingsAlert {
-                title: "百宝袋暂时显示在主屏".into(),
-                detail: "保存的显示器当前不可用。可在位置设置里改用主屏。".into(),
-                target: SettingGroup::BagPosition,
-                is_error: false,
-            });
-        }
-
         if !self.plugin_load_errors.is_empty() {
+            let n = self.plugin_load_errors.len();
             alerts.push(SettingsAlert {
-                title: format!("有 {} 个外部插件未能加载", self.plugin_load_errors.len()),
-                detail: "点击查看报错详情并检查插件清单或依赖。".into(),
+                key: format!("plugin_err|{n}"),
+                title: if en {
+                    if n == 1 {
+                        "1 external plugin failed to load".into()
+                    } else {
+                        format!("{n} external plugins failed to load")
+                    }
+                } else {
+                    format!("{n} 个外部插件未能加载")
+                },
+                detail: l_loc(
+                    loc,
+                    "查看报错详情并检查插件清单或依赖",
+                    "Inspect errors and check plugin manifest or dependencies",
+                )
+                .into(),
                 target: SettingGroup::PluginManager,
                 is_error: false,
             });
         }
 
         if !self.theme_load_errors.is_empty() {
+            let n = self.theme_load_errors.len();
             alerts.push(SettingsAlert {
-                title: format!("有 {} 个主题包未能加载", self.theme_load_errors.len()),
-                detail: "点击查看主题包格式提示或重新导入。".into(),
+                key: format!("theme_err|{n}"),
+                title: if en {
+                    if n == 1 {
+                        "1 theme pack failed to load".into()
+                    } else {
+                        format!("{n} theme packs failed to load")
+                    }
+                } else {
+                    format!("{n} 个主题包未能加载")
+                },
+                detail: l_loc(
+                    loc,
+                    "查看主题包格式提示或重新导入",
+                    "Check theme pack format hints or re-import",
+                )
+                .into(),
                 target: SettingGroup::PluginManager,
                 is_error: false,
             });
@@ -104,17 +160,29 @@ impl SettingsBookUi {
 
         if data.compat_running && !settings.render_compat_reason.is_empty() {
             alerts.push(SettingsAlert {
-                title: "当前正以兼容显示模式运行".into(),
-                detail: "如已解决黑框或画面异常，可在显示设置中恢复默认模式。".into(),
+                key: format!("compat|{}", settings.render_compat_reason),
+                title: l_loc(
+                    loc,
+                    "当前正以兼容显示模式运行",
+                    "Running in compatibility display mode",
+                )
+                .into(),
+                detail: l_loc(
+                    loc,
+                    "如已解决画面异常，可在显示设置中恢复默认模式",
+                    "If display issues are resolved, restore default mode in Display settings",
+                )
+                .into(),
                 target: SettingGroup::Troubleshooting,
                 is_error: false,
             });
         }
 
+        alerts.retain(|a| !self.dismissed_alert_keys.contains(&a.key));
         alerts
     }
 
-    /// 渲染暖瓷松绿「概览」首页：条件异常 + 统一 4 列状态条 + 百宝袋主题实时桌面预览分栏卡 + 双栏高频快调。
+    /// 渲染暖瓷松绿「概览」首页：精简状态提示条 + 统一 4 列状态条 + 百宝袋主题实时桌面预览分栏卡 + 双栏高频快调。
     pub(in crate::ui::settings_view) fn render_overview(
         &mut self,
         ui: &mut egui::Ui,
@@ -122,29 +190,68 @@ impl SettingsBookUi {
         data: &mut SettingsContent<'_>,
         alerts: &[SettingsAlert],
     ) {
+        let loc = active_locale(ui.ctx());
         let mut open_target: Option<SettingGroup> = None;
 
-        // 1. 条件异常区（无异常时完全不占空间）
+        // 1. 条件精简状态提示条（无提示或已暂隐时完全不占空间，多条自动折叠在单张暖瓷卡内）
         if !alerts.is_empty() {
-            for alert in alerts.iter().take(2) {
-                let action_label = if alert.target == SettingGroup::BagPosition {
-                    "调整位置"
-                } else {
-                    "去修复"
-                };
-                if v2_alert_banner(
-                    ui,
-                    pal,
-                    &alert.title,
-                    &alert.detail,
-                    action_label,
-                    alert.is_error,
-                ) {
-                    open_target = Some(alert.target);
+            let mut dismiss_key: Option<String> = None;
+            let mut toggle_expand = false;
+            let visible_count = if self.overview_alerts_expanded {
+                alerts.len()
+            } else {
+                1
+            };
+            let hidden_count = alerts.len().saturating_sub(1);
+
+            v2_card_frame(ui, pal, |ui| {
+                for (idx, alert) in alerts.iter().take(visible_count).enumerate() {
+                    if idx > 0 {
+                        v2_row_divider(ui, pal);
+                    }
+                    let action_label = if alert.target == SettingGroup::BagPosition {
+                        l_loc(loc, "调整位置", "Adjust")
+                    } else if alert.is_error {
+                        l_loc(loc, "去处理", "Fix")
+                    } else {
+                        l_loc(loc, "去查看", "View")
+                    };
+                    let extra_lbl = (idx == 0 && hidden_count > 0).then(|| {
+                        if self.overview_alerts_expanded {
+                            l_loc(loc, "收起 ▴", "Hide ▴").to_owned()
+                        } else if loc.is_english() {
+                            format!("+{hidden_count} more ▾")
+                        } else {
+                            format!("还有 {hidden_count} 项 ▾")
+                        }
+                    });
+                    match v2_alert_strip_row(
+                        ui,
+                        pal,
+                        ("overview_alert", idx),
+                        &alert.title,
+                        &alert.detail,
+                        action_label,
+                        alert.is_error,
+                        extra_lbl.as_deref(),
+                    ) {
+                        AlertRowAction::Open => open_target = Some(alert.target),
+                        AlertRowAction::Dismiss => dismiss_key = Some(alert.key.clone()),
+                        AlertRowAction::ToggleExpand => toggle_expand = true,
+                        AlertRowAction::None => {}
+                    }
                 }
-                ui.add_space(8.0);
+            });
+            if let Some(key) = dismiss_key {
+                self.dismissed_alert_keys.insert(key);
+                if alerts.len() <= 2 {
+                    self.overview_alerts_expanded = false;
+                }
             }
-            ui.add_space(4.0);
+            if toggle_expand {
+                self.overview_alerts_expanded = !self.overview_alerts_expanded;
+            }
+            ui.add_space(10.0);
         }
 
         // 2. Row 1 — 统一 4 列 KPI 状态条卡（单张暖瓷卡 + 细竖分割线，点击直达对应设置）
@@ -161,14 +268,14 @@ impl SettingsBookUi {
             |ui| {
                 ui.set_max_width(header_w);
                 ui.label(
-                    egui::RichText::new("百宝袋主题")
+                    egui::RichText::new(l_loc(loc, "百宝袋主题", "Paw Bag Theme"))
                         .font(sfont_w(TypeRole::Title2, Weight::Bold))
                         .color(pal.text),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     if !is_default_order {
-                        let lbl = "恢复默认顺序";
+                        let lbl = l_loc(loc, "恢复默认顺序", "Reset Order");
                         let g = ui.painter().layout_no_wrap(
                             lbl.to_owned(),
                             sfont_w(TypeRole::Callout, Weight::Medium),
@@ -200,9 +307,13 @@ impl SettingsBookUi {
                     }
                     if header_w >= 500.0 {
                         ui.label(
-                            egui::RichText::new("拖动顶部胶囊项可排序")
-                                .font(sfont(TypeRole::Footnote))
-                                .color(pal.muted),
+                            egui::RichText::new(l_loc(
+                                loc,
+                                "拖动顶部胶囊项可排序",
+                                "Drag top capsule items to reorder",
+                            ))
+                            .font(sfont(TypeRole::Footnote))
+                            .color(pal.muted),
                         );
                     }
                 });
@@ -257,7 +368,7 @@ impl SettingsBookUi {
                 );
                 if !self.theme_packs.is_empty() {
                     ui.add_space(10.0);
-                    crate::ui::settings_studio::render_installed_theme_pack_chips(
+                    super::super::widgets::render_installed_theme_pack_chips(
                         ui,
                         pal,
                         data.settings,
@@ -356,7 +467,7 @@ impl SettingsBookUi {
 
         // 7. Row 6 — 「猫爪配色与动效」（收拢原「外观」页剩余的猫爪软垫配色与减少动画，彻底消除侧栏重复入口）
         ui.add_space(14.0);
-        overview_section_header(ui, "猫爪配色与动效", None, pal);
+        overview_section_header(ui, l_loc(loc, "猫爪配色与动效", "Paw Color & Motion"), None, pal);
         let mut paw_rect = egui::Rect::NOTHING;
         let mut motion_rect = egui::Rect::NOTHING;
         v2_card_frame(ui, pal, |ui| {
@@ -371,7 +482,7 @@ impl SettingsBookUi {
                             let is_sel = data.settings.paw_preset == preset;
                             if paint_paw_swatch_tile(
                                 ui,
-                                preset.label(),
+                                paw_preset_label(preset, loc),
                                 preset.base_color(),
                                 is_sel,
                                 is_sel,
@@ -385,7 +496,7 @@ impl SettingsBookUi {
                         let custom_col = data.settings.paw_custom_color;
                         if paint_paw_swatch_tile(
                             ui,
-                            "自定义",
+                            l_loc(loc, "自定义", "Custom"),
                             custom_col,
                             data.settings.paw_preset == PawPreset::Custom,
                             custom_active,
@@ -418,8 +529,12 @@ impl SettingsBookUi {
                     render_compact_card_row(
                         ui,
                         pal,
-                        "减少动画",
-                        "减弱胶囊变形、弹窗与微动效",
+                        l_loc(loc, "减少动画", "Reduce Motion"),
+                        l_loc(
+                            loc,
+                            "减弱胶囊变形、弹窗与微动效",
+                            "Soften capsule morphs, popups, and micro-motion",
+                        ),
                         |ui| {
                             if animated_switch(
                                 ui,
@@ -461,12 +576,12 @@ impl SettingsBookUi {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 ui.label(
-                    egui::RichText::new("最近调整过：")
+                    egui::RichText::new(l_loc(loc, "最近调整过：", "Recently edited:"))
                         .font(sfont(TypeRole::Footnote))
                         .color(pal.muted),
                 );
                 for &group in &self.recent_details {
-                    if themed_chip_button(ui, entry_for(group).1, false, pal).clicked() {
+                    if themed_chip_button(ui, group.title_for(loc), false, pal).clicked() {
                         open_target = Some(group);
                     }
                 }
@@ -504,96 +619,151 @@ impl SettingsBookUi {
         let base_pct = ((f32::from(base_skin.surface_glass.a()) / 255.0) * 100.0)
             .round()
             .clamp(45.0, 100.0) as i32;
+        let loc = active_locale(ui.ctx());
+        let en = loc.is_english();
         let has_custom_opacity = data.settings.desktop_skin_opacity_pct.is_some();
         let mut opacity_val = data
             .settings
             .desktop_skin_opacity_pct
             .map_or(base_pct, i32::from);
         let opacity_sub = if let Some(pct) = data.settings.desktop_skin_opacity_pct {
-            format!("已自定义 {pct}% · 覆盖主题默认底色透明度")
+            if en {
+                format!("Custom {pct}% · Overrides theme default opacity")
+            } else {
+                format!("已自定义 {pct}% · 覆盖主题默认底色透明度")
+            }
+        } else if en {
+            format!("Theme default ({base_pct}%) · Drag to adjust")
         } else {
             format!("跟随主题默认（{base_pct}%）· 拖动可自由调节")
         };
 
-        render_compact_card_row(ui, pal, "背景不透明度", &opacity_sub, |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if has_custom_opacity && themed_chip_button(ui, "默认", false, pal).clicked() {
-                data.settings.desktop_skin_opacity_pct = None;
-                data.flags.settings_changed = true;
-            }
-            ui.label(
-                egui::RichText::new(format!("{opacity_val}%"))
-                    .font(sfont_w(TypeRole::Callout, Weight::Medium))
-                    .color(if has_custom_opacity {
-                        pal.caramel
-                    } else {
-                        pal.muted
-                    }),
-            );
-            let slider_w = if has_custom_opacity { 96.0 } else { 116.0 };
-            let (changed, committed) = overview_pine_slider(
-                ui,
-                "ov_desktop_skin_opacity_slider",
-                &mut opacity_val,
-                45..=100,
-                1,
-                slider_w,
-                pal,
-            );
-            if changed || committed {
-                data.settings.desktop_skin_opacity_pct =
-                    Some(opacity_val.clamp(45, 100) as u8);
-                data.flags.settings_changed = true;
-            }
-        });
+        render_compact_card_row(
+            ui,
+            pal,
+            l_loc(loc, "背景不透明度", "Background Opacity"),
+            &opacity_sub,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if has_custom_opacity
+                    && themed_chip_button(ui, l_loc(loc, "默认", "Reset"), false, pal).clicked()
+                {
+                    data.settings.desktop_skin_opacity_pct = None;
+                    data.flags.settings_changed = true;
+                }
+                ui.label(
+                    egui::RichText::new(format!("{opacity_val}%"))
+                        .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                        .color(if has_custom_opacity {
+                            pal.caramel
+                        } else {
+                            pal.muted
+                        }),
+                );
+                let slider_w = if has_custom_opacity { 96.0 } else { 116.0 };
+                let (changed, committed) = overview_pine_slider(
+                    ui,
+                    "ov_desktop_skin_opacity_slider",
+                    &mut opacity_val,
+                    45..=100,
+                    1,
+                    slider_w,
+                    pal,
+                );
+                if changed || committed {
+                    data.settings.desktop_skin_opacity_pct =
+                        Some(opacity_val.clamp(45, 100) as u8);
+                    data.flags.settings_changed = true;
+                }
+            },
+        );
 
         v2_row_divider(ui, pal);
         let blur_sub = match data.settings.desktop_skin_blur_override {
-            None => format!(
-                "跟随主题（当前{}）· Win11 实时毛玻璃",
-                if base_skin.uses_backdrop_blur {
-                    "已开启模糊"
+            None => {
+                if en {
+                    format!(
+                        "Follow theme ({}) · Win11 live backdrop blur",
+                        if base_skin.uses_backdrop_blur { "blur on" } else { "blur off" }
+                    )
                 } else {
-                    "无背景模糊"
+                    format!(
+                        "跟随主题（当前{}）· Win11 实时毛玻璃",
+                        if base_skin.uses_backdrop_blur {
+                            "已开启模糊"
+                        } else {
+                            "无背景模糊"
+                        }
+                    )
                 }
-            ),
-            Some(true) => "已为当前主题强制开启 Win11 实时背景模糊".to_owned(),
-            Some(false) => "已关闭 Win11 实时背景模糊，呈现纯净半透或实底".to_owned(),
-        };
-        render_compact_card_row(ui, pal, "背景模糊", &blur_sub, |ui| {
-            let opts = [
-                (None, "跟随"),
-                (Some(true), "开启"),
-                (Some(false), "关闭"),
-            ];
-            if segmented_control(
-                ui,
-                &mut data.settings.desktop_skin_blur_override,
-                &opts,
-                46.0,
-                pal,
-            ) {
-                data.flags.settings_changed = true;
             }
-        });
+            Some(true) => l_loc(
+                loc,
+                "已为当前主题强制开启 Win11 实时背景模糊",
+                "Forced Win11 live backdrop blur on for this theme",
+            )
+            .to_owned(),
+            Some(false) => l_loc(
+                loc,
+                "已关闭 Win11 实时背景模糊，呈现纯净半透或实底",
+                "Win11 live backdrop blur disabled for a clean tint or solid fill",
+            )
+            .to_owned(),
+        };
+        render_compact_card_row(
+            ui,
+            pal,
+            l_loc(loc, "背景模糊", "Backdrop Blur"),
+            &blur_sub,
+            |ui| {
+                let opts = [
+                    (None, l_loc(loc, "跟随", "Auto")),
+                    (Some(true), l_loc(loc, "开启", "On")),
+                    (Some(false), l_loc(loc, "关闭", "Off")),
+                ];
+                if segmented_control(
+                    ui,
+                    &mut data.settings.desktop_skin_blur_override,
+                    &opts,
+                    46.0,
+                    pal,
+                ) {
+                    data.flags.settings_changed = true;
+                }
+            },
+        );
 
         v2_row_divider(ui, pal);
         let luma_sub = if has_custom_opacity {
-            "已锁定自定义不透明度，点「默认」后自动恢复明暗自适应"
+            l_loc(
+                loc,
+                "已锁定自定义不透明度，点「默认」后自动恢复明暗自适应",
+                "Locked by custom opacity — click Reset to re-enable auto-adapt",
+            )
         } else {
-            "开启模糊时采样周围明暗，动态增减玻璃浓度保文字清晰"
+            l_loc(
+                loc,
+                "开启模糊时采样周围明暗，动态增减玻璃浓度保文字清晰",
+                "Samples nearby brightness while blurred to keep text legible",
+            )
         };
-        render_compact_card_row(ui, pal, "毛玻璃亮度自适应", luma_sub, |ui| {
-            if animated_switch(
-                ui,
-                "ov_backdrop_luma_adapt_sw",
-                &mut data.settings.backdrop_luma_adapt,
-                pal.caramel,
-                pal,
-            ) {
-                data.flags.settings_changed = true;
-            }
-        });
+        render_compact_card_row(
+            ui,
+            pal,
+            l_loc(loc, "毛玻璃亮度自适应", "Adaptive Glass Luma"),
+            luma_sub,
+            |ui| {
+                if animated_switch(
+                    ui,
+                    "ov_backdrop_luma_adapt_sw",
+                    &mut data.settings.backdrop_luma_adapt,
+                    pal.caramel,
+                    pal,
+                ) {
+                    data.flags.settings_changed = true;
+                }
+            },
+        );
     }
 
     fn render_overview_status_strip(
@@ -603,54 +773,72 @@ impl SettingsBookUi {
         data: &SettingsContent<'_>,
         open_target: &mut Option<SettingGroup>,
     ) {
+        let loc = active_locale(ui.ctx());
+        let en = loc.is_english();
         let s = &*data.settings;
-        let water_val = format!("{} / {} 杯", data.daily.water_cups, s.water_goal_cups);
-        let rhythm_val = format!(
-            "{} 次 · {} 分钟",
-            data.daily.stretch_breaks, data.daily.focus_minutes
-        );
+        let water_val = if en {
+            format!("{} / {} cups", data.daily.water_cups, s.water_goal_cups)
+        } else {
+            format!("{} / {} 杯", data.daily.water_cups, s.water_goal_cups)
+        };
+        let rhythm_val = if en {
+            format!("{}× · {}m", data.daily.stretch_breaks, data.daily.focus_minutes)
+        } else {
+            format!(
+                "{} 次 · {} 分钟",
+                data.daily.stretch_breaks, data.daily.focus_minutes
+            )
+        };
         let connected_bt = data.devices.iter().filter(|d| d.connected).count();
-        let dev_val = format!("{connected_bt} 台");
+        let dev_val = if en {
+            if connected_bt == 1 {
+                "1 device".to_owned()
+            } else {
+                format!("{connected_bt} devices")
+            }
+        } else {
+            format!("{connected_bt} 台")
+        };
         let dev_accent = pal.caramel;
         let dock_val = match s.paw_anchor_mode {
             PawAnchorMode::TopFixed => {
                 if s.paw_top_shape == PawTopShape::Notch {
-                    "固定顶部 · 刘海".to_owned()
+                    l_loc(loc, "固定顶部 · 刘海", "Top · Notch").to_owned()
                 } else {
-                    "固定顶部".to_owned()
+                    l_loc(loc, "固定顶部", "Top Fixed").to_owned()
                 }
             }
-            PawAnchorMode::Taskbar => "任务栏".to_owned(),
-            PawAnchorMode::BesideCat => "跟随桌宠".to_owned(),
-            PawAnchorMode::FreeStay => "自由停留".to_owned(),
+            PawAnchorMode::Taskbar => l_loc(loc, "任务栏", "Taskbar").to_owned(),
+            PawAnchorMode::BesideCat => l_loc(loc, "跟随桌宠", "Beside Pet").to_owned(),
+            PawAnchorMode::FreeStay => l_loc(loc, "自由停留", "Floating").to_owned(),
         };
 
         let items = [
             OverviewKpiItem {
                 id: "ov_kpi_water",
                 icon: RowIcon::Tab(PawTab::Water),
-                label: "今日饮水",
+                label: l_loc(loc, "今日饮水", "Water Today"),
                 value: &water_val,
                 accent: pal.caramel,
             },
             OverviewKpiItem {
                 id: "ov_kpi_rhythm",
                 icon: RowIcon::Tab(PawTab::Sedentary),
-                label: "起身与专注",
+                label: l_loc(loc, "起身与专注", "Stretch & Focus"),
                 value: &rhythm_val,
                 accent: pal.caramel,
             },
             OverviewKpiItem {
                 id: "ov_kpi_devices",
                 icon: RowIcon::Tab(PawTab::Wireless),
-                label: "蓝牙设备",
+                label: l_loc(loc, "蓝牙设备", "Bluetooth"),
                 value: &dev_val,
                 accent: dev_accent,
             },
             OverviewKpiItem {
                 id: "ov_kpi_dock",
                 icon: RowIcon::Layers,
-                label: "百宝袋停靠",
+                label: l_loc(loc, "百宝袋停靠", "Bag Dock"),
                 value: &dock_val,
                 accent: pal.caramel,
             },
@@ -672,12 +860,18 @@ impl SettingsBookUi {
         pal: &SettingsPalette,
         data: &mut SettingsContent<'_>,
     ) {
-        overview_section_header(ui, "桌宠与百宝袋", None, pal);
+        let loc = active_locale(ui.ctx());
+        overview_section_header(ui, l_loc(loc, "桌宠与百宝袋", "Pet & Paw Bag"), None, pal);
         v2_card_frame(ui, pal, |ui| {
             let current = pet_mode_index(data.settings);
             let mut selected = current;
-            render_compact_card_row(ui, pal, "陪伴方式", "", |ui| {
-                let modes = [(0, "自由"), (1, "原地"), (2, "办公"), (3, "贴边")];
+            render_compact_card_row(ui, pal, l_loc(loc, "陪伴方式", "Pet Mode"), "", |ui| {
+                let modes = [
+                    (0, l_loc(loc, "自由", "Roam")),
+                    (1, l_loc(loc, "原地", "Stay")),
+                    (2, l_loc(loc, "办公", "Desk")),
+                    (3, l_loc(loc, "贴边", "Edge")),
+                ];
                 segmented_control(ui, &mut selected, &modes, 38.0, pal);
             });
             if selected != current {
@@ -686,13 +880,13 @@ impl SettingsBookUi {
 
             v2_row_divider(ui, pal);
             let anchor_opts = [
-                (PawAnchorMode::TopFixed, "固定顶部"),
-                (PawAnchorMode::Taskbar, "嵌入任务栏"),
-                (PawAnchorMode::BesideCat, "跟随桌宠"),
-                (PawAnchorMode::FreeStay, "自由停留"),
+                (PawAnchorMode::TopFixed, l_loc(loc, "固定顶部", "Top Fixed")),
+                (PawAnchorMode::Taskbar, l_loc(loc, "嵌入任务栏", "Taskbar")),
+                (PawAnchorMode::BesideCat, l_loc(loc, "跟随桌宠", "Beside Pet")),
+                (PawAnchorMode::FreeStay, l_loc(loc, "自由停留", "Floating")),
             ];
             let mut anchor = data.settings.paw_anchor_mode;
-            render_compact_card_row(ui, pal, "百宝袋位置", "", |ui| {
+            render_compact_card_row(ui, pal, l_loc(loc, "百宝袋位置", "Bag Dock"), "", |ui| {
                 if settings_dropdown(ui, "ov_paw_anchor", &mut anchor, &anchor_opts, 116.0, pal) {
                     apply_paw_anchor_mode(anchor, data.settings, data.flags);
                 }
@@ -700,10 +894,16 @@ impl SettingsBookUi {
 
             if data.settings.paw_anchor_mode == PawAnchorMode::TopFixed {
                 v2_row_divider(ui, pal);
-                render_compact_card_row(ui, pal, "顶部形态", "", |ui| {
+                render_compact_card_row(ui, pal, l_loc(loc, "顶部形态", "Top Shape"), "", |ui| {
                     let shape_opts = [
-                        (PawTopShape::Capsule, PawTopShape::Capsule.label()),
-                        (PawTopShape::Notch, PawTopShape::Notch.label()),
+                        (
+                            PawTopShape::Capsule,
+                            paw_top_shape_label(PawTopShape::Capsule, loc),
+                        ),
+                        (
+                            PawTopShape::Notch,
+                            paw_top_shape_label(PawTopShape::Notch, loc),
+                        ),
                     ];
                     if segmented_control(
                         ui,
@@ -723,7 +923,7 @@ impl SettingsBookUi {
                 self.draft_scale_pct = None;
             }
             let mut pct = self.draft_scale_pct.unwrap_or(committed_pct);
-            render_compact_card_row(ui, pal, "桌宠大小", "", |ui| {
+            render_compact_card_row(ui, pal, l_loc(loc, "桌宠大小", "Pet Size"), "", |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let (pct_rect, _) = ui.allocate_exact_size(Vec2::new(38.0, 24.0), Sense::hover());
                 let g = ui.painter().layout_no_wrap(
@@ -771,15 +971,21 @@ impl SettingsBookUi {
         data: &mut SettingsContent<'_>,
         open_target: &mut Option<SettingGroup>,
     ) {
-        overview_section_header(ui, "日常提醒", None, pal);
+        let loc = active_locale(ui.ctx());
+        let en = loc.is_english();
+        overview_section_header(ui, l_loc(loc, "日常提醒", "Daily Reminders"), None, pal);
         v2_card_frame(ui, pal, |ui| {
-            let water_sched = format!("每 {} 分钟", data.settings.water_interval_mins);
+            let water_sched = if en {
+                format!("Every {}m", data.settings.water_interval_mins)
+            } else {
+                format!("每 {} 分钟", data.settings.water_interval_mins)
+            };
             let (t, resp) = overview_reminder_row(
                 ui,
                 pal,
                 "ov_water",
                 RowIcon::Tab(PawTab::Water),
-                "喝水提醒",
+                l_loc(loc, "喝水提醒", "Water"),
                 &water_sched,
                 &mut data.settings.water_enabled,
             );
@@ -791,13 +997,17 @@ impl SettingsBookUi {
             }
 
             v2_row_divider(ui, pal);
-            let sed_sched = format!("每 {} 分钟", data.settings.sedentary_mins);
+            let sed_sched = if en {
+                format!("Every {}m", data.settings.sedentary_mins)
+            } else {
+                format!("每 {} 分钟", data.settings.sedentary_mins)
+            };
             let (t, resp) = overview_reminder_row(
                 ui,
                 pal,
                 "ov_sedentary",
                 RowIcon::Tab(PawTab::Sedentary),
-                "久坐提醒",
+                l_loc(loc, "久坐提醒", "Stretch"),
                 &sed_sched,
                 &mut data.settings.sedentary_enabled,
             );
@@ -818,7 +1028,7 @@ impl SettingsBookUi {
                 pal,
                 "ov_lunch",
                 RowIcon::Moon,
-                "午休时暂停",
+                l_loc(loc, "午休时暂停", "Lunch"),
                 &lunch_sched,
                 &mut data.settings.quiet_lunch_enabled,
             );
@@ -835,7 +1045,7 @@ impl SettingsBookUi {
                 pal,
                 "ov_offwork",
                 RowIcon::Briefcase,
-                "下班提醒",
+                l_loc(loc, "下班提醒", "Off-Work"),
                 &off_sched,
                 &mut data.settings.offwork_remind_enabled,
             );
@@ -853,7 +1063,8 @@ impl SettingsBookUi {
         pal: &SettingsPalette,
         data: &mut SettingsContent<'_>,
     ) {
-        overview_section_header(ui, "感知与少打扰", None, pal);
+        let loc = active_locale(ui.ctx());
+        overview_section_header(ui, l_loc(loc, "感知与少打扰", "Sensing & Quiet"), None, pal);
         let mut sys_any = any_system_alert_enabled(data.settings);
         let changed = overview_toggle_grid_card(
             ui,
@@ -862,25 +1073,25 @@ impl SettingsBookUi {
                 (
                     "ov_fullscreen",
                     RowIcon::Fullscreen,
-                    "全屏时隐藏",
+                    l_loc(loc, "全屏时隐藏", "Hide Fullscreen"),
                     &mut data.settings.hide_in_fullscreen,
                 ),
                 (
                     "ov_avoid",
                     RowIcon::WindowAvoid,
-                    "窗口避让",
+                    l_loc(loc, "窗口避让", "Window Avoid"),
                     &mut data.settings.paw_top_auto_avoid,
                 ),
                 (
                     "ov_messages",
                     RowIcon::Message,
-                    "聊天消息提醒",
+                    l_loc(loc, "聊天消息提醒", "Chat Alerts"),
                     &mut data.settings.wechat_flash_enabled,
                 ),
                 (
                     "ov_sys_alerts",
                     RowIcon::Keyboard,
-                    "系统状态提醒",
+                    l_loc(loc, "系统状态提醒", "System Alerts"),
                     &mut sys_any,
                 ),
             ],
@@ -901,13 +1112,19 @@ impl SettingsBookUi {
         data: &mut SettingsContent<'_>,
         open_target: &mut Option<SettingGroup>,
     ) -> egui::Rect {
+        let loc = active_locale(ui.ctx());
         let expanded = self.is_group_expanded(SettingGroup::Capsule);
         let action = if expanded {
-            "收起样式 ⌃"
+            l_loc(loc, "收起样式 ⌃", "Collapse ⌃")
         } else {
-            "时间与样式 ⌄"
+            l_loc(loc, "时间与样式 ⌄", "Time & Style ⌄")
         };
-        if overview_section_header(ui, "百宝袋显示", Some(action), pal) {
+        if overview_section_header(
+            ui,
+            l_loc(loc, "百宝袋显示", "Capsule Display"),
+            Some(action),
+            pal,
+        ) {
             self.toggle_group_expanded(SettingGroup::Capsule);
         }
         ui.scope(|ui| {

@@ -66,6 +66,119 @@ fn event_line(kind: &str, turn_id: &str, ts: i64, extra: &str) -> String {
 }
 
 #[test]
+fn notice_round_identity_hydrates_late_text_and_does_not_replay_history() {
+    use crate::{SessionNotice, SessionNoticeKind as Kind};
+    let root = TempRoot::new("notice-identity");
+    let now = chrono::Utc::now().timestamp();
+    for (thread, originator, source) in [
+        ("desktop-a", "codex_work_desktop", "\"vscode\""),
+        ("cli-a", "codex_cli_rs", "\"cli\""),
+    ] {
+        let path = root.rollout(&format!("rollout-2026-11-28-{thread}.jsonl"));
+        std::fs::write(&path, [
+            meta_line(thread, "D:/example", originator, source, "user", now - 5),
+            event_line("task_started", "old-turn", now - 4, ""),
+            event_line("task_complete", "old-turn", now - 3, r#","last_agent_message":"历史内容""#),
+            event_line("task_started", "turn-a", now - 2, ""),
+        ].concat()).unwrap();
+    }
+    let mut engine = CodexSessionEngine::new();
+    assert!(engine.scan_codex_root(&root.0, now, true).transitions.is_empty());
+    let session_key = SessionKey::new(AgentProvider::Codex, "desktop-a");
+    let hook = engine.apply_hook_event(SessionHookEvent {
+        key: session_key.clone(),
+        turn_id: Some("turn-a".into()),
+        kind: SessionHookKind::TurnComplete,
+        title: None,
+        cwd: None,
+        reason: None,
+        notice: Some(SessionNotice::new(Kind::Completed, Some("turn-a"), None)),
+        timestamp_ts: now,
+    }, false).unwrap();
+    let expected = hook.notice.unwrap().exact_key(&session_key);
+    for thread in ["desktop-a", "cli-a"] {
+        let mut file = OpenOptions::new().append(true).open(root.rollout(&format!("rollout-2026-11-28-{thread}.jsonl"))).unwrap();
+        file.write_all([
+            event_line("task_complete", "turn-a", now, r#","last_agent_message":"还需要我继续吗？""#),
+            event_line("task_started", "turn-b", now + 1, ""),
+            event_line("task_complete", "turn-b", now + 2, r#","last_agent_message":"第二轮已完成。""#),
+        ].concat().as_bytes()).unwrap();
+    }
+    let scan = engine.scan_codex_root(&root.0, now + 2, false);
+    assert_eq!(scan.transitions.len(), 4);
+    let fill = scan.transitions.iter().filter(|tr| tr.key == session_key)
+        .find_map(|tr| tr.notice.as_ref().filter(|notice| notice.update_only)).unwrap();
+    assert_eq!(fill.exact_key(&session_key), expected);
+    assert_eq!(fill.kind, Kind::Completed);
+    assert_eq!(fill.text.as_deref(), Some("还需要我继续吗？"));
+    assert_eq!(scan.transitions.iter().filter(|tr| tr.notice.as_ref().is_some_and(|n| n.turn_id.as_deref() == Some("turn-b"))).count(), 2);
+    let snap = engine.snapshot(&AiSessionsConfig { enabled: true, ..Default::default() }, now + 2, 1);
+    assert!(snap.sessions.iter().any(|s| s.key.thread_id == "desktop-a" && s.origin == SessionOrigin::Desktop));
+    assert!(snap.sessions.iter().any(|s| s.key.thread_id == "cli-a" && s.origin == SessionOrigin::Cli));
+    let cache = serde_json::to_string(&engine.export_cache()).unwrap();
+    assert!(!cache.contains("还需要我继续") && !cache.contains("历史内容"));
+
+    // Duplicate turn_aborted for an already-closed turn must not re-emit Failed/Interrupted.
+    let mut dup_file = OpenOptions::new()
+        .append(true)
+        .open(root.rollout("rollout-2026-11-28-desktop-a.jsonl"))
+        .unwrap();
+    dup_file
+        .write_all(event_line("turn_failed", "turn-b", now + 3, "").as_bytes())
+        .unwrap();
+    let dup_scan = engine.scan_codex_root(&root.0, now + 3, false);
+    assert!(
+        dup_scan.transitions.is_empty(),
+        "turn_failed for an already-closed turn must not emit a duplicate transition"
+    );
+}
+
+#[test]
+fn explicit_codex_questions_and_answers_stay_in_their_own_session_and_request() {
+    use crate::SessionNoticeKind as Kind;
+    let root = TempRoot::new("request-identity");
+    let now = chrono::Utc::now().timestamp();
+    let path = root.rollout("rollout-2026-11-28-question.jsonl");
+    std::fs::write(&path, [
+        meta_line("cli-questions", "D:/example", "codex_cli_rs", "\"cli\"", "user", now - 3),
+        event_line("task_started", "active", now - 2, ""),
+    ].concat()).unwrap();
+    let mut engine = CodexSessionEngine::new();
+    engine.scan_codex_root(&root.0, now, true);
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    for (id, tool, question) in [
+        ("other", "different_tool", "只是一段普通内容？"),
+        ("ask-a", "request_user_input", "是否保留配置？"),
+        ("ask-b", "request_user_input", "选择哪个版本？"),
+    ] {
+        let arguments = serde_json::json!({"questions":[{"question":question,"options":[{"label":"保留"}]}]});
+        writeln!(file, "{}", serde_json::json!({
+            "timestamp":now, "type":"response_item",
+            "payload":{"type":"function_call","name":tool,"call_id":id,"arguments":arguments.to_string()}
+        })).unwrap();
+    }
+    let observed = engine.scan_codex_root(&root.0, now, false);
+    assert_eq!(observed.transitions.len(), 2);
+    for (transition, request) in observed.transitions.iter().zip(["ask-a", "ask-b"]) {
+        let notice = transition.notice.as_ref().unwrap();
+        assert_eq!(notice.turn_id.as_deref(), Some("active"));
+        assert_eq!(notice.request_id.as_deref(), Some(request));
+        assert_eq!(notice.kind, Kind::Question);
+    }
+    writeln!(file, "{}", serde_json::json!({
+        "timestamp":now+1, "type":"response_item",
+        "payload":{"type":"function_call_output","call_id":"ask-a","output":"私有答案"}
+    })).unwrap();
+    let after = engine.scan_codex_root(&root.0, now + 1, false);
+    assert_eq!(after.transitions.len(), 1);
+    let resolved = after.transitions[0].notice.as_ref().unwrap();
+    assert_eq!(resolved.kind, Kind::Resolved);
+    assert_eq!(resolved.request_id.as_deref(), Some("ask-a"));
+    assert!(resolved.text.is_none());
+    assert_eq!(after.transitions[0].to, SessionPhase::Blocked);
+}
+
+#[test]
 fn concurrent_sessions_in_same_cwd_remain_independent_with_distinct_deep_links() {
     let root = TempRoot::new("concurrent");
     let now = chrono::Utc::now().timestamp();
@@ -352,7 +465,7 @@ fn cold_start_is_silent_while_live_complete_and_blocked_emit_transitions() {
     assert_eq!(live1.transitions.len(), 1);
     assert_eq!(live1.transitions[0].from, SessionPhase::Running);
     assert_eq!(live1.transitions[0].to, SessionPhase::Blocked);
-    assert_eq!(live1.transitions[0].reason.as_deref(), Some("确认继续吗？"));
+    assert_eq!(live1.transitions[0].notice.as_ref().unwrap().text.as_deref(), Some("确认继续吗？"));
 
     // Live: Blocked -> Completed
     {
@@ -398,6 +511,7 @@ fn hook_overrides_rollout_for_same_turn_and_stale_running_downgrades_to_uncertai
                 title: None,
                 cwd: None,
                 reason: Some("需要批准网络命令".into()),
+                notice: None,
                 timestamp_ts: now + 1,
             },
             false,
@@ -417,7 +531,7 @@ fn hook_overrides_rollout_for_same_turn_and_stale_running_downgrades_to_uncertai
     assert_eq!(snap.sessions[0].phase_source, PhaseSource::Hook);
     assert_eq!(
         snap.sessions[0].blocked_reason.as_deref(),
-        Some("需要批准网络命令")
+        Some("等待审批")
     );
 
     // 1. 超过 10 分钟无更新的 Running 会话降级为 Uncertain + is_stale_running = true
@@ -429,6 +543,7 @@ fn hook_overrides_rollout_for_same_turn_and_stale_running_downgrades_to_uncertai
             title: None,
             cwd: None,
             reason: None,
+            notice: None,
             timestamp_ts: now + 10,
         },
         false,
@@ -452,6 +567,7 @@ fn hook_overrides_rollout_for_same_turn_and_stale_running_downgrades_to_uncertai
             title: None,
             cwd: None,
             reason: None,
+            notice: None,
             timestamp_ts: now + 700,
         },
         false,
@@ -549,6 +665,7 @@ fn bounded_eviction_prunes_old_and_caps_sessions_and_index_entries() {
             title: None,
             cwd: None,
             reason: None,
+            notice: None,
             timestamp_ts: now - ROLLOUT_LOOKBACK_SECS - 100,
         },
         true,
@@ -561,6 +678,7 @@ fn bounded_eviction_prunes_old_and_caps_sessions_and_index_entries() {
             title: None,
             cwd: None,
             reason: None,
+            notice: None,
             timestamp_ts: now - ROLLOUT_LOOKBACK_SECS - 100,
         },
         true,
@@ -573,6 +691,7 @@ fn bounded_eviction_prunes_old_and_caps_sessions_and_index_entries() {
             title: None,
             cwd: None,
             reason: Some("等待审批".into()),
+            notice: None,
             timestamp_ts: now - ROLLOUT_LOOKBACK_SECS - 100,
         },
         true,
@@ -589,6 +708,7 @@ fn bounded_eviction_prunes_old_and_caps_sessions_and_index_entries() {
                 title: None,
                 cwd: None,
                 reason: None,
+                notice: None,
                 timestamp_ts: now - 1000 + i,
             },
             true,
@@ -764,6 +884,7 @@ fn turn2_wpn_toasts_windsurf_hooks_and_cursor_mismatched_turn_ids_always_emit_co
                 title: Some("Agent Execution Complete".into()),
                 cwd: None,
                 reason: None,
+                notice: None,
                 timestamp_ts: now,
             },
             false,
@@ -781,6 +902,7 @@ fn turn2_wpn_toasts_windsurf_hooks_and_cursor_mismatched_turn_ids_always_emit_co
                 title: Some("Agent Execution Complete".into()),
                 cwd: None,
                 reason: None,
+                notice: None,
                 timestamp_ts: now + 1,
             },
             false,
@@ -797,6 +919,7 @@ fn turn2_wpn_toasts_windsurf_hooks_and_cursor_mismatched_turn_ids_always_emit_co
                 title: Some("Agent Execution Complete".into()),
                 cwd: None,
                 reason: None,
+                notice: None,
                 timestamp_ts: now + 1,
             },
             false,
@@ -815,6 +938,7 @@ fn turn2_wpn_toasts_windsurf_hooks_and_cursor_mismatched_turn_ids_always_emit_co
                 title: Some("Cascade Task".into()),
                 cwd: Some("D:/work/pawkit".into()),
                 reason: None,
+                notice: None,
                 timestamp_ts: now,
             },
             false,
@@ -830,6 +954,7 @@ fn turn2_wpn_toasts_windsurf_hooks_and_cursor_mismatched_turn_ids_always_emit_co
                     title: Some("Cascade Task".into()),
                     cwd: Some("D:/work/pawkit".into()),
                     reason: None,
+                    notice: None,
                     timestamp_ts: now + 1,
                 },
                 false,
@@ -847,6 +972,7 @@ fn turn2_wpn_toasts_windsurf_hooks_and_cursor_mismatched_turn_ids_always_emit_co
                     title: Some("Cascade Task".into()),
                     cwd: Some("D:/work/pawkit".into()),
                     reason: None,
+                    notice: None,
                     timestamp_ts: now + 5,
                 },
                 false,
@@ -865,6 +991,7 @@ fn turn2_wpn_toasts_windsurf_hooks_and_cursor_mismatched_turn_ids_always_emit_co
             title: Some("修复状态机".into()),
             cwd: Some("D:/work/pawkit".into()),
             reason: None,
+            notice: None,
             timestamp_ts: now + 10,
         },
         false,
@@ -878,6 +1005,7 @@ fn turn2_wpn_toasts_windsurf_hooks_and_cursor_mismatched_turn_ids_always_emit_co
                 title: None,
                 cwd: Some("D:/work/pawkit".into()),
                 reason: None,
+                notice: None,
                 timestamp_ts: now + 15,
             },
             false,

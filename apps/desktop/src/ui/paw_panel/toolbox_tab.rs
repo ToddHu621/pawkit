@@ -1,6 +1,6 @@
 //! 百宝袋「小工具箱」专属分页（`PawTab::Toolbox`）薄路由：
-//! 通过静态 [`ToolboxToolModule`] 注册表将一级 3 列柔彩启动器、极简滑动开关插件管理、
-//! 6 款内置小工具界面与顶部胶囊状态药丸解耦至 `toolbox_tab/*` 子模块。
+//! 通过静态 [`ToolboxToolModule`] 注册表将一级 4 列柔彩启动器、极简滑动开关插件管理、
+//! 7 款内置小工具界面与顶部胶囊状态药丸解耦至 `toolbox_tab/*` 子模块。
 
 use super::*;
 use crate::assist::audio_mixer::AudioMixerSnapshot;
@@ -21,11 +21,13 @@ mod plugin_mgr;
 mod registry;
 mod salary;
 mod salary_settings;
+mod screenshot;
 mod stopwatch;
 #[cfg(test)]
 mod tests;
 mod volume;
 mod volume_rules;
+mod window_pin;
 
 pub use anniversary::AnniversaryDraft;
 pub use registry::HeaderRightAction;
@@ -34,10 +36,10 @@ use ios_ui::own_panel_wheel_in_rect;
 use muyu::MuyuFloatParticle;
 use salary_settings::SalaryDraft;
 
-/// 百宝袋「小工具」分页导航视图：一级 3 列柔彩桌面网格 -> 点击进入二级小工具页 / 插件管理页。
+/// 百宝袋「小工具」分页导航视图：一级 4 列柔彩桌面网格 -> 点击进入二级小工具页 / 插件管理页。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolboxSubview {
-    /// 一级页：以舒展 3 列柔彩圆角卡片网格展示当前已安装的小工具插件。
+    /// 一级页：以舒展 4 列柔彩圆角卡片网格（两行四列）展示当前已安装的小工具插件。
     #[default]
     Launcher,
     /// 二级页：进入某款已安装小工具的独立界面。
@@ -51,6 +53,15 @@ pub struct ToolboxUiState {
     pub subview: ToolboxSubview,
     pub volume_settings_open: bool,
     pub salary_settings_open: bool,
+    pub screenshot_settings_open: bool,
+    pub recording_screenshot_hotkey: bool,
+    pub screenshot_hotkey_conflict: Option<String>,
+    pub window_pin_settings_open: bool,
+    pub recording_window_pin_hotkey: bool,
+    pub window_pin_hotkey_conflict: Option<String>,
+    pub window_pin_show_in_capsule: bool,
+    pub window_pin_selected_hwnd: Option<isize>,
+    pub window_pin_snapshot: Arc<crate::assist::window_pin::WindowPinSnapshot>,
     pub muyu_auto_enabled: bool,
     /// 天花板规则当前目标设备（`false` = 当前选中设备，`true` = 全部播放设备）。
     pub ceiling_target_all: bool,
@@ -77,6 +88,17 @@ impl Default for ToolboxUiState {
             subview: ToolboxSubview::Launcher,
             volume_settings_open: false,
             salary_settings_open: false,
+            screenshot_settings_open: false,
+            recording_screenshot_hotkey: false,
+            screenshot_hotkey_conflict: None,
+            window_pin_settings_open: false,
+            recording_window_pin_hotkey: false,
+            window_pin_hotkey_conflict: None,
+            window_pin_show_in_capsule: true,
+            window_pin_selected_hwnd: None,
+            window_pin_snapshot: Arc::new(
+                crate::assist::window_pin::WindowPinSnapshot::default(),
+            ),
             muyu_auto_enabled: false,
             ceiling_target_all: false,
             stopwatch: StopwatchState::default(),
@@ -161,7 +183,8 @@ impl ToolboxUiState {
             ToolboxTool::Stopwatch => self.store.stopwatch_show_in_capsule,
             ToolboxTool::Muyu => self.store.muyu.show_in_capsule,
             ToolboxTool::Anniversary => self.store.anniversary_show_in_capsule,
-            ToolboxTool::Volume | ToolboxTool::Notes => false,
+            ToolboxTool::WindowPin => self.window_pin_show_in_capsule,
+            ToolboxTool::Volume | ToolboxTool::Notes | ToolboxTool::Screenshot => false,
         }
     }
 
@@ -197,7 +220,12 @@ impl ToolboxUiState {
                 self.store.anniversary_show_in_capsule = pinned;
                 prev != pinned
             }
-            ToolboxTool::Volume | ToolboxTool::Notes => false,
+            ToolboxTool::WindowPin => {
+                let prev = self.window_pin_show_in_capsule;
+                self.window_pin_show_in_capsule = pinned;
+                prev != pinned
+            }
+            ToolboxTool::Volume | ToolboxTool::Notes | ToolboxTool::Screenshot => false,
         };
         if changed {
             self.mark_dirty_now(true);
@@ -326,6 +354,13 @@ impl ToolboxUiState {
 impl PawPanelState {
     pub fn set_audio_mixer_snapshot(&mut self, snap: Arc<AudioMixerSnapshot>) {
         self.toolbox_state.audio_snapshot = snap;
+    }
+
+    pub fn set_window_pin_snapshot(
+        &mut self,
+        snap: Arc<crate::assist::window_pin::WindowPinSnapshot>,
+    ) {
+        self.toolbox_state.window_pin_snapshot = snap;
     }
 
     pub(super) fn render_tab_toolbox(

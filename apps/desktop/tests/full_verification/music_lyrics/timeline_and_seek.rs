@@ -37,7 +37,11 @@ fn paw_music_seek_volume_and_treasure_bag_events_work_end_to_end() {
             source: pawkit::assist::calendar::CalendarSource::LocalJson,
             all_day: false,
             reminder_mins: Some(10),
+            remind_at_start: false,
             meeting_provider: Default::default(),
+            origin_key: None,
+            created_by: None,
+            user_modified: false,
         }],
         ..Default::default()
     };
@@ -388,13 +392,15 @@ fn music_timeline_seek_fast_drag_timestamp_guard_and_readonly_hover_hint() {
         }
     }
 
-    let mut settings = Settings::default();
-    settings.stage_scale = 1.0;
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_default_tab = PawTab::Music;
-    settings.desktop_skin = DesktopSkinPreset::ClassicBlack;
-    settings.lyrics_enabled = true;
-    settings.paw_reduce_motion = true;
+    let settings = Settings {
+        stage_scale: 1.0,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_default_tab: PawTab::Music,
+        desktop_skin: DesktopSkinPreset::ClassicBlack,
+        lyrics_enabled: true,
+        paw_reduce_motion: true,
+        ..Settings::default()
+    };
 
     let now = Local::now();
     let clip_svc = SafeClipboardService::start(false, || {});

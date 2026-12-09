@@ -18,6 +18,8 @@ pub struct TrayState {
     pub hidden: bool,
     pub autostart: bool,
     pub paw_panel_open: bool,
+    pub game_mode: bool,
+    pub locale: crate::ui::i18n::AppLocale,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +28,10 @@ pub enum TrayEvent {
     OpenSettings,
     OpenAbout,
     WakeShow,
+    WakeFromLaunch,
     TogglePawPanel,
+    StartScreenshot,
+    ToggleGameMode,
     ToggleCompactMode,
     ToggleEdgeDock,
     ToggleFocus,
@@ -52,13 +57,20 @@ mod win_impl {
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
         POINT, WPARAM,
     };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
         RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ,
         REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
     };
-    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::System::Threading::{
+        CreateMutexW, GetCurrentProcessId, OpenProcess, TerminateProcess, WaitForSingleObject,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
         NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -86,6 +98,8 @@ mod win_impl {
     const CMD_TOGGLE_EDGE_DOCK: u32 = 112;
     const CMD_WAVE: u32 = 113;
     const CMD_TOGGLE_PAW_PANEL: u32 = 114;
+    const CMD_SCREENSHOT: u32 = 115;
+    const CMD_TOGGLE_GAME_MODE: u32 = 116;
     const CMD_EXIT: u32 = 199;
 
     const TRAY_CLASS: PCWSTR = w!("PawkitTray");
@@ -120,7 +134,7 @@ mod win_impl {
             let cx = GetSystemMetrics(SM_CXSMICON);
             let handle = LoadImageW(
                 module,
-                PCWSTR(1 as *const u16),
+                PCWSTR(std::ptr::dangling::<u16>()),
                 IMAGE_ICON,
                 cx,
                 cx,
@@ -227,19 +241,36 @@ mod win_impl {
                     let title = wide(title);
                     AppendMenuW(menu, flags, id as usize, PCWSTR(title.as_ptr()))
                 };
-                let panel = if state.paw_panel_open { "收起百宝袋" } else { "打开百宝袋" };
-                let visibility = if state.hidden { "显示桌宠" } else { "隐藏桌宠" };
+                use crate::ui::i18n::{tr, TextKey};
+                let loc = state.locale;
+                let panel = if state.paw_panel_open {
+                    tr(loc, TextKey::TrayCloseBag)
+                } else {
+                    tr(loc, TextKey::TrayOpenBag)
+                };
+                let visibility = if state.hidden {
+                    tr(loc, TextKey::TrayShowPet)
+                } else {
+                    tr(loc, TextKey::TrayHidePet)
+                };
                 append(root, CMD_TOGGLE_PAW_PANEL, panel, false)?;
-                append(root, CMD_OPEN_SETTINGS, "设置…", false)?;
+                append(root, CMD_SCREENSHOT, tr(loc, TextKey::TrayScreenshot), false)?;
+                append(
+                    root,
+                    CMD_TOGGLE_GAME_MODE,
+                    tr(loc, TextKey::TrayGameMode),
+                    state.game_mode,
+                )?;
+                append(root, CMD_OPEN_SETTINGS, tr(loc, TextKey::TraySettings), false)?;
                 append(root, CMD_TOGGLE_HIDDEN, visibility, false)?;
-                append(root, CMD_RESET_POS, "重置桌宠位置", false)?;
+                append(root, CMD_RESET_POS, tr(loc, TextKey::TrayResetPosition), false)?;
                 AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null())?;
 
-                append(root, CMD_AUTOSTART, "开机启动", state.autostart)?;
-                append(root, CMD_ABOUT, "关于小兜", false)?;
+                append(root, CMD_AUTOSTART, tr(loc, TextKey::TrayAutostart), state.autostart)?;
+                append(root, CMD_ABOUT, tr(loc, TextKey::TrayAbout), false)?;
 
                 AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null())?;
-                append(root, CMD_EXIT, "退出", false)
+                append(root, CMD_EXIT, tr(loc, TextKey::TrayExit), false)
             };
             if let Err(error) = populate() {
                 let _ = DestroyMenu(root);
@@ -275,11 +306,13 @@ mod win_impl {
             }
             let _ = DestroyMenu(root);
 
-            assert_eq!(entry_count, 9);
+            assert_eq!(entry_count, 11);
             assert_eq!(
                 root_commands,
                 [
                     CMD_TOGGLE_PAW_PANEL,
+                    CMD_SCREENSHOT,
+                    CMD_TOGGLE_GAME_MODE,
                     CMD_OPEN_SETTINGS,
                     CMD_TOGGLE_HIDDEN,
                     CMD_RESET_POS,
@@ -292,6 +325,8 @@ mod win_impl {
                 labels,
                 [
                     "打开百宝袋",
+                    "区域截图",
+                    "游戏 / 勿扰模式",
                     "设置…",
                     "隐藏桌宠",
                     "重置桌宠位置",
@@ -312,11 +347,27 @@ mod win_impl {
             let mut buf = [0u16; 64];
             let len = GetMenuStringW(open_root, 0, Some(&mut buf), MF_BYPOSITION) as usize;
             let first = String::from_utf16_lossy(&buf[..len]);
-            let len2 = GetMenuStringW(open_root, 2, Some(&mut buf), MF_BYPOSITION) as usize;
-            let third = String::from_utf16_lossy(&buf[..len2]);
+            let len2 = GetMenuStringW(open_root, 4, Some(&mut buf), MF_BYPOSITION) as usize;
+            let fourth = String::from_utf16_lossy(&buf[..len2]);
             let _ = DestroyMenu(open_root);
             assert_eq!(first, "收起百宝袋");
-            assert_eq!(third, "显示桌宠");
+            assert_eq!(fourth, "显示桌宠");
+        }
+
+        let en_state = TrayState {
+            locale: crate::ui::i18n::AppLocale::EnUs,
+            ..Default::default()
+        };
+        let en_root = build_popup_menu(&en_state).unwrap();
+        unsafe {
+            let mut buf = [0u16; 64];
+            let len = GetMenuStringW(en_root, 0, Some(&mut buf), MF_BYPOSITION) as usize;
+            let first = String::from_utf16_lossy(&buf[..len]);
+            let len_exit = GetMenuStringW(en_root, 10, Some(&mut buf), MF_BYPOSITION) as usize;
+            let last = String::from_utf16_lossy(&buf[..len_exit]);
+            let _ = DestroyMenu(en_root);
+            assert_eq!(first, "Open Paw Bag");
+            assert_eq!(last, "Quit");
         }
     }
 
@@ -351,6 +402,42 @@ mod win_impl {
         assert_eq!(extract_run_command_exe_path("   \0"), None);
     }
 
+    #[test]
+    fn unreachable_instance_reclaim_distinguishes_hidden_desktop_active_boot_and_hung_boot() {
+        // 1. 另一进程已进入「运行中」但当前交互桌面找不到托盘窗口（如被隔离沙盒桌面抢占）-> 立即接管
+        let running_other = "小兜 · Pawkit 0.2.3\n进程：44952\n启动阶段：运行中\n";
+        assert!(should_reclaim_unreachable_instance(
+            Some(running_other),
+            Some(Duration::from_secs(2)),
+            12345,
+        ));
+
+        // 2. 另一进程刚启动 3 秒、正处于正常加载阶段 -> 绝不误杀，继续礼让等待
+        let booting_other =
+            "小兜 · Pawkit 0.2.3\n进程：44952\n启动阶段：加载角色光流动作库与配置\n";
+        assert!(!should_reclaim_unreachable_instance(
+            Some(booting_other),
+            Some(Duration::from_secs(3)),
+            12345,
+        ));
+
+        // 3. 另一进程卡在早期启动阶段超过 15 秒无进展且无托盘窗 -> 判定僵死并接管自愈
+        assert!(should_reclaim_unreachable_instance(
+            Some(booting_other),
+            Some(Duration::from_secs(18)),
+            12345,
+        ));
+
+        // 4. 日志缺失或记录的是当前自身 PID -> 允许清理残留孤儿锁
+        assert!(should_reclaim_unreachable_instance(None, None, 12345));
+        let same_pid = "小兜 · Pawkit 0.2.3\n进程：12345\n启动阶段：读取小兜配置\n";
+        assert!(!should_reclaim_unreachable_instance(
+            Some(same_pid),
+            Some(Duration::from_secs(1)),
+            12345,
+        ));
+    }
+
     fn show_menu(hwnd: HWND, ctx: &Ctx) {
         let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Ok(menu) = build_popup_menu(&state) else {
@@ -378,6 +465,8 @@ mod win_impl {
             let ev = match cmd {
                 CMD_OPEN_SETTINGS => Some(TrayEvent::OpenSettings),
                 CMD_TOGGLE_PAW_PANEL => Some(TrayEvent::TogglePawPanel),
+                CMD_SCREENSHOT => Some(TrayEvent::StartScreenshot),
+                CMD_TOGGLE_GAME_MODE => Some(TrayEvent::ToggleGameMode),
                 CMD_TOGGLE_COMPACT => Some(TrayEvent::ToggleCompactMode),
                 CMD_TOGGLE_EDGE_DOCK => Some(TrayEvent::ToggleEdgeDock),
                 CMD_TOGGLE_FOCUS => Some(TrayEvent::ToggleFocus),
@@ -430,7 +519,7 @@ mod win_impl {
             return LRESULT(1);
         }
         if msg == WM_WAKE_SHOW {
-            let _ = ctx.tx.send(TrayEvent::WakeShow);
+            let _ = ctx.tx.send(TrayEvent::WakeFromLaunch);
             (ctx.wake)();
             return LRESULT(1);
         }
@@ -446,6 +535,7 @@ mod win_impl {
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         if ctx.taskbar_msg != 0 && msg == ctx.taskbar_msg {
+            crate::shell::native_stage::notify_taskbar_created();
             let pet_name = ctx
                 .state
                 .lock()
@@ -646,7 +736,117 @@ mod win_impl {
             WM_WAKE_SHOW
         };
         unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 {
+                let _ = AllowSetForegroundWindow(pid);
+            }
             let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn wait_for_existing_tray_window(timeout: Duration) -> Option<HWND> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(hwnd) = find_existing_tray_window() {
+                return Some(hwnd);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(90));
+        }
+    }
+
+    /// 判断当 `Local\Peeko.SingleInstance` 已被占用、但在当前交互桌面上等待后仍找不到 `PawkitTray` 时，
+    /// 是否属于「被非交互隔离桌面实例抢占」或「旧实例启动僵死超过 15 秒」，从而应当自愈接管。
+    fn should_reclaim_unreachable_instance(
+        startup_log: Option<&str>,
+        log_age: Option<Duration>,
+        current_pid: u32,
+    ) -> bool {
+        const STALE_BOOT_TIMEOUT: Duration = Duration::from_secs(15);
+        let Some(raw) = startup_log else {
+            return true;
+        };
+        let mut logged_pid: Option<u32> = None;
+        let mut stage: Option<&str> = None;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("进程：") {
+                logged_pid = rest.trim().parse::<u32>().ok();
+            } else if let Some(rest) = trimmed.strip_prefix("启动阶段：") {
+                stage = Some(rest.trim());
+            }
+        }
+        if logged_pid == Some(current_pid) {
+            return false;
+        }
+        // 已报告「运行中」但当前交互桌面完全搜不到托盘窗口 -> 位于其他隔离 Win32 Desktop 或托盘线程已失联
+        if stage == Some("运行中") {
+            return true;
+        }
+        // 启动阶段超过 15 秒未推进且仍未创建托盘窗口 -> 旧实例卡死
+        log_age.is_none_or(|age| age >= STALE_BOOT_TIMEOUT)
+    }
+
+    fn inspect_unreachable_instance_recoverable() -> bool {
+        let log_path = crate::shell::diagnostics::diagnostics_dir().join("last-startup.log");
+        let contents = std::fs::read_to_string(&log_path).ok();
+        let age = std::fs::metadata(&log_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| std::time::SystemTime::now().duration_since(t).ok());
+        let cur_pid = unsafe { GetCurrentProcessId() };
+        should_reclaim_unreachable_instance(contents.as_deref(), age, cur_pid)
+    }
+
+    /// 清理同用户下不可达的旧 `pawkit.exe` / `peeko.exe` 孤儿进程（严格排除 `pawkit-ctl.exe` 与当前自身 PID）。
+    fn terminate_unreachable_peer_instances() -> usize {
+        unsafe {
+            let cur_pid = GetCurrentProcessId();
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return 0;
+            };
+            if snap.is_invalid() {
+                return 0;
+            }
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut terminated = 0usize;
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    let pid = entry.th32ProcessID;
+                    if pid != 0 && pid != cur_pid {
+                        let end = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        let exe_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                        if exe_name.eq_ignore_ascii_case("pawkit.exe")
+                            || exe_name.eq_ignore_ascii_case("peeko.exe")
+                        {
+                            if let Ok(proc_h) =
+                                OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
+                            {
+                                if TerminateProcess(proc_h, 1).is_ok() {
+                                    let _ = WaitForSingleObject(proc_h, 2_000);
+                                    terminated += 1;
+                                }
+                                let _ = CloseHandle(proc_h);
+                            }
+                        }
+                    }
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+            terminated
         }
     }
 
@@ -658,6 +858,19 @@ mod win_impl {
         let message = match create_instance_guard(MUTEX_NAME) {
             Ok(Some(guard)) => return Some(guard),
             Ok(None) => {
+                // 先给予最多 1.5s 正常冷启动宽限期：若首个实例刚创建完托盘窗则直接无感唤醒，避免误弹提示框
+                if let Some(existing) = wait_for_existing_tray_window(Duration::from_millis(1500)) {
+                    wake_existing_window(existing);
+                    return None;
+                }
+                // 若当前交互桌面仍无托盘窗，且旧实例位于不可见的隔离桌面或已僵死超时，则自动清理并接管启动
+                if inspect_unreachable_instance_recoverable()
+                    && terminate_unreachable_peer_instances() > 0
+                {
+                    if let Ok(Some(guard)) = create_instance_guard(MUTEX_NAME) {
+                        return Some(guard);
+                    }
+                }
                 if let Some(existing) = find_existing_tray_window() {
                     wake_existing_window(existing);
                     return None;
@@ -745,8 +958,7 @@ mod win_impl {
                 Some(&mut size),
             );
             if rc.0 != 0
-                || size < 2
-                || size > 65_536
+                || !(2..=65_536).contains(&size)
                 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
             {
                 let _ = RegCloseKey(key);

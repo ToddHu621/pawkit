@@ -72,8 +72,10 @@ fn health_quick_card_shows_one_action_and_leaves_other_reminders_in_the_inbox() 
     let capsule = Rect::from_center_size(Pos2::new(171.0, 22.0), Vec2::new(170.0, 38.0));
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
-    let mut state = PawPanelState::default();
-    state.reminders_managed = true;
+    let mut state = PawPanelState {
+        reminders_managed: true,
+        ..Default::default()
+    };
     let frame = |state: &mut PawPanelState, bag: &PawBagSummary, events| {
         let mut out = PawFrameOutput::default();
         let shapes = ctx.run(
@@ -216,10 +218,12 @@ fn add_pending_notices_dedups_messenger_alert_against_passive_unread_and_arms_li
     let now = Local::now();
     let settings = Settings::default();
     let qq_unread = UnreadItem { client: MessengerClient::Qq, pid: 512, window: 900 };
-    let mut state = PawPanelState::default();
-    state.reminders_managed = true;
-    state.bag_is_presenting = true;
-    state.reminder_dispatch_key = Some("messenger-alert-Qq-512".to_owned());
+    let mut state = PawPanelState {
+        reminders_managed: true,
+        bag_is_presenting: true,
+        reminder_dispatch_key: Some("messenger-alert-Qq-512".to_owned()),
+        ..Default::default()
+    };
 
     let bubble = SpeechBubble {
         title: "QQ有新消息".to_owned(),
@@ -271,8 +275,10 @@ fn short_system_status_is_live_only_and_refreshes_in_place() {
     let ctx = egui::Context::default();
     let now = Local::now();
     let settings = Settings::default();
-    let mut state = PawPanelState::default();
-    state.reminders_managed = true;
+    let mut state = PawPanelState {
+        reminders_managed: true,
+        ..Default::default()
+    };
     let bag = || resolve_paw_bag_summary_with_reminders(
         &settings, &[], now, 0.0, &[], None, &[], None, false, true,
     );
@@ -313,8 +319,10 @@ fn passive_pending_entry_survives_without_a_banner() {
     let now = Local::now();
     let mut settings = Settings::default();
     settings.reminder_routing.default = ReminderRoute::Pet;
-    let mut state = PawPanelState::default();
-    state.reminders_managed = true;
+    let mut state = PawPanelState {
+        reminders_managed: true,
+        ..Default::default()
+    };
     let water = [PersistedReminder {
         id: "water-due".to_owned(),
         summary: "喝口水".to_owned(),
@@ -655,10 +663,12 @@ fn eleven_standard_tabs_share_unified_168pt_height_without_overflow_stretch() {
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = Local::now();
 
-    let mut settings = Settings::default();
-    settings.stage_scale = 1.0;
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.safe_clipboard_enabled = true;
+    let mut settings = Settings {
+        stage_scale: 1.0,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        safe_clipboard_enabled: true,
+        ..Default::default()
+    };
     settings.mail_otp.enabled = true;
     settings.mail_otp.provider = MailProvider::Qq;
     settings.mail_otp.email = "demo@qq.com".into();
@@ -762,9 +772,11 @@ fn eleven_standard_tabs_share_unified_168pt_height_without_overflow_stretch() {
     ];
     let expected_h = 168.0 + 10.0;
 
-    let mut panel = PawPanelState::default();
-    panel.open = true;
-    panel.panel_t = 1.0;
+    let mut panel = PawPanelState {
+        open: true,
+        panel_t: 1.0,
+        ..Default::default()
+    };
 
     for tab in standard_tabs {
         panel.active_tab = tab;

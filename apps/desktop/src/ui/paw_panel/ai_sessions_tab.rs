@@ -5,6 +5,7 @@ use super::*;
 use crate::assist::ai_sessions::{
     format_relative_age, AgentProvider, AgentSession, SessionPhase, COMPLETED_RECENT_SECS,
 };
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::settings_view::SettingsSection;
 use crate::ui::theme::{linear_premul, tfont, tfont_w, Surface, TypeRole};
 
@@ -29,7 +30,7 @@ fn provider_sort_rank(provider: AgentProvider) -> u8 {
     }
 }
 
-fn provider_short_label(provider: AgentProvider) -> &'static str {
+fn provider_short_label(provider: AgentProvider, loc: AppLocale) -> &'static str {
     match provider {
         AgentProvider::Codex => "Codex",
         AgentProvider::ClaudeCode => "Claude",
@@ -44,7 +45,33 @@ fn provider_short_label(provider: AgentProvider) -> &'static str {
         AgentProvider::Trae => "Trae",
         AgentProvider::KimiCli => "Kimi",
         AgentProvider::QwenCode => "Qwen",
-        AgentProvider::Custom => "自定义",
+        AgentProvider::Custom => l_loc(loc, "自定义", "Custom"),
+    }
+}
+
+fn provider_display_label(provider: AgentProvider, loc: AppLocale) -> &'static str {
+    if provider == AgentProvider::Custom {
+        l_loc(loc, "自定义", "Custom")
+    } else {
+        provider.label()
+    }
+}
+
+fn format_relative_age_loc(updated_ts: i64, now_ts: i64, loc: AppLocale) -> String {
+    if !loc.is_english() {
+        return format_relative_age(updated_ts, now_ts);
+    }
+    let diff = now_ts.saturating_sub(updated_ts);
+    if diff < 60 {
+        "Now".into()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else if diff < 2 * 86_400 {
+        "Yesterday".into()
+    } else {
+        format!("{}d ago", diff / 86_400)
     }
 }
 
@@ -250,6 +277,7 @@ fn paint_sessions_empty_art(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sessions_primary_pill(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
@@ -399,24 +427,25 @@ fn phase_visual_style(
     session: &AgentSession,
     row_bg: Color32,
     skin: &DesktopSkinPalette,
+    loc: AppLocale,
 ) -> (&'static str, Color32, Color32, Color32) {
     if session.is_stale_running {
         let badge_bg = mix_rgb(row_bg, skin.text_muted, if skin.is_dark { 0.22 } else { 0.14 });
         let badge_fg = ensure_contrast_over(skin.text_secondary, badge_bg, 4.5);
-        return ("上次运行", skin.text_muted, badge_bg, badge_fg);
+        return (l_loc(loc, "上次运行", "Last run"), skin.text_muted, badge_bg, badge_fg);
     }
     match session.phase {
         SessionPhase::Blocked => {
             let badge_bg = mix_rgb(row_bg, skin.coral, if skin.is_dark { 0.26 } else { 0.15 });
             let badge_fg = ensure_contrast_over(skin.coral, badge_bg, 4.5);
             let dot = ensure_contrast_over(skin.coral, row_bg, 3.0);
-            ("等待操作", dot, badge_bg, badge_fg)
+            (l_loc(loc, "等待操作", "Action"), dot, badge_bg, badge_fg)
         }
         SessionPhase::Running => {
             let badge_bg = mix_rgb(row_bg, skin.sage, if skin.is_dark { 0.24 } else { 0.14 });
             let badge_fg = ensure_contrast_over(skin.sage, badge_bg, 4.5);
             let dot = ensure_contrast_over(skin.sage, row_bg, 3.0);
-            ("进行中", dot, badge_bg, badge_fg)
+            (l_loc(loc, "进行中", "Running"), dot, badge_bg, badge_fg)
         }
         SessionPhase::Completed => {
             let badge_bg = mix_rgb(row_bg, skin.sage, if skin.is_dark { 0.14 } else { 0.09 });
@@ -426,17 +455,17 @@ fn phase_visual_style(
                 4.5,
             );
             let dot = mix_rgb(skin.text_muted, skin.sage, 0.55);
-            ("已完成", dot, badge_bg, badge_fg)
+            (l_loc(loc, "已完成", "Done"), dot, badge_bg, badge_fg)
         }
         SessionPhase::Aborted => {
             let badge_bg = mix_rgb(row_bg, skin.text_muted, if skin.is_dark { 0.20 } else { 0.12 });
             let badge_fg = ensure_contrast_over(skin.text_secondary, badge_bg, 4.5);
-            ("已中断", skin.text_muted, badge_bg, badge_fg)
+            (l_loc(loc, "已中断", "Stopped"), skin.text_muted, badge_bg, badge_fg)
         }
         SessionPhase::Uncertain => {
             let badge_bg = mix_rgb(row_bg, skin.text_muted, if skin.is_dark { 0.20 } else { 0.12 });
             let badge_fg = ensure_contrast_over(skin.text_secondary, badge_bg, 4.5);
-            ("待确认", skin.text_muted, badge_bg, badge_fg)
+            (l_loc(loc, "待确认", "Pending"), skin.text_muted, badge_bg, badge_fg)
         }
     }
 }
@@ -525,6 +554,7 @@ impl PawPanelState {
         close_now: &mut bool,
         out: &mut PawFrameOutput,
     ) {
+        let loc = active_locale(ui.ctx());
         let s = active_drawer_scale(ui.ctx());
         let skin = active_desktop_skin(ui.ctx());
         let active = super::ai_sessions_is_active(body.settings);
@@ -536,9 +566,13 @@ impl PawPanelState {
                 ui,
                 &skin,
                 s,
-                "AI 会话追踪尚未开启",
-                "开启后自动追踪本机 Codex / Antigravity / Claude Code / WorkBuddy / Kiro / Cursor 等会话进度与完成提醒",
-                ("去开启", EmptyAction::OpenSettings),
+                l_loc(loc, "AI 会话追踪尚未开启", "AI session tracking off"),
+                l_loc(
+                    loc,
+                    "开启后自动追踪本机 Codex / Antigravity / Claude Code / WorkBuddy / Kiro / Cursor 等会话进度与完成提醒",
+                    "Track local Codex, Antigravity, Claude Code, Cursor & more",
+                ),
+                (l_loc(loc, "去开启", "Enable"), EmptyAction::OpenSettings),
                 None,
                 close_now,
                 out,
@@ -552,10 +586,14 @@ impl PawPanelState {
                 ui,
                 &skin,
                 s,
-                "未检测到本机 AI 会话目录",
-                "启动 Codex / Antigravity / Claude Code / WorkBuddy / Kiro / Cursor 等工具后将自动追踪活跃任务",
-                ("刷新", EmptyAction::Refresh),
-                Some(("去设置", EmptyAction::OpenSettings)),
+                l_loc(loc, "未检测到本机 AI 会话目录", "No local AI sessions found"),
+                l_loc(
+                    loc,
+                    "启动 Codex / Antigravity / Claude Code / WorkBuddy / Kiro / Cursor 等工具后将自动追踪活跃任务",
+                    "Start Codex, Antigravity, Claude Code, or Cursor to track",
+                ),
+                (l_loc(loc, "刷新", "Refresh"), EmptyAction::Refresh),
+                Some((l_loc(loc, "去设置", "Settings"), EmptyAction::OpenSettings)),
                 close_now,
                 out,
             );
@@ -564,18 +602,25 @@ impl PawPanelState {
 
         if snap.sessions.is_empty() {
             if snap.unknown_origin_count > 0 {
-                let sub = format!(
-                    "已略过 {} 个非桌面来源，可在设置中开启显示",
-                    snap.unknown_origin_count
-                );
+                let sub = if loc.is_english() {
+                    format!(
+                        "Skipped {} non-desktop items (toggle in Settings)",
+                        snap.unknown_origin_count
+                    )
+                } else {
+                    format!(
+                        "已略过 {} 个非桌面来源，可在设置中开启显示",
+                        snap.unknown_origin_count
+                    )
+                };
                 self.render_ai_sessions_empty_card(
                     ui,
                     &skin,
                     s,
-                    "暂未识别到桌面端会话",
+                    l_loc(loc, "暂未识别到桌面端会话", "No desktop sessions yet"),
                     &sub,
-                    ("刷新", EmptyAction::Refresh),
-                    Some(("去设置", EmptyAction::OpenSettings)),
+                    (l_loc(loc, "刷新", "Refresh"), EmptyAction::Refresh),
+                    Some((l_loc(loc, "去设置", "Settings"), EmptyAction::OpenSettings)),
                     close_now,
                     out,
                 );
@@ -584,9 +629,13 @@ impl PawPanelState {
                     ui,
                     &skin,
                     s,
-                    "暂无活跃 AI 会话",
-                    "在 Codex / Antigravity / Claude Code / WorkBuddy / Kiro / Cursor 等发起任务后，这里会实时同步并支持一键回到现场",
-                    ("刷新", EmptyAction::Refresh),
+                    l_loc(loc, "暂无活跃 AI 会话", "No active AI sessions"),
+                    l_loc(
+                        loc,
+                        "在 Codex / Antigravity / Claude Code / WorkBuddy / Kiro / Cursor 等发起任务后，这里会实时同步并支持一键回到现场",
+                        "Start a task in Codex, Antigravity, Claude Code, or Cursor",
+                    ),
+                    (l_loc(loc, "刷新", "Refresh"), EmptyAction::Refresh),
                     None,
                     close_now,
                     out,
@@ -641,25 +690,33 @@ impl PawPanelState {
                     let mut parts: Vec<(String, Color32)> = Vec::with_capacity(3);
                     if grp.blocked_count > 0 {
                         parts.push((
-                            format!("待操作 {}", grp.blocked_count),
+                            format!("{} {}", l_loc(loc, "待操作", "Action"), grp.blocked_count),
                             ensure_contrast_over(skin.coral, surface_rgb, 4.5),
                         ));
                     }
                     if grp.running_count > 0 {
                         parts.push((
-                            format!("进行中 {}", grp.running_count),
+                            format!("{} {}", l_loc(loc, "进行中", "Running"), grp.running_count),
                             ensure_contrast_over(skin.sage, surface_rgb, 4.5),
                         ));
                     }
                     if grp.completed_recent_count > 0 {
                         parts.push((
-                            format!("最近完成 {}", grp.completed_recent_count),
+                            format!(
+                                "{} {}",
+                                l_loc(loc, "最近完成", "Done"),
+                                grp.completed_recent_count
+                            ),
                             ensure_contrast_over(skin.text_secondary, surface_rgb, 4.5),
                         ));
                     }
                     if parts.is_empty() {
                         parts.push((
-                            format!("共 {} 个会话", grp.sessions.len()),
+                            if loc.is_english() {
+                                format!("{} sessions", grp.sessions.len())
+                            } else {
+                                format!("共 {} 个会话", grp.sessions.len())
+                            },
                             ensure_contrast_over(skin.text_secondary, surface_rgb, 4.5),
                         ));
                     }
@@ -675,7 +732,7 @@ impl PawPanelState {
                     let sep_col = ensure_contrast_over(skin.text_muted, surface_rgb, 3.2);
 
                     job.append(
-                        grp.provider.label(),
+                        provider_display_label(grp.provider, loc),
                         0.0,
                         TextFormat::simple(brand_font, brand_col),
                     );
@@ -721,7 +778,7 @@ impl PawPanelState {
                     let stroke_w = (1.0 * s).max(1.0);
 
                     let all_sel = effective_filter.is_none();
-                    let all_lbl = format!("全部 {}", snap.sessions.len());
+                    let all_lbl = format!("{} {}", l_loc(loc, "全部", "All"), snap.sessions.len());
                     let g_all_probe = ui.painter().layout_no_wrap(
                         all_lbl.clone(),
                         tfont_w(
@@ -761,7 +818,7 @@ impl PawPanelState {
                             },
                             s,
                         );
-                        let short_name = provider_short_label(grp.provider);
+                        let short_name = provider_short_label(grp.provider, loc);
                         let count_txt = grp.sessions.len().to_string();
                         let gn = ui
                             .painter()
@@ -876,7 +933,11 @@ impl PawPanelState {
                         let (prect, presp) =
                             ui.allocate_exact_size(Vec2::new(pw, pill_h), Sense::click());
                         let presp = presp.on_hover_cursor(CursorIcon::PointingHand);
-                        let a11y_lbl = format!("{} {}", sp.provider.label(), sp.count_txt);
+                        let a11y_lbl = format!(
+                            "{} {}",
+                            provider_display_label(sp.provider, loc),
+                            sp.count_txt
+                        );
                         presp.widget_info(|| {
                             egui::WidgetInfo::selected(
                                 egui::WidgetType::SelectableLabel,
@@ -986,7 +1047,8 @@ impl PawPanelState {
                 }
             },
             |ui| {
-                if sessions_borderless_action(ui, "刷新", &skin, s).clicked() {
+                if sessions_borderless_action(ui, l_loc(loc, "刷新", "Refresh"), &skin, s).clicked()
+                {
                     out.commands.push(StageCommand::RefreshAiSessions);
                 }
             },
@@ -1222,7 +1284,7 @@ fn dispatch_empty_action(action: EmptyAction, close_now: &mut bool, out: &mut Pa
     match action {
         EmptyAction::OpenSettings => {
             out.commands
-                .push(StageCommand::OpenSettingsSection(SettingsSection::AiQuota));
+                .push(StageCommand::OpenSettingsSection(SettingsSection::AiSessions));
             *close_now = true;
         }
         EmptyAction::Refresh => {
@@ -1238,14 +1300,16 @@ fn render_provider_section_header(
     skin: &DesktopSkinPalette,
     s: f32,
 ) -> egui::Response {
+    let loc = active_locale(ui.ctx());
     let hdr_h = 13.5 * s;
     let (hdr_rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, hdr_h), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let provider_lbl = provider_display_label(grp.provider, loc);
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
             ui.is_enabled(),
-            grp.provider.label(),
+            provider_lbl,
         )
     });
     if ui.is_rect_visible(hdr_rect) {
@@ -1274,7 +1338,7 @@ fn render_provider_section_header(
 
         let name_x = emblem_c.x + emblem_sz * 0.5 + 4.0 * s;
         let g_name = ui.painter().layout_no_wrap(
-            grp.provider.label().to_owned(),
+            provider_lbl.to_owned(),
             tfont_w(Surface::Panel, TypeRole::Caption, Weight::Medium, s),
             brand_fg,
         );
@@ -1288,12 +1352,12 @@ fn render_provider_section_header(
 
         let (status_txt, status_col) = if grp.blocked_count > 0 {
             (
-                format!(" · 待操作 {}", grp.blocked_count),
+                format!(" · {} {}", l_loc(loc, "待操作", "Action"), grp.blocked_count),
                 ensure_contrast_over(skin.coral, bg_for_contrast, 4.5),
             )
         } else if grp.running_count > 0 {
             (
-                format!(" · 进行中 {}", grp.running_count),
+                format!(" · {} {}", l_loc(loc, "进行中", "Running"), grp.running_count),
                 ensure_contrast_over(skin.sage, bg_for_contrast, 4.5),
             )
         } else {
@@ -1345,6 +1409,7 @@ fn render_session_row(
     s: f32,
     out: &mut PawFrameOutput,
 ) {
+    let loc = active_locale(ui.ctx());
     let row_h = if jump_err.is_some() { 44.0 * s } else { 26.0 * s };
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
 
@@ -1373,13 +1438,13 @@ fn render_session_row(
 
     let line_cy = row_rect.top() + 13.0 * s;
     let mut right_cursor = row_rect.right() - 5.0 * s;
-    let (badge_label, dot_col, badge_bg, badge_fg) = phase_visual_style(session, row_bg, skin);
+    let (badge_label, dot_col, badge_bg, badge_fg) = phase_visual_style(session, row_bg, skin, loc);
 
     // 1. 右侧「回到会话」按钮（支持深度链接或智能窗口聚焦时渲染，同时整行主区域支持点击回到对应窗口）
     let can_focus_or_jump = session.can_jump || session.key.provider.supports_window_focus();
     let mut row_click_right = row_rect.right() - 5.0 * s;
     if can_focus_or_jump {
-        let btn_lbl = "回到会话";
+        let btn_lbl = l_loc(loc, "回到会话", "Open");
         let solid_accent = match session.phase {
             SessionPhase::Blocked => Some(skin.coral),
             SessionPhase::Running if !session.is_stale_running => Some(skin.sage),
@@ -1494,10 +1559,10 @@ fn render_session_row(
     } else if !session.project_name.trim().is_empty() {
         session.project_name.trim()
     } else {
-        session.key.provider.label()
+        provider_display_label(session.key.provider, loc)
     };
 
-    let age = format_relative_age(session.updated_at_ts, now_ts);
+    let age = format_relative_age_loc(session.updated_at_ts, now_ts, loc);
     let project = session.project_name.trim();
     let meta_str = if session.phase == SessionPhase::Blocked {
         if let Some(reason) = session
@@ -1576,8 +1641,9 @@ fn render_session_row(
         let mut err_right = row_rect.right() - 5.0 * s;
         let chip_h = 15.5 * s;
 
+        let copy_id_lbl = l_loc(loc, "复制 ID", "Copy ID");
         let copy_g = ui.painter().layout_no_wrap(
-            "复制 ID".to_owned(),
+            copy_id_lbl.to_owned(),
             tfont(Surface::Panel, TypeRole::Caption, s),
             skin.text_primary,
         );
@@ -1587,14 +1653,15 @@ fn render_session_row(
             Vec2::new(copy_w, chip_h),
         );
         let copy_id = ui.id().with(("ai_sess_copy_id", idx, session.key.thread_id.as_str()));
-        if paint_inline_row_button(ui, copy_rect, copy_id, "复制 ID", None, skin, s).clicked() {
+        if paint_inline_row_button(ui, copy_rect, copy_id, copy_id_lbl, None, skin, s).clicked() {
             out.commands
                 .push(StageCommand::CopyAiSessionId(session.key.thread_id.clone()));
         }
         err_right = copy_rect.left() - 4.0 * s;
 
+        let retry_lbl = l_loc(loc, "重试", "Retry");
         let retry_g = ui.painter().layout_no_wrap(
-            "重试".to_owned(),
+            retry_lbl.to_owned(),
             tfont(Surface::Panel, TypeRole::Caption, s),
             skin.text_primary,
         );
@@ -1604,7 +1671,7 @@ fn render_session_row(
             Vec2::new(retry_w, chip_h),
         );
         let retry_id = ui.id().with(("ai_sess_retry", idx, session.key.thread_id.as_str()));
-        if paint_inline_row_button(ui, retry_rect, retry_id, "重试", None, skin, s).clicked() {
+        if paint_inline_row_button(ui, retry_rect, retry_id, retry_lbl, None, skin, s).clicked() {
             out.commands.push(StageCommand::OpenAiSession {
                 provider: session.key.provider.id_str().to_owned(),
                 thread_id: session.key.thread_id.clone(),
@@ -1754,6 +1821,7 @@ mod tests {
             last_scan_ts: Some(ts),
             last_error: None,
             generation: 1,
+            ..Default::default()
         });
 
         let mut settings = Settings::default();
@@ -1869,6 +1937,7 @@ mod tests {
             last_scan_ts: Some(ts),
             last_error: None,
             generation: 2,
+            ..Default::default()
         });
 
         let mut settings = Settings::default();
@@ -2064,6 +2133,7 @@ mod tests {
             last_scan_ts: Some(ts),
             last_error: None,
             generation: 3,
+            ..Default::default()
         });
 
         // 1. 验证按平台过滤打开仅确认该平台的已完成会话，保留其他平台未读完成角标

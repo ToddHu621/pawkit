@@ -336,17 +336,21 @@ impl PawMusicBarMode {
     }
 }
 
-/// 百宝袋「小工具箱」专属分页配置（含最近打开的子工具与 Bolume 风格音量混音规则）。
+/// 百宝袋「小工具箱」专属分页配置（含最近打开的子工具、Bolume 风格音量混音规则与区域截图偏好）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolboxConfig {
     pub last_tool: crate::assist::toolbox_data::ToolboxTool,
     pub volume: crate::assist::audio_mixer::VolumeMixerConfig,
+    pub screenshot: crate::assist::screenshot::ScreenshotConfig,
+    pub window_pin: crate::assist::window_pin::WindowPinConfig,
 }
 
 impl ToolboxConfig {
     pub fn sanitize(&mut self) {
         self.volume.sanitize();
+        self.screenshot.sanitize();
+        self.window_pin.sanitize();
     }
 }
 
@@ -368,6 +372,7 @@ pub enum PawTab {
     Care,
     Wireless,
     Stock,
+    Perf,
     Toolbox,
 }
 
@@ -401,6 +406,9 @@ impl<'de> Deserialize<'de> for PawTab {
                     "stock" | "stock_watch" | "stock-watch" | "stocks" | "quote" | "行情" | "今日行情" | "股市行情" | "自选行情" => {
                         PawTab::Stock
                     }
+                    "perf" | "perf_monitor" | "perf-monitor" | "performance" | "性能" | "系统性能" => {
+                        PawTab::Perf
+                    }
                     "toolbox" | "tools" | "tool_box" | "tool-box" | "utility" | "小工具" | "工具" | "工具箱" | "百宝袋" => {
                         PawTab::Toolbox
                     }
@@ -416,7 +424,7 @@ impl<'de> Deserialize<'de> for PawTab {
 }
 
 impl PawTab {
-    pub const ALL: [PawTab; 15] = [
+    pub const ALL: [PawTab; 16] = [
         PawTab::Music,
         PawTab::Todo,
         PawTab::Water,
@@ -431,10 +439,11 @@ impl PawTab {
         PawTab::Care,
         PawTab::Wireless,
         PawTab::Stock,
+        PawTab::Perf,
         PawTab::Toolbox,
     ];
 
-    pub const CORE_PRESET: [PawTab; 10] = [
+    pub const CORE_PRESET: [PawTab; 11] = [
         PawTab::Music,
         PawTab::Todo,
         PawTab::Water,
@@ -444,6 +453,7 @@ impl PawTab {
         PawTab::Shelf,
         PawTab::Clipboard,
         PawTab::Wireless,
+        PawTab::Perf,
         PawTab::Toolbox,
     ];
 
@@ -463,7 +473,30 @@ impl PawTab {
             PawTab::Care => "养宠",
             PawTab::Wireless => "无线设备",
             PawTab::Stock => "今日行情",
+            PawTab::Perf => "性能",
             PawTab::Toolbox => "小工具",
+        }
+    }
+
+    pub fn label_for(self, locale: crate::ui::i18n::AppLocale) -> &'static str {
+        use crate::ui::i18n::{tr, TextKey};
+        match self {
+            PawTab::Music => tr(locale, TextKey::TabMusic),
+            PawTab::Todo => tr(locale, TextKey::TabTodo),
+            PawTab::Water => tr(locale, TextKey::TabWater),
+            PawTab::Focus => tr(locale, TextKey::TabFocus),
+            PawTab::Sedentary => tr(locale, TextKey::TabSedentary),
+            PawTab::Weather => tr(locale, TextKey::TabWeather),
+            PawTab::Calendar => tr(locale, TextKey::TabCalendar),
+            PawTab::Shelf => tr(locale, TextKey::TabShelf),
+            PawTab::Clipboard => tr(locale, TextKey::TabClipboard),
+            PawTab::Mail => tr(locale, TextKey::TabMail),
+            PawTab::AiQuota => tr(locale, TextKey::TabAiQuota),
+            PawTab::Care => tr(locale, TextKey::TabCare),
+            PawTab::Wireless => tr(locale, TextKey::TabWireless),
+            PawTab::Stock => tr(locale, TextKey::TabStock),
+            PawTab::Perf => tr(locale, TextKey::TabPerf),
+            PawTab::Toolbox => tr(locale, TextKey::TabToolbox),
         }
     }
 
@@ -511,10 +544,11 @@ pub enum CapsuleWidget {
     Music,
     Focus,
     Stock,
+    Perf,
 }
 
 impl CapsuleWidget {
-    pub const DEFAULT_ORDER: [Self; 8] = [
+    pub const DEFAULT_ORDER: [Self; 9] = [
         Self::Battery,
         Self::Clock,
         Self::Weather,
@@ -523,6 +557,7 @@ impl CapsuleWidget {
         Self::Music,
         Self::Focus,
         Self::Stock,
+        Self::Perf,
     ];
 
     pub fn label(self) -> &'static str {
@@ -535,6 +570,36 @@ impl CapsuleWidget {
             Self::Music => "音乐状态",
             Self::Focus => "专注",
             Self::Stock => "今日行情",
+            Self::Perf => "系统性能",
+        }
+    }
+}
+
+/// CPU 多核负载图展示模式（Auto 在逻辑核 > 36 时自动切换为紧凑热力点阵）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PerfCoreDisplayMode {
+    #[default]
+    Auto,
+    Bars,
+    Matrix,
+}
+
+impl PerfCoreDisplayMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Bars, Self::Matrix];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动 (>36核矩阵)",
+            Self::Bars => "柱状图",
+            Self::Matrix => "热力矩阵",
+        }
+    }
+
+    pub fn use_matrix(self, core_count: usize) -> bool {
+        match self {
+            Self::Auto => core_count > 36,
+            Self::Bars => false,
+            Self::Matrix => true,
         }
     }
 }

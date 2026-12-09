@@ -1,6 +1,7 @@
 //! 百宝袋待处理事件摘要、提醒生命周期同步与提醒页/收起态提醒浮卡渲染。
 
 use super::*;
+use crate::ui::i18n::{l, l_loc, AppLocale};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PawBagAction {
@@ -21,6 +22,7 @@ pub enum PawBagAction {
         provider: String,
         thread_id: String,
     },
+    ContextAction(crate::shell::context_actions::ContextAction),
     DismissOnly,
 }
 
@@ -58,18 +60,40 @@ impl PawBagSummary {
     }
 }
 
-fn messenger_short_title(client: MessengerClient) -> &'static str {
+fn messenger_short_title(client: MessengerClient, loc: AppLocale) -> &'static str {
     match client {
-        MessengerClient::WeChat => "微信新消息",
-        MessengerClient::Qq => "QQ 新消息",
-        MessengerClient::WeCom => "企业微信消息",
-        MessengerClient::Feishu => "飞书新消息",
-        MessengerClient::DingTalk => "钉钉新消息",
+        MessengerClient::WeChat => l_loc(loc, "微信新消息", "WeChat message"),
+        MessengerClient::Qq => l_loc(loc, "QQ 新消息", "QQ message"),
+        MessengerClient::WeCom => l_loc(loc, "企业微信消息", "WeCom message"),
+        MessengerClient::Feishu => l_loc(loc, "飞书新消息", "Feishu message"),
+        MessengerClient::DingTalk => l_loc(loc, "钉钉新消息", "DingTalk message"),
+    }
+}
+
+fn messenger_client_name(client: MessengerClient, loc: AppLocale) -> &'static str {
+    if !loc.is_english() {
+        return client.name();
+    }
+    match client {
+        MessengerClient::WeChat => "WeChat",
+        MessengerClient::Qq => "QQ",
+        MessengerClient::WeCom => "WeCom",
+        MessengerClient::Feishu => "Feishu",
+        MessengerClient::DingTalk => "DingTalk",
     }
 }
 
 impl PawBagPendingItem {
     pub(super) fn system_status_duration(&self) -> Option<f32> {
+        if let PawBagAction::ContextAction(ref act) = self.action {
+            return Some(match act {
+                crate::shell::context_actions::ContextAction::CopyText(_) => 9.0,
+                _ => 7.5,
+            });
+        }
+        if self.key.starts_with("ctx:") {
+            return Some(3.2);
+        }
         match self.icon {
             PawBagIcon::ImeSwitch => Some(1.8),
             PawBagIcon::Microphone | PawBagIcon::Camera => Some(2.8),
@@ -181,6 +205,11 @@ fn parse_first_uint(text: &str) -> Option<u32> {
 
 impl CompactHudVisual {
     pub fn from_notice(notice: &PawBagPendingItem) -> Option<Self> {
+        Self::from_notice_for(notice, AppLocale::ZhCn)
+    }
+
+    #[allow(dead_code)]
+    pub fn from_notice_for(notice: &PawBagPendingItem, loc: AppLocale) -> Option<Self> {
         let eligible_icon = notice.system_status_duration().is_some()
             || notice.icon == PawBagIcon::Battery;
         if !eligible_icon
@@ -194,7 +223,7 @@ impl CompactHudVisual {
         let summary = notice.summary.trim();
         match notice.icon {
             PawBagIcon::Volume => {
-                let muted = title.contains("静音");
+                let muted = title.contains("静音") || title.contains("Muted");
                 let percent =
                     parse_percent_in_str(summary).or_else(|| parse_percent_in_str(title));
                 if muted || percent.is_some() {
@@ -209,18 +238,18 @@ impl CompactHudVisual {
                     let label = if !summary.is_empty() && summary != title {
                         summary.to_owned()
                     } else {
-                        "音频输出".to_owned()
+                        l_loc(loc, "音频输出", "Audio Out").to_owned()
                     };
                     Some(Self::StatusPill {
                         icon: PawBagIcon::Volume,
                         title: label,
-                        pill: "已切换".to_owned(),
+                        pill: l_loc(loc, "已切换", "Switched").to_owned(),
                         tone: CompactHudTone::Accent,
                     })
                 }
             }
             PawBagIcon::Bluetooth => {
-                let connected = !title.contains("断开");
+                let connected = !title.contains("断开") && !title.contains("Disconnected");
                 let (raw_name, parsed_bat) = if let Some((left, right)) = summary.rsplit_once(" · ")
                 {
                     if let Some(pct) = parse_percent_in_str(right) {
@@ -232,7 +261,12 @@ impl CompactHudVisual {
                     (summary, parse_percent_in_str(summary))
                 };
                 let device_name = if raw_name.is_empty() {
-                    if connected { "蓝牙设备" } else { "蓝牙" }.to_owned()
+                    if connected {
+                        l_loc(loc, "蓝牙设备", "Bluetooth")
+                    } else {
+                        l_loc(loc, "蓝牙", "Bluetooth")
+                    }
+                    .to_owned()
                 } else {
                     raw_name.to_owned()
                 };
@@ -245,11 +279,15 @@ impl CompactHudVisual {
             PawBagIcon::Power | PawBagIcon::Battery => {
                 let percent =
                     parse_percent_in_str(summary).or_else(|| parse_percent_in_str(title));
-                let full = title.contains("已充满");
-                let charging =
-                    full || title.contains("电源已连接") || summary.contains("充电");
+                let full = title.contains("已充满") || title.contains("Fully Charged");
+                let charging = full
+                    || title.contains("电源已连接")
+                    || title.contains("Power Connected")
+                    || summary.contains("充电")
+                    || summary.contains("Charging");
                 let low = title.contains("偏低")
                     || title.contains("仅剩")
+                    || title.contains("Low")
                     || summary.contains("低电量")
                     || (!charging && percent.is_some_and(|p| p <= 20));
                 let label = if notice.icon == PawBagIcon::Battery {
@@ -265,13 +303,13 @@ impl CompactHudVisual {
                         title.to_owned()
                     }
                 } else if title.contains("电源已连接") {
-                    "电源已连接".to_owned()
+                    l_loc(loc, "电源已连接", "Power Connected").to_owned()
                 } else if title.contains("电池供电") {
-                    "电池供电".to_owned()
+                    l_loc(loc, "电池供电", "On Battery").to_owned()
                 } else if full {
-                    "电量已充满".to_owned()
+                    l_loc(loc, "电量已充满", "Fully Charged").to_owned()
                 } else if title.contains("偏低") {
-                    "电量偏低".to_owned()
+                    l_loc(loc, "电量偏低", "Low Battery").to_owned()
                 } else {
                     title.to_owned()
                 };
@@ -283,12 +321,27 @@ impl CompactHudVisual {
                 })
             }
             PawBagIcon::CapsLock => {
-                let is_num = title.contains("数字") || summary.contains("NumLock");
-                let on = summary.contains("开启") || title.contains("开启");
+                let is_num = title.contains("数字")
+                    || title.contains("Num")
+                    || summary.contains("NumLock");
+                let on = summary.contains("开启")
+                    || title.contains("开启")
+                    || summary.contains("On")
+                    || title.contains("On");
                 Some(Self::StatusPill {
                     icon: PawBagIcon::CapsLock,
-                    title: if is_num { "数字锁定" } else { "大写锁定" }.to_owned(),
-                    pill: if on { "已开启" } else { "已关闭" }.to_owned(),
+                    title: if is_num {
+                        l_loc(loc, "数字锁定", "Num Lock")
+                    } else {
+                        l_loc(loc, "大写锁定", "Caps Lock")
+                    }
+                    .to_owned(),
+                    pill: if on {
+                        l_loc(loc, "已开启", "On")
+                    } else {
+                        l_loc(loc, "已关闭", "Off")
+                    }
+                    .to_owned(),
                     tone: if on {
                         CompactHudTone::Positive
                     } else {
@@ -298,13 +351,13 @@ impl CompactHudVisual {
             }
             PawBagIcon::ImeSwitch => {
                 let (pill, tone) = if title.contains("中文") || title.starts_with('中') {
-                    ("中文".to_owned(), CompactHudTone::Accent)
+                    (l_loc(loc, "中文", "ZH").to_owned(), CompactHudTone::Accent)
                 } else if title.contains("英文") || title.starts_with('英') {
-                    ("英文".to_owned(), CompactHudTone::Muted)
+                    (l_loc(loc, "英文", "EN").to_owned(), CompactHudTone::Muted)
                 } else {
                     (
                         if title.is_empty() {
-                            "已切换".to_owned()
+                            l_loc(loc, "已切换", "Switched").to_owned()
                         } else {
                             title.to_owned()
                         },
@@ -313,33 +366,45 @@ impl CompactHudVisual {
                 };
                 Some(Self::StatusPill {
                     icon: PawBagIcon::ImeSwitch,
-                    title: "输入法".to_owned(),
+                    title: l_loc(loc, "输入法", "IME").to_owned(),
                     pill,
                     tone,
                 })
             }
             PawBagIcon::Network => {
-                let (label, pill, tone) = if title.contains("断开") {
-                    ("网络".to_owned(), "已断开".to_owned(), CompactHudTone::Alert)
-                } else if title.contains("受限") {
+                let (label, pill, tone) = if title.contains("断开") || title.contains("Offline") {
+                    (
+                        l_loc(loc, "网络", "Network").to_owned(),
+                        l_loc(loc, "已断开", "Offline").to_owned(),
+                        CompactHudTone::Alert,
+                    )
+                } else if title.contains("受限") || title.contains("Limited") {
                     let net_kind = if summary.contains("Wi-Fi") {
                         "Wi-Fi"
-                    } else if summary.contains("有线") {
-                        "以太网"
+                    } else if summary.contains("有线") || summary.contains("Ethernet") {
+                        l_loc(loc, "以太网", "Ethernet")
                     } else {
-                        "网络"
+                        l_loc(loc, "网络", "Network")
                     };
                     (
                         net_kind.to_owned(),
-                        "受限".to_owned(),
+                        l_loc(loc, "受限", "Limited").to_owned(),
                         CompactHudTone::Warning,
                     )
                 } else {
-                    let cleaned = summary.strip_suffix("已连接").map(str::trim).unwrap_or(summary);
-                    let label = if cleaned.is_empty() { "网络" } else { cleaned };
+                    let cleaned = summary
+                        .strip_suffix("已连接")
+                        .or_else(|| summary.strip_suffix("Connected"))
+                        .map(str::trim)
+                        .unwrap_or(summary);
+                    let label = if cleaned.is_empty() {
+                        l_loc(loc, "网络", "Network")
+                    } else {
+                        cleaned
+                    };
                     (
                         label.to_owned(),
-                        "已连接".to_owned(),
+                        l_loc(loc, "已连接", "Online").to_owned(),
                         CompactHudTone::Positive,
                     )
                 };
@@ -355,15 +420,16 @@ impl CompactHudVisual {
                     .strip_suffix("正在使用麦克风")
                     .map(str::trim)
                     .unwrap_or("");
+                let mic_lbl = l_loc(loc, "麦克风", "Mic");
                 let label = if apps.is_empty() {
-                    "麦克风".to_owned()
+                    mic_lbl.to_owned()
                 } else {
-                    format!("麦克风 · {apps}")
+                    format!("{mic_lbl} · {apps}")
                 };
                 Some(Self::StatusPill {
                     icon: PawBagIcon::Microphone,
                     title: label,
-                    pill: "使用中".to_owned(),
+                    pill: l_loc(loc, "使用中", "In Use").to_owned(),
                     tone: CompactHudTone::Warning,
                 })
             }
@@ -372,28 +438,35 @@ impl CompactHudVisual {
                     .strip_suffix("正在使用摄像头")
                     .map(str::trim)
                     .unwrap_or("");
+                let cam_lbl = l_loc(loc, "摄像头", "Camera");
                 let label = if apps.is_empty() {
-                    "摄像头".to_owned()
+                    cam_lbl.to_owned()
                 } else {
-                    format!("摄像头 · {apps}")
+                    format!("{cam_lbl} · {apps}")
                 };
                 Some(Self::StatusPill {
                     icon: PawBagIcon::Camera,
                     title: label,
-                    pill: "使用中".to_owned(),
+                    pill: l_loc(loc, "使用中", "In Use").to_owned(),
                     tone: CompactHudTone::Positive,
                 })
             }
             PawBagIcon::Display => {
-                let disconnected = title.contains("断开");
+                let disconnected = title.contains("断开") || title.contains("Unplugged");
                 let pill = match parse_first_uint(summary) {
-                    Some(n) => format!("共 {n} 屏"),
-                    None if disconnected => "已断开".to_owned(),
-                    None => "已连接".to_owned(),
+                    Some(n) => {
+                        if loc.is_english() {
+                            format!("{n} displays")
+                        } else {
+                            format!("共 {n} 屏")
+                        }
+                    }
+                    None if disconnected => l_loc(loc, "已断开", "Unplugged").to_owned(),
+                    None => l_loc(loc, "已连接", "Connected").to_owned(),
                 };
                 Some(Self::StatusPill {
                     icon: PawBagIcon::Display,
-                    title: "外接显示器".to_owned(),
+                    title: l_loc(loc, "外接显示器", "Display").to_owned(),
                     pill,
                     tone: if disconnected {
                         CompactHudTone::Muted
@@ -408,14 +481,14 @@ impl CompactHudVisual {
                     .map(str::trim)
                     .unwrap_or("");
                 let label = if drive.is_empty() {
-                    "外部存储".to_owned()
+                    l_loc(loc, "外部存储", "USB Drive").to_owned()
                 } else {
-                    format!("外部存储 {drive}")
+                    format!("{} {drive}", l_loc(loc, "外部存储", "USB"))
                 };
                 Some(Self::StatusPill {
                     icon: PawBagIcon::Usb,
                     title: label,
-                    pill: "已移除".to_owned(),
+                    pill: l_loc(loc, "已移除", "Ejected").to_owned(),
                     tone: CompactHudTone::Muted,
                 })
             }
@@ -497,12 +570,23 @@ pub(crate) fn resolve_pending_reminder_summary(
     is_top_fixed: bool,
     for_bag: bool,
 ) -> PawBagSummary {
+    let loc = settings.locale;
     let default_tip = if panel_open {
-        "收起小兜面板 (Esc)".to_string()
+        l_loc(loc, "收起小兜面板 (Esc)", "Hide Paw Panel (Esc)").to_string()
     } else if is_top_fixed {
-        "单击展开面板 · 沿顶边拖动或向下拉出 · 右键菜单".to_string()
+        l_loc(
+            loc,
+            "单击展开面板 · 沿顶边拖动或向下拉出 · 右键菜单",
+            "Click to open · Drag along top or pull down · Right-click menu",
+        )
+        .to_string()
     } else {
-        "单击展开 · 拖动自由放/拖到顶部固定 · 按住或右键拖拉弹弓发射".to_string()
+        l_loc(
+            loc,
+            "单击展开 · 拖动自由放/拖到顶部固定 · 按住或右键拖拉弹弓发射",
+            "Click to open · Drag to move/dock · Hold or right-drag to sling",
+        )
+        .to_string()
     };
 
     if for_bag && !settings.paw_treasure_bag_events {
@@ -549,25 +633,36 @@ pub(crate) fn resolve_pending_reminder_summary(
         let icon: PawBagIcon = event.meeting_provider().into();
         let (title, summary) = match phase {
             CalendarEventPhase::Ongoing { elapsed_mins } => (
-                "日程进行中".to_string(),
-                format!("已开始 {elapsed_mins} 分钟 · 点击查看日程"),
+                l_loc(loc, "日程进行中", "Event Ongoing").to_string(),
+                if loc.is_english() {
+                    format!("Started {elapsed_mins}m ago · View")
+                } else {
+                    format!("已开始 {elapsed_mins} 分钟 · 点击查看日程")
+                },
             ),
             CalendarEventPhase::Upcoming { mins_left } => (
-                "近期日程提醒".to_string(),
-                format!("约 {mins_left} 分钟后开始"),
+                l_loc(loc, "近期日程提醒", "Upcoming Event").to_string(),
+                if loc.is_english() {
+                    format!("Starts in ~{mins_left}m")
+                } else {
+                    format!("约 {mins_left} 分钟后开始")
+                },
             ),
-            CalendarEventPhase::Expired => ("近期日程".to_string(), "日程已结束".to_string()),
+            CalendarEventPhase::Expired => (
+                l_loc(loc, "近期日程", "Event").to_string(),
+                l_loc(loc, "日程已结束", "Event ended").to_string(),
+            ),
         };
         items.push(PawBagPendingItem {
             key: format!("cal:{}|{}", event.uid, event.start_unix),
             icon,
             title: if icon == PawBagIcon::TencentMeeting {
-                "腾讯会议提醒".to_string()
+                l_loc(loc, "腾讯会议提醒", "Tencent Meeting").to_string()
             } else {
                 title
             },
             summary,
-            action_label: "查看".to_string(),
+            action_label: l_loc(loc, "查看", "View").to_string(),
             action: PawBagAction::OpenTab(PawTab::Calendar),
             reminder_id: None,
             can_snooze_bubble: false,
@@ -595,9 +690,13 @@ pub(crate) fn resolve_pending_reminder_summary(
             .or_else(|| same.iter().rev().find(|item| item.pid != 0))
             .copied()
             .unwrap_or(*u);
-        let title = messenger_short_title(client);
+        let title = messenger_short_title(client, loc);
         let summary = if count > 1 {
-            format!("{} · {count} 个窗口", client.name())
+            if loc.is_english() {
+                format!("{} · {count} windows", messenger_client_name(client, loc))
+            } else {
+                format!("{} · {count} 个窗口", client.name())
+            }
         } else {
             title.to_owned()
         };
@@ -606,7 +705,7 @@ pub(crate) fn resolve_pending_reminder_summary(
             icon: chosen.client.into(),
             title: title.to_string(),
             summary,
-            action_label: "查看".to_string(),
+            action_label: l_loc(loc, "查看", "View").to_string(),
             action: PawBagAction::OpenMessenger(Some(chosen)),
             reminder_id: None,
             can_snooze_bubble: false,
@@ -648,27 +747,36 @@ pub(crate) fn resolve_pending_reminder_summary(
             continue;
         };
         let raw = tr.summary.trim();
+        let due_fallback = l_loc(loc, "待办到期提醒", "Task due");
+        let title_fallback = l_loc(loc, "待办提醒", "Task Due");
         let (title, summary) = if let Some((t, rt)) = raw.rsplit_once(" · ") {
             let t = t.trim();
             let rt = rt.trim();
             if !t.is_empty() && !rt.is_empty() {
-                (t.to_string(), format!("定时 {rt} · 未完成"))
+                (
+                    t.to_string(),
+                    if loc.is_english() {
+                        format!("Due {rt} · Pending")
+                    } else {
+                        format!("定时 {rt} · 未完成")
+                    },
+                )
             } else if !raw.is_empty() {
-                (raw.to_string(), "待办到期提醒".to_string())
+                (raw.to_string(), due_fallback.to_string())
             } else {
-                ("待办提醒".to_string(), "待办到期提醒".to_string())
+                (title_fallback.to_string(), due_fallback.to_string())
             }
         } else if !raw.is_empty() {
-            (raw.to_string(), "待办到期提醒".to_string())
+            (raw.to_string(), due_fallback.to_string())
         } else {
-            ("待办提醒".to_string(), "待办到期提醒".to_string())
+            (title_fallback.to_string(), due_fallback.to_string())
         };
         items.push(PawBagPendingItem {
             key: format!("rem-{}", tr.id),
             icon: PawBagIcon::Todo,
             title,
             summary,
-            action_label: "已完成".into(),
+            action_label: l_loc(loc, "已完成", "Done").into(),
             action: PawBagAction::CompleteTodo(todo_id.to_string()),
             reminder_id: Some(tr.id.clone()),
             can_snooze_bubble: false,
@@ -680,9 +788,9 @@ pub(crate) fn resolve_pending_reminder_summary(
         items.push(PawBagPendingItem {
             key: format!("rem-{}", w.id),
             icon: PawBagIcon::Water,
-            title: "喝水时间到了".to_string(),
+            title: l_loc(loc, "喝水时间到了", "Time to hydrate").to_string(),
             summary: w.summary.clone(),
-            action_label: "喝一杯".to_string(),
+            action_label: l_loc(loc, "喝一杯", "Drink").to_string(),
             action: PawBagAction::DrinkWater,
             reminder_id: Some(w.id.clone()),
             can_snooze_bubble: false,
@@ -691,9 +799,9 @@ pub(crate) fn resolve_pending_reminder_summary(
         items.push(PawBagPendingItem {
             key: "rem-water-bubble".to_string(),
             icon: PawBagIcon::Water,
-            title: "喝水时间到了".to_string(),
-            summary: "喝口温水润润喉".to_string(),
-            action_label: "喝一杯".to_string(),
+            title: l_loc(loc, "喝水时间到了", "Time to hydrate").to_string(),
+            summary: l_loc(loc, "喝口温水润润喉", "Take a sip of water").to_string(),
+            action_label: l_loc(loc, "喝一杯", "Drink").to_string(),
             action: PawBagAction::DrinkWater,
             reminder_id: None,
             can_snooze_bubble: false,
@@ -704,9 +812,9 @@ pub(crate) fn resolve_pending_reminder_summary(
         items.push(PawBagPendingItem {
             key: format!("rem-{}", sr.id),
             icon: PawBagIcon::Sedentary,
-            title: "久坐伸展提醒".to_string(),
+            title: l_loc(loc, "久坐伸展提醒", "Time to stretch").to_string(),
             summary: sr.summary.clone(),
-            action_label: "起身了".to_string(),
+            action_label: l_loc(loc, "起身了", "Done").to_string(),
             action: PawBagAction::DoStretch,
             reminder_id: Some(sr.id.clone()),
             can_snooze_bubble: false,
@@ -715,9 +823,9 @@ pub(crate) fn resolve_pending_reminder_summary(
         items.push(PawBagPendingItem {
             key: "rem-sedentary-due".to_string(),
             icon: PawBagIcon::Sedentary,
-            title: "久坐伸展提醒".to_string(),
-            summary: "起身活动一下肩颈".to_string(),
-            action_label: "起身了".to_string(),
+            title: l_loc(loc, "久坐伸展提醒", "Time to stretch").to_string(),
+            summary: l_loc(loc, "起身活动一下肩颈", "Stand up & stretch").to_string(),
+            action_label: l_loc(loc, "起身了", "Done").to_string(),
             action: PawBagAction::DoStretch,
             reminder_id: None,
             can_snooze_bubble: false,
@@ -753,9 +861,14 @@ pub(crate) fn resolve_pending_reminder_summary(
         items.push(PawBagPendingItem {
             key: format!("otp-{}", otp.code),
             icon: PawBagIcon::Mail,
-            title: format!("验证码 {}", otp.code),
-            summary: "点击一键复制 · 60秒后防窥打码".to_string(),
-            action_label: "复制".to_string(),
+            title: format!("{} {}", l_loc(loc, "验证码", "Code"), otp.code),
+            summary: l_loc(
+                loc,
+                "点击一键复制 · 60秒后防窥打码",
+                "Click to copy · Masks in 60s",
+            )
+            .to_string(),
+            action_label: l_loc(loc, "复制", "Copy").to_string(),
             action: PawBagAction::CopyOtp(otp.code.clone()),
             reminder_id: None,
             can_snooze_bubble: false,
@@ -764,9 +877,9 @@ pub(crate) fn resolve_pending_reminder_summary(
         items.push(PawBagPendingItem {
             key: "otp-masked".to_string(),
             icon: PawBagIcon::Mail,
-            title: "邮箱新验证码".to_string(),
-            summary: "点击去邮箱页查看并复制".to_string(),
-            action_label: "去邮箱".to_string(),
+            title: l_loc(loc, "邮箱新验证码", "New mail code").to_string(),
+            summary: l_loc(loc, "点击去邮箱页查看并复制", "Open Mail to view & copy").to_string(),
+            action_label: l_loc(loc, "去邮箱", "Mail").to_string(),
             action: PawBagAction::OpenTab(PawTab::Mail),
             reminder_id: None,
             can_snooze_bubble: false,
@@ -777,9 +890,9 @@ pub(crate) fn resolve_pending_reminder_summary(
         items.push(PawBagPendingItem {
             key: format!("rem-{}", cr.id),
             icon: PawBagIcon::Care,
-            title: "养宠护理提醒".to_string(),
+            title: l_loc(loc, "养宠护理提醒", "Pet Care Due").to_string(),
             summary: cr.summary.clone(),
-            action_label: "去养宠".to_string(),
+            action_label: l_loc(loc, "去养宠", "Care").to_string(),
             action: PawBagAction::OpenTab(PawTab::Care),
             reminder_id: Some(cr.id.clone()),
             can_snooze_bubble: false,
@@ -788,9 +901,9 @@ pub(crate) fn resolve_pending_reminder_summary(
         items.push(PawBagPendingItem {
             key: "rem-care-food".to_string(),
             icon: PawBagIcon::Care,
-            title: "养宠待办提醒".to_string(),
-            summary: "余粮预警或护理待办到期".to_string(),
-            action_label: "去养宠".to_string(),
+            title: l_loc(loc, "养宠待办提醒", "Pet Care Due").to_string(),
+            summary: l_loc(loc, "余粮预警或护理待办到期", "Food low or care task due").to_string(),
+            action_label: l_loc(loc, "去养宠", "Care").to_string(),
             action: PawBagAction::OpenTab(PawTab::Care),
             reminder_id: None,
             can_snooze_bubble: false,
@@ -801,9 +914,15 @@ pub(crate) fn resolve_pending_reminder_summary(
         let icon = primary.icon;
         let has_more_dot = items.len() > 1;
         let hover_tooltip = if panel_open {
-            "收起小兜面板 (Esc)".to_string()
+            l_loc(loc, "收起小兜面板 (Esc)", "Hide Paw Panel (Esc)").to_string()
         } else if has_more_dot {
-            format!("{}（点击百宝袋查看 · 另有待处理提醒）", icon.safe_label())
+            if loc.is_english() {
+                format!("{} (Click Paw Bag · more pending)", icon.safe_label_for(loc))
+            } else {
+                format!("{}（点击百宝袋查看 · 另有待处理提醒）", icon.safe_label())
+            }
+        } else if loc.is_english() {
+            format!("{} (Click Paw Bag)", icon.safe_label_for(loc))
         } else {
             format!("{}（点击百宝袋查看）", icon.safe_label())
         };
@@ -854,10 +973,19 @@ impl PawPanelState {
             Some(NotifyCategory::OffWork) => Some(BubbleKind::OffWork),
             Some(NotifyCategory::Todo) => Some(BubbleKind::Todo),
             Some(NotifyCategory::AiSession) => Some(BubbleKind::AiSession),
+            Some(NotifyCategory::ContextSuggestion) => Some(BubbleKind::Companion),
             _ => b.pending_kind(),
         };
-        let is_plugin_action = matches!(b.action, Some(BubbleAction::PluginAction { .. }));
-        let Some(b_kind) = pending_kind.filter(|kind| *kind != BubbleKind::Companion || is_plugin_action) else {
+        let is_actionable_companion = matches!(
+            category,
+            Some(NotifyCategory::ContextSuggestion)
+        ) || matches!(
+            b.action,
+            Some(BubbleAction::PluginAction { .. } | BubbleAction::ContextAction(_))
+        );
+        let Some(b_kind) = pending_kind
+            .filter(|kind| *kind != BubbleKind::Companion || is_actionable_companion)
+        else {
             return;
         };
         let icon = match b_kind {
@@ -951,6 +1079,10 @@ impl PawPanelState {
             (lbl, Some(BubbleAction::OpenAiQuota)) => (
                 lbl.clone().unwrap_or_else(|| "查看 AI".to_string()),
                 PawBagAction::OpenTab(PawTab::AiQuota),
+            ),
+            (lbl, Some(BubbleAction::ContextAction(act))) => (
+                lbl.clone().unwrap_or_else(|| "执行".to_string()),
+                PawBagAction::ContextAction(act.clone()),
             ),
             _ => (String::new(), PawBagAction::DismissOnly),
         };
@@ -1127,7 +1259,12 @@ impl PawPanelState {
         bag.icon = bag.items.first().map_or(PawBagIcon::Paw, |item| item.icon);
         bag.has_more_dot = bag.items.len() > 1;
         if was_empty && !bag.items.is_empty() && !self.open {
-            bag.hover_tooltip = format!("{}（点击百宝袋查看）", bag.icon.safe_label());
+            let loc = settings.locale;
+            bag.hover_tooltip = if loc.is_english() {
+                format!("{} (Click Paw Bag)", bag.icon.safe_label_for(loc))
+            } else {
+                format!("{}（点击百宝袋查看）", bag.icon.safe_label())
+            };
         }
     }
 
@@ -1145,6 +1282,9 @@ impl PawPanelState {
         let open = !self.notice_popover_open || !same_item;
         self.notice_popover_open = open;
         self.notice_popover_item = if open { item.map(str::to_owned) } else { None };
+        if open {
+            self.ai_notices.popover = None;
+        }
     }
 
     pub(super) fn step_notice_lifecycle(
@@ -1367,6 +1507,12 @@ impl PawPanelState {
                     *close_now = true;
                 }
             }
+            PawBagAction::ContextAction(action) => {
+                out.commands.push(StageCommand::ExecuteContextAction(action));
+                if close_panel_on_external {
+                    *close_now = true;
+                }
+            }
             PawBagAction::MarkCareDone(id) => {
                 out.commands.push(StageCommand::MarkCareDone(id));
             }
@@ -1424,7 +1570,7 @@ impl PawPanelState {
         if bag.items.is_empty() {
             let skin = active_desktop_skin(ui.ctx());
             ui.add_space(5.0 * d_s);
-            let text = egui::RichText::new("没有待处理提醒")
+            let text = egui::RichText::new(l(ui.ctx(), "没有待处理提醒", "No pending alerts"))
                 .font(tfont(Surface::Panel, TypeRole::Callout, d_s))
                 .color(skin.text_secondary);
             ui.add(egui::Label::new(text).truncate());
@@ -1683,10 +1829,12 @@ mod tests {
         );
 
         // BesideCat / FreeStay 模式：routed popover 设置 "todo-due-t1" 后渲染不掉帧关闭
-        let mut panel = PawPanelState::default();
-        panel.reminders_managed = true;
-        panel.bag_is_presenting = true;
-        panel.reminder_dispatch_key = Some("todo-due-t1".into());
+        let mut panel = PawPanelState {
+            reminders_managed: true,
+            bag_is_presenting: true,
+            reminder_dispatch_key: Some("todo-due-t1".into()),
+            ..Default::default()
+        };
         let bubble = SpeechBubble {
             title: "到点待办 · 09:00".into(),
             body: "上班打卡".into(),

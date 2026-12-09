@@ -385,6 +385,22 @@ pub(crate) fn paint_tab_vector_icon(
                 }
             }
         }
+        PawTab::Perf => {
+            // 系统性能实时脉搏仪（圆角外框 + 锐利心电/负载折线）
+            let box_r = Rect::from_min_max(at(-0.42, -0.36), at(0.42, 0.36));
+            let rad = (size * 0.14).max(1.6);
+            painter.rect_filled(box_r, rad, wash);
+            painter.rect_stroke(box_r, rad, Stroke::new((sw * 0.92).max(1.0), color), StrokeKind::Inside);
+            let pts = vec![
+                at(-0.34, 0.04),
+                at(-0.16, 0.04),
+                at(-0.06, -0.22),
+                at(0.08, 0.22),
+                at(0.18, -0.06),
+                at(0.34, -0.06),
+            ];
+            painter.add(egui::Shape::line(pts, Stroke::new((sw * 1.05).max(1.15), color)));
+        }
         PawTab::Toolbox => {
             // 2×2 百宝袋四宫格小工具图标（三枚圆角格 + 右上角点亮工具格，清爽直观且与其余 14 枚风格统一）
             let box_st = Stroke::new((sw * 0.98).max(1.05), color);
@@ -600,10 +616,10 @@ mod tests {
                         assert_valid_linear_premul(p.fill, "Shape::Path fill");
                     }
                 }
-                egui::Shape::LineSegment { stroke, .. } => {
-                    if stroke.color != Color32::TRANSPARENT {
-                        assert_valid_linear_premul(stroke.color, "Shape::LineSegment stroke");
-                    }
+                egui::Shape::LineSegment { stroke, .. }
+                    if stroke.color != Color32::TRANSPARENT =>
+                {
+                    assert_valid_linear_premul(stroke.color, "Shape::LineSegment stroke");
                 }
                 _ => {}
             }

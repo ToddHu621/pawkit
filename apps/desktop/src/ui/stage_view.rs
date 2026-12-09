@@ -94,6 +94,7 @@ pub enum BubbleAction {
         thread_id: String,
     },
     OpenAiQuota,
+    ContextAction(crate::shell::context_actions::ContextAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +328,8 @@ pub enum StageCommand {
     IgnoreMessenger(Option<UnreadItem>),
     PickShelfFiles,
     MediaControl(MediaTransport),
+    SetMusicPinnedSource(Option<String>),
+    ToggleMusicIgnoredSource(String),
     RefreshWeather,
     CopyOtp(String),
     GenerateShareCard,
@@ -395,8 +398,32 @@ pub enum StageCommand {
     SnapPawToTop,
     SnapPawToTaskbar,
     RegenerateNoticeApiToken,
+    RegenerateScriptNotifyToken,
+    RegenerateMcpToken,
+    CreateNamedApiToken {
+        name: String,
+        allow_notify: bool,
+        allow_calendar_create: bool,
+        allow_todo_add: bool,
+        allow_todo_manage: bool,
+    },
+    SetNamedApiTokenPaused {
+        name: String,
+        paused: bool,
+    },
+    UpdateNamedApiTokenCaps {
+        name: String,
+        allow_notify: bool,
+        allow_calendar_create: bool,
+        allow_todo_add: bool,
+        allow_todo_manage: bool,
+    },
+    RegenerateNamedApiToken(String),
+    RevokeNamedApiToken(String),
+    TestMcpConnection,
     ExportConfigBackup,
     ImportConfigBackup,
+    ExportDiagnosticsZip,
     CheckForUpdates,
     StartUpdateDownload,
     CancelUpdateDownload,
@@ -420,7 +447,7 @@ pub enum StageCommand {
         end_unix: Option<i64>,
         all_day: bool,
         location: String,
-        reminder_mins: Option<u32>,
+        reminder_choice: crate::assist::calendar::CalendarReminderChoice,
     },
     RemoveLocalCalendarEvent(String),
     SetPluginEnabled {
@@ -466,6 +493,23 @@ pub enum StageCommand {
     SendTestAiReminder,
     UpdateToolboxConfig(Box<crate::config::ToolboxConfig>),
     AudioMixer(crate::assist::audio_mixer::AudioMixerCommand),
+    StartScreenshot {
+        mode: crate::assist::screenshot::ScreenshotTriggerMode,
+        delay_ms: u32,
+    },
+    ManagePinWindows {
+        unlock_and_flash: bool,
+        close_all: bool,
+    },
+    WindowPinAction(crate::assist::window_pin::WindowPinCommand),
+    ToggleGameMode,
+    ExecuteContextAction(crate::shell::context_actions::ContextAction),
+    DownloadOfflineTranslateModel,
+    ClearOfflineTranslateModel,
+    CyclePerfTrafficPeriod,
+    TogglePerfShowRemaining,
+    PreviewIslandSound,
+    OpenSoundsFolder,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -771,7 +815,7 @@ impl StageRenderer {
                     size: [p.width, p.height],
                     pixels: p
                         .rgba_premul
-                        .chunks_exact(4)
+                        .as_chunks::<4>().0.iter()
                         .map(|px| Color32::from_rgba_premultiplied(px[0], px[1], px[2], px[3]))
                         .collect(),
                 };
@@ -800,7 +844,7 @@ impl StageRenderer {
                     size: [wb.width, wb.height],
                     pixels: wb
                         .rgba_premul
-                        .chunks_exact(4)
+                        .as_chunks::<4>().0.iter()
                         .map(|px| Color32::from_rgba_premultiplied(px[0], px[1], px[2], px[3]))
                         .collect(),
                 };
@@ -1454,6 +1498,7 @@ impl StageRenderer {
             cat_rect_px: rect_to_px(hit_cat_rect, ppp),
             cat_mask: hit_cat_mask,
             caption_buttons_px: None,
+            caption_yield: false,
             props: prop_hits,
             glass_blur_pieces: take_glass_blur_pieces(ctx),
             morphing: false,

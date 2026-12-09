@@ -153,8 +153,7 @@ pub fn upsert_todo_reminder(
 
 pub fn upsert_water_reminder(daily: &mut DailyState, settings: &Settings, now_unix: i64) -> bool {
     let valid_secs = ((settings.water_interval_mins as i64) * 60)
-        .max(45 * 60)
-        .min(DEFAULT_WATER_VALID_SECS);
+        .clamp(45 * 60, DEFAULT_WATER_VALID_SECS);
     upsert_reminder(
         daily,
         "water-due",
@@ -294,10 +293,10 @@ pub(crate) fn poll_due_snoozed_reminders_when(
 }
 
 /// 返回当前有效且处于待处理/展示中的提醒（不包含尚未到期的 `Snoozed` 与已过期条目）。
-pub fn active_valid_reminders<'a>(
-    daily: &'a DailyState,
+pub fn active_valid_reminders(
+    daily: &DailyState,
     now_unix: i64,
-) -> Vec<&'a PersistedReminder> {
+) -> Vec<&PersistedReminder> {
     daily
         .reminders
         .iter()

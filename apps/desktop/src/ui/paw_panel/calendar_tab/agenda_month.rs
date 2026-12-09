@@ -280,10 +280,14 @@ impl PawPanelState {
                             Pos2::new(right, row.top() + (offset + h) * s),
                         )
                     };
+                    let time_meta = match ev.created_by.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(src) => format!("{} · {src}", calendar_time_span(ev)),
+                        None => calendar_time_span(ev),
+                    };
                     calendar_label(
                         ui,
                         line(1.0, 11.0),
-                        &calendar_time_span(ev),
+                        &time_meta,
                         TypeRole::Caption,
                         Weight::Medium,
                         theme.secondary,

@@ -49,14 +49,13 @@ pub(super) fn validate_local_directory_path(raw: &str) -> Option<std::path::Path
     }
     let bytes = trimmed.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
-        if b == b':' {
-            if idx != 1
+        if b == b':'
+            && (idx != 1
                 || !bytes[0].is_ascii_alphabetic()
-                || !matches!(bytes.get(2), Some(b'\\' | b'/'))
+                || !matches!(bytes.get(2), Some(b'\\' | b'/')))
             {
                 return None;
             }
-        }
     }
     let path = std::path::Path::new(trimmed);
     if !path.is_dir() {
@@ -180,6 +179,63 @@ impl CompanionApp {
                 Err(TryRecvError::Empty) => {}
             }
         }
+
+        if let Some(rx) = self.diagnostics_export_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.diagnostics_export_rx = None;
+                    if let Some(dest) = picked {
+                        let monitors = self.monitor_areas.snapshot();
+                        let monitor_desc = monitors
+                            .iter()
+                            .enumerate()
+                            .map(|(i, m)| {
+                                format!(
+                                    "屏幕#{i}: {}x{} @{}Hz ({:.0}%)",
+                                    m.work_area.2 - m.work_area.0,
+                                    m.work_area.3 - m.work_area.1,
+                                    self.monitor_areas.refresh_hz(m.index),
+                                    m.display_scale() * 100.0
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        let extra = format!(
+                            "桌面主题：{}\n图形后端：{}\n显示兼容模式：{}\n优先 Vulkan：{}\n百宝袋锚点：{}\n显示器：{monitor_desc}",
+                            self.settings.desktop_skin.label(),
+                            crate::shell::diagnostics::active_backend_label(),
+                            if self.compat_running { "正在使用" } else { "未使用" },
+                            if self.settings.render_prefer_vulkan { "是" } else { "否" },
+                            self.settings.paw_anchor_mode.label(),
+                        );
+                        match crate::shell::diagnostics::export_diagnostics_zip(
+                            &dest,
+                            &self.settings,
+                            &extra,
+                        ) {
+                            Ok(count) => {
+                                let name = dest
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("pawkit-diagnostics.zip");
+                                let msg = format!("已导出脱敏诊断包至 {name}（共 {count} 个文件）");
+                                self.settings_ui.set_save_feedback(true, msg.clone());
+                                self.say_bubble("诊断包已导出", msg, None, None, 4.0);
+                            }
+                            Err(err) => {
+                                self.settings_ui
+                                    .set_save_feedback(false, format!("导出诊断包失败：{err}"));
+                                self.say_bubble("导出诊断包失败", err, None, None, 4.8);
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.diagnostics_export_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
     }
 
     pub(super) fn apply_imported_config(
@@ -261,6 +317,7 @@ impl CompanionApp {
             self.notify_queue.clear_category(NotifyCategory::AiSession);
             self.sync_bubble_from_queue();
             self.renderer.paw_panel.set_ai_sessions_snapshot(None);
+            self.renderer.paw_panel.ai_notices = Default::default();
             self.settings_ui.ai_sessions_snap = Default::default();
         }
         let mut stock_cfg = self.settings.stock_watch.clone();
@@ -273,6 +330,14 @@ impl CompanionApp {
         let vol_installed = crate::assist::toolbox_data::ToolboxTool::Volume
             .is_installed(&self.settings.disabled_plugins);
         self.audio_mixer_svc.set_enabled(vol_installed);
+        self.renderer.paw_panel.toolbox_state.window_pin_show_in_capsule =
+            self.settings.toolbox.window_pin.show_in_capsule;
+        if self.managed_by_shell {
+            let pin_installed = crate::assist::toolbox_data::ToolboxTool::WindowPin
+                .is_installed(&self.settings.disabled_plugins);
+            self.window_pin_svc
+                .sync_hotkey_config(pin_installed, &self.settings.toolbox.window_pin);
+        }
         self.renderer
             .paw_panel
             .toolbox_state
@@ -319,22 +384,380 @@ impl CompanionApp {
             self.backdrop_luma_sampler = None;
             crate::shell::backdrop_luma::set_backdrop_luma_color(ctx, None);
         }
+
+        if crate::shell::material::should_activate_wgsl_refraction(
+            self.settings.desktop_skin,
+            self.compat_running,
+        ) {
+            let ctx_cb = ctx.clone();
+            let worker = self.material_backdrop_worker.get_or_insert_with(|| {
+                crate::shell::material::backdrop::BackdropCaptureWorker::spawn(move || {
+                    ctx_cb.request_repaint();
+                })
+            });
+            crate::shell::material::set_active_material_backdrop(ctx, worker.latest_frame());
+        } else {
+            self.material_backdrop_worker = None;
+            crate::shell::material::set_active_material_backdrop(ctx, None);
+        }
     }
 
     pub(super) fn poll_notice_api(&mut self, ctx: &egui::Context, now_inst: Instant) {
         let ai_sessions_active = self.settings.ai_sessions.enabled
             && !self.settings.disabled_plugins.contains("ai-sessions");
-        let server_enabled = self.settings.notice_api_enabled || ai_sessions_active;
-        self.notice_server.sync_with_fallback(
-            server_enabled,
+        self.notice_server.sync_scoped(
+            self.settings.notice_api_enabled,
+            crate::shell::notice_server::McpServerPolicy {
+                enabled: self.settings.mcp_enabled,
+                allow_notify: self.settings.mcp_allow_notify,
+                allow_calendar_create: self.settings.mcp_allow_calendar_create,
+                allow_todo_add: self.settings.mcp_allow_todo_add,
+                allow_todo_manage: self.settings.mcp_allow_todo_manage,
+            },
+            ai_sessions_active,
             self.settings.notice_api_port,
-            !self.settings.notice_api_enabled,
             ctx,
         );
         crate::shell::notice_server::set_ui_snapshot(
             ctx,
             self.notice_server.snapshot(self.settings.notice_api_port),
         );
+
+        let privacy_hidden = crate::shell::env_sense::screen_locked()
+            || self.main_fullscreen_hidden
+            || self.top_paw_stage.is_fullscreen_hidden();
+
+        // 先处理无锁同步写与查询请求（待办单条/批量/查询/完成/批次撤销与本机日程），落盘成功后再发回回执。
+        let now_local = crate::shell::system_clock::local_now();
+        let now_unix = now_local.timestamp();
+        let today_date = now_local.date_naive();
+        let today_str = today_date.to_string();
+        let now_minutes = (chrono::Timelike::hour(&now_local) * 60
+            + chrono::Timelike::minute(&now_local)) as u16;
+        let sync_calls = self.notice_server.drain_sync_calls();
+        for call in sync_calls {
+            use crate::shell::notice_server::{SyncApiCommand, SyncApiReply};
+            let reply = match call.cmd {
+                SyncApiCommand::TodoAdd {
+                    token_id,
+                    source_label,
+                    title,
+                    request_key,
+                    due_date,
+                    remind_time,
+                } => match self.daily.add_external_todo_with_schedule(
+                    crate::config::ExternalTodoInput {
+                        title,
+                        due_date,
+                        remind_time,
+                    },
+                    Some(source_label.clone()),
+                    Some(token_id.as_str()),
+                    request_key.as_deref(),
+                    now_unix,
+                ) {
+                    Ok(outcome) => {
+                        if outcome.state == "saved" {
+                            let card_body = if privacy_hidden {
+                                "已新增一条待办（锁屏/全屏已隐藏正文）".to_string()
+                            } else {
+                                let mut parts = vec![outcome.text.clone()];
+                                if let Some(d) = &outcome.due_date {
+                                    parts.push(d.clone());
+                                }
+                                if let Some(t) = &outcome.remind_time {
+                                    parts.push(t.clone());
+                                }
+                                parts.join(" · ")
+                            };
+                            let mut item = NotifyItem::simple(
+                                format!("ext-todo-add:{}", outcome.id),
+                                NotifyCategory::Todo,
+                                NotifyPriority::Normal,
+                                format!("来自 {source_label} · 已添加待办"),
+                                card_body,
+                                12.0,
+                            );
+                            item.can_snooze = false;
+                            item.action_label = Some("撤销此条".into());
+                            item.action =
+                                crate::care::notify_queue::NotifyAction::PluginAction {
+                                    plugin_id: "pawkit-external".into(),
+                                    action_id: "undo_todo".into(),
+                                    payload: Some(outcome.id.clone()),
+                                };
+                            self.push_notify_item(item);
+                        }
+                        SyncApiReply::success(
+                            "todo_add",
+                            request_key,
+                            serde_json::json!({
+                                "state": outcome.state,
+                                "id": outcome.id,
+                                "title": outcome.text,
+                                "due_date": outcome.due_date,
+                                "remind_time": outcome.remind_time,
+                                "source": source_label,
+                            }),
+                        )
+                    }
+                    Err(err) => SyncApiReply::failure(
+                        "todo_add",
+                        request_key,
+                        err.code(),
+                        err.message(),
+                    ),
+                },
+                SyncApiCommand::TodoAddBatch {
+                    token_id,
+                    source_label,
+                    items,
+                    request_key,
+                } => match self.daily.add_external_todo_batch_checked(
+                    &items,
+                    Some(source_label.clone()),
+                    Some(token_id.as_str()),
+                    request_key.as_deref(),
+                    now_unix,
+                ) {
+                    Ok(outcome) => {
+                        if outcome.state == "saved" {
+                            let cnt = outcome.items.len();
+                            let card_body = if privacy_hidden {
+                                format!("已批量新增 {cnt} 条待办（锁屏/全屏已隐藏正文）")
+                            } else {
+                                let preview: Vec<&str> = outcome
+                                    .items
+                                    .iter()
+                                    .take(2)
+                                    .map(|i| i.text.as_str())
+                                    .collect();
+                                if cnt > 2 {
+                                    format!("{} 等共 {} 条", preview.join("、"), cnt)
+                                } else {
+                                    preview.join("、")
+                                }
+                            };
+                            let mut item = NotifyItem::simple(
+                                format!("ext-todo-batch:{}", outcome.batch_id),
+                                NotifyCategory::Todo,
+                                NotifyPriority::Normal,
+                                format!("来自 {source_label} · 已批量添加 {cnt} 条待办"),
+                                card_body,
+                                12.0,
+                            );
+                            item.can_snooze = false;
+                            item.action_label = Some("撤销整批".into());
+                            item.action =
+                                crate::care::notify_queue::NotifyAction::PluginAction {
+                                    plugin_id: "pawkit-external".into(),
+                                    action_id: "undo_todo_batch".into(),
+                                    payload: Some(format!("{token_id}|{}", outcome.batch_id)),
+                                };
+                            self.push_notify_item(item);
+                        }
+                        let items_json: Vec<serde_json::Value> = outcome
+                            .items
+                            .iter()
+                            .map(|it| {
+                                serde_json::json!({
+                                    "id": it.id,
+                                    "title": it.text,
+                                    "due_date": it.due_date,
+                                    "remind_time": it.remind_time,
+                                })
+                            })
+                            .collect();
+                        SyncApiReply::success(
+                            "todo_add_batch",
+                            request_key,
+                            serde_json::json!({
+                                "state": outcome.state,
+                                "batch_id": outcome.batch_id,
+                                "count": items_json.len(),
+                                "items": items_json,
+                                "source": source_label,
+                            }),
+                        )
+                    }
+                    Err(err) => SyncApiReply::failure(
+                        "todo_add_batch",
+                        request_key,
+                        err.code(),
+                        err.message(),
+                    ),
+                },
+                SyncApiCommand::TodoList {
+                    view,
+                    offset,
+                    limit,
+                } => match self.daily.list_todos_paginated(
+                    today_date,
+                    &today_str,
+                    now_minutes,
+                    &view,
+                    offset,
+                    limit,
+                ) {
+                    Ok(page) => SyncApiReply::success(
+                        "todo_list",
+                        None,
+                        serde_json::to_value(page).unwrap_or_else(|_| serde_json::json!({})),
+                    ),
+                    Err(err) => {
+                        SyncApiReply::failure("todo_list", None, err.code(), err.message())
+                    }
+                },
+                SyncApiCommand::TodoComplete {
+                    token_id: _,
+                    source_label,
+                    id,
+                } => match self.daily.complete_todo_by_id_checked(&id, &today_str) {
+                    Ok(outcome) => {
+                        let rem_id = crate::care::reminders::todo_reminder_id(&outcome.id);
+                        self.notify_queue.clear_key(&rem_id);
+                        self.sync_bubble_from_queue();
+                        SyncApiReply::success(
+                            "todo_complete",
+                            None,
+                            serde_json::json!({
+                                "state": if outcome.already_done { "already_done" } else { "completed" },
+                                "id": outcome.id,
+                                "title": outcome.text,
+                                "source": source_label,
+                            }),
+                        )
+                    }
+                    Err(err) => {
+                        SyncApiReply::failure("todo_complete", None, err.code(), err.message())
+                    }
+                },
+                SyncApiCommand::TodoUndoBatch {
+                    token_id,
+                    source_label,
+                    batch_id,
+                } => match self
+                    .daily
+                    .undo_external_todo_batch_checked(&batch_id, &token_id, now_unix)
+                {
+                    Ok(outcome) => SyncApiReply::success(
+                        "todo_undo_batch",
+                        None,
+                        serde_json::json!({
+                            "state": "undone",
+                            "batch_id": outcome.batch_id,
+                            "removed_ids": outcome.removed_ids,
+                            "removed_count": outcome.removed_ids.len(),
+                            "skipped_user_modified_ids": outcome.skipped_user_modified_ids,
+                            "skipped_other_token_count": outcome.skipped_other_token_count,
+                            "source": source_label,
+                        }),
+                    ),
+                    Err(err) => SyncApiReply::failure(
+                        "todo_undo_batch",
+                        None,
+                        err.code(),
+                        err.message(),
+                    ),
+                },
+                SyncApiCommand::CalendarCreate {
+                    token_id,
+                    source_label,
+                    title,
+                    date,
+                    start_time,
+                    end_time,
+                    start,
+                    end,
+                    timezone,
+                    all_day,
+                    location,
+                    remind_before_minutes,
+                    request_key,
+                } => {
+                    let cal_active = self.settings.calendar_enabled
+                        && !self.settings.disabled_plugins.contains("calendar");
+                    if !cal_active {
+                        SyncApiReply::failure(
+                            "calendar_create",
+                            request_key,
+                            "FEATURE_DISABLED",
+                            "日历功能未开启，请先在小兜设置中启用日历后再试。",
+                        )
+                    } else {
+                        let req = crate::assist::calendar::CreateLocalEventRequest {
+                            title,
+                            date,
+                            start_time,
+                            end_time,
+                            start_rfc3339: start,
+                            end_rfc3339: end,
+                            timezone,
+                            all_day,
+                            location,
+                            remind_before_minutes,
+                            origin_key: request_key.as_ref().map(|rk| {
+                                crate::assist::calendar::CalendarOriginKey {
+                                    token_id: token_id.to_string(),
+                                    request_key: rk.clone(),
+                                    params_hash: String::new(),
+                                }
+                            }),
+                            created_by: Some(source_label.to_string()),
+                        };
+                        match self
+                            .calendar_svc
+                            .create_local_event(req, self.settings.calendar_remind_mins)
+                        {
+                            Ok(outcome) => {
+                                if outcome.state == "saved" {
+                                    let card_body = if privacy_hidden {
+                                        "已新增一条本机日程（锁屏/全屏已隐藏正文）".to_string()
+                                    } else {
+                                        format!("{} · {}", outcome.title, outcome.summary)
+                                    };
+                                    let mut item = NotifyItem::simple(
+                                        format!("ext-cal-add:{}", outcome.uid),
+                                        NotifyCategory::CalendarMeeting,
+                                        NotifyPriority::Normal,
+                                        format!("来自 {source_label} · 已添加日程"),
+                                        card_body,
+                                        12.0,
+                                    );
+                                    item.can_snooze = false;
+                                    item.action_label = Some("撤销此条".into());
+                                    item.action =
+                                        crate::care::notify_queue::NotifyAction::PluginAction {
+                                            plugin_id: "pawkit-external".into(),
+                                            action_id: "undo_calendar".into(),
+                                            payload: Some(outcome.uid.clone()),
+                                        };
+                                    self.push_notify_item(item);
+                                }
+                                SyncApiReply::success(
+                                    "calendar_create",
+                                    request_key,
+                                    serde_json::json!({
+                                        "state": outcome.state,
+                                        "id": outcome.uid,
+                                        "title": outcome.title,
+                                        "summary": outcome.summary,
+                                        "source": source_label,
+                                    }),
+                                )
+                            }
+                            Err(err) => SyncApiReply::failure(
+                                "calendar_create",
+                                request_key,
+                                err.code(),
+                                err.message(),
+                            ),
+                        }
+                    }
+                }
+            };
+            let _ = call.reply_tx.send(reply);
+        }
 
         let events = self.notice_server.drain_events();
         for ev in events {
@@ -344,13 +767,23 @@ impl CompanionApp {
                     title,
                     body,
                     category,
+                    token_id,
+                    source_label,
                 } => {
+                    let (display_title, display_body) = if privacy_hidden {
+                        (
+                            format!("来自 {source_label} · 新提醒"),
+                            "锁屏或全屏状态下已隐藏正文".to_string(),
+                        )
+                    } else {
+                        (format!("来自 {source_label} · {title}"), body)
+                    };
                     let mut item = NotifyItem::simple(
-                        format!("notice-api:{category}:{id}"),
+                        format!("notice-api:{token_id}:{category}:{id}"),
                         NotifyCategory::Plugin,
                         NotifyPriority::Normal,
-                        title,
-                        body,
+                        display_title,
+                        display_body,
                         12.0,
                     );
                     item.can_snooze = false;
@@ -429,6 +862,7 @@ impl CompanionApp {
                     title,
                     cwd,
                     reason,
+                    mut notice,
                 } => {
                     if self.settings.ai_sessions.enabled
                         && !self.settings.disabled_plugins.contains("ai-sessions")
@@ -442,11 +876,24 @@ impl CompanionApp {
                             "question_pending" => Some(SessionHookKind::QuestionPending),
                             "turn_complete" => Some(SessionHookKind::TurnComplete),
                             "turn_aborted" => Some(SessionHookKind::TurnAborted),
+                            "request_resolved" => Some(SessionHookKind::RequestResolved),
                             _ => None,
                         };
                         if let (Some(prov), Some(kind)) =
                             (AgentProvider::from_id_str(&provider), kind)
                         {
+                            if let Some(data) = &mut notice {
+                                if crate::shell::env_sense::screen_locked() {
+                                    data.clear_all_content();
+                                } else {
+                                    if !self.settings.ai_sessions.permits_preview(prov) {
+                                        data.clear_text();
+                                    }
+                                    if !self.settings.ai_sessions.permits_explicit_summary() {
+                                        data.clear_explicit_summary();
+                                    }
+                                }
+                            }
                             self.ai_sessions_svc.ingest_hook_event(SessionHookEvent {
                                 key: SessionKey::new(prov, thread_id),
                                 turn_id,
@@ -454,6 +901,7 @@ impl CompanionApp {
                                 title,
                                 cwd,
                                 reason,
+                                notice,
                                 timestamp_ts: chrono::Utc::now().timestamp(),
                             });
                         }
@@ -486,6 +934,8 @@ impl CompanionApp {
     }
 
     pub fn flush_before_exit(&mut self) -> Result<(), String> {
+        pawkit_core::probe_guard::ProbeGuard::global().finish_cleanly();
+        self.clip_svc.flush_on_exit();
         let records = self.save_pending_strokes();
         let settings = if self.settings_save_at.is_some() {
             self.persist_settings()
@@ -497,6 +947,10 @@ impl CompanionApp {
             self.shutdown_external_plugins();
         }
         outcome
+    }
+
+    pub fn install_staged_update_on_exit(&mut self) -> Result<bool, String> {
+        self.updater.install_staged_on_exit()
     }
 }
 

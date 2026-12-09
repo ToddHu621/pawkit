@@ -6,6 +6,7 @@ mod summaries;
 
 pub(super) use home::SettingsAlert;
 #[allow(unused_imports)]
-pub(super) use summaries::{
-    apply_paw_anchor_mode, apply_pet_mode_index, live_topic_summary, pet_mode_index,
-};
+pub(super) use summaries::{apply_paw_anchor_mode, apply_pet_mode_index, pet_mode_index};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(super) use summaries::live_topic_summary;

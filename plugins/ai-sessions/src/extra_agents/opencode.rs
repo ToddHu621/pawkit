@@ -96,9 +96,9 @@ impl ExtraAgentsEngine {
             }
             self.sqlite_fps.insert(db_path, fp);
 
+            type OpenCodeMsgInfo = (String, Option<i64>, String, Option<String>, i64);
             for (raw_id, title, directory, created_ts, updated_ts) in rows {
-                let mut msg_info: Option<(String, Option<i64>, String, Option<String>, i64)> =
-                    None;
+                let mut msg_info: Option<OpenCodeMsgInfo> = None;
                 let _ = db.query_rows_params(&msg_sql, &[SqlParam::Text(&raw_id)], |row| {
                     let m_upd = row
                         .timestamp_secs(4)
@@ -144,6 +144,7 @@ impl ExtraAgentsEngine {
                         cwd,
                         phase,
                         blocked_reason: reason,
+                        notice: None,
                         started_ts: started,
                         updated_ts: ts,
                     },

@@ -244,6 +244,13 @@ impl LazyLyricsService {
         }
     }
 
+    pub fn clear_for_track_skip(&self) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(svc) = guard.as_ref() {
+            svc.clear_for_track_skip();
+        }
+    }
+
     pub fn snapshot(&self) -> std::sync::Arc<crate::assist::LyricsSnapshot> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
@@ -324,9 +331,63 @@ impl LazyCalendarService {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_local_event_with_choice(
+        &self,
+        uid: Option<String>,
+        title: String,
+        start_unix: i64,
+        end_unix: Option<i64>,
+        all_day: bool,
+        location: String,
+        reminder_choice: crate::assist::calendar::CalendarReminderChoice,
+    ) -> Result<String, String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_started(&mut guard)
+            .upsert_local_event_with_choice(
+                uid,
+                title,
+                start_unix,
+                end_unix,
+                all_day,
+                location,
+                reminder_choice,
+            )
+    }
+
+    pub fn undo_external_local_event(
+        &self,
+        uid: &str,
+        force: bool,
+        default_remind_mins: u32,
+    ) -> Result<crate::assist::calendar::UndoLocalCalendarOutcome, String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_started(&mut guard)
+            .undo_external_local_event(uid, force, default_remind_mins)
+    }
+
+    pub fn create_local_event(
+        &self,
+        req: crate::assist::calendar::CreateLocalEventRequest,
+        default_remind_mins: u32,
+    ) -> Result<
+        crate::assist::calendar::CreateLocalEventOutcome,
+        crate::assist::calendar::CreateLocalEventError,
+    > {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_started(&mut guard)
+            .create_local_event(req, default_remind_mins)
+    }
+
     pub fn remove_local_event(&self, uid: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_started(&mut guard).remove_local_event(uid)
+    }
+
+    pub fn remove_local_event_returning_title(&self, uid: &str) -> Result<Option<String>, String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_started(&mut guard)
+            .remove_local_event_returning_title(uid)
     }
 
     pub fn poll_due_reminders(
@@ -595,5 +656,54 @@ impl LazyStockWatchService {
             Some(svc) => svc.snapshot_arc(),
             None => std::sync::Arc::clone(&self.empty_snapshot),
         }
+    }
+}
+
+/// 按需懒启动的系统性能监测服务：关闭且无常驻指标时不创建任何后台线程。
+pub struct LazyPerfMonitorService {
+    ctx: egui::Context,
+    inner: Option<crate::assist::PerfMonitorService>,
+    last_demand: crate::assist::PerfSampleDemand,
+    cached_snapshot: std::sync::Arc<crate::assist::PerfSnapshot>,
+}
+
+impl LazyPerfMonitorService {
+    pub(super) fn new(ctx: egui::Context) -> Self {
+        Self {
+            ctx,
+            inner: None,
+            last_demand: crate::assist::PerfSampleDemand::default(),
+            cached_snapshot: std::sync::Arc::new(crate::assist::PerfSnapshot::default()),
+        }
+    }
+
+    pub fn sync_demand(&mut self, demand: crate::assist::PerfSampleDemand) {
+        if demand.is_idle() {
+            self.inner = None;
+            self.last_demand = demand;
+            return;
+        }
+        let need_sync = self.inner.is_none() || self.last_demand != demand;
+        let svc = self.inner.get_or_insert_with(|| {
+            let ctx = self.ctx.clone();
+            crate::assist::PerfMonitorService::start(move || {
+                ctx.request_repaint();
+                ctx.request_repaint_of(egui::ViewportId::from_hash_of("peeko_top_paw_v1"));
+            })
+        });
+        if need_sync {
+            svc.sync_demand(demand.clone());
+            self.last_demand = demand;
+        }
+    }
+
+    pub fn snapshot_arc(&mut self) -> std::sync::Arc<crate::assist::PerfSnapshot> {
+        if let Some(svc) = self.inner.as_ref() {
+            let latest = svc.snapshot();
+            if *self.cached_snapshot != latest {
+                self.cached_snapshot = std::sync::Arc::new(latest);
+            }
+        }
+        std::sync::Arc::clone(&self.cached_snapshot)
     }
 }

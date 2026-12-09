@@ -277,6 +277,7 @@ impl PawPanelState {
                     if hovered || resp.is_pointer_button_down_on() {
                         if pri_pressed {
                             self.show_context_menu = false;
+                            self.note_paw_orb_press(true);
                             out.paw_pressed_center_win = Some(alloc_r.center());
                             out.paw_pressed_kind = Some(PawPressKind::Primary);
                         } else if sec_pressed {
@@ -347,6 +348,7 @@ impl PawPanelState {
         );
 
         let mut close_now = false;
+        let was_open = self.open;
         let enabled_tabs = input.settings.effective_paw_enabled_tabs();
         if self.open {
             if !enabled_tabs.contains(&self.active_tab)
@@ -451,10 +453,11 @@ impl PawPanelState {
             if let Some(rect) = self.last_popover_rect {
                 out.interactive_rects.push(rect);
             }
-            if (!ime_active && ctx.input(|i| i.key_pressed(Key::Escape)))
-                || (input.pointer_pressed && input.cursor_in_window.is_some_and(|pos| {
-                    !paw_rect.contains(pos) && !self.last_popover_rect.is_some_and(|rect| rect.contains(pos))
-                }))
+            if !was_open
+                && ((!ime_active && ctx.input(|i| i.key_pressed(Key::Escape)))
+                    || (input.pointer_pressed && input.cursor_in_window.is_some_and(|pos| {
+                        !paw_rect.contains(pos) && !self.last_popover_rect.is_some_and(|rect| rect.contains(pos))
+                    })))
             {
                 self.notice_popover_open = false;
             }
@@ -790,6 +793,9 @@ impl PawPanelState {
         };
         let panel_interactive = preview_ui.is_none() && (!frosted_island || self.open);
         let mut visible_bounds = None;
+        let mut overlay_panel_rect = Rect::NOTHING;
+        let mut overlay_hdr_sep_y = 0.0_f32;
+        let mut overlay_hovered_notice: Option<(PawBagPendingItem, Rect)> = None;
 
         // 专注完成进入休息瞬间：单次暖金边缘流光礼赞
         let is_focusing_now = matches!(body.pomo, Pomodoro::Focusing { .. });
@@ -858,6 +864,7 @@ impl PawPanelState {
             let mut hdr_zones = workbench::WorkbenchHeaderZones {
                 controls: Vec::new(),
                 paw_orb: Rect::NOTHING,
+                hovered_notice: None,
             };
             let inner = frame.show(ui, |ui| {
                 let header_w = (panel_w - (hdr_pad_x as f32) * 2.0).max(160.0);
@@ -1088,6 +1095,9 @@ impl PawPanelState {
                 }
             });
             let panel_rect = inner.response.rect;
+            overlay_panel_rect = panel_rect;
+            overlay_hdr_sep_y = hdr_sep_y;
+            overlay_hovered_notice = hdr_zones.hovered_notice.take();
 
             let active_ai_provider = if super::ai_quota_is_active(body.settings) {
                 let enabled_accs = body.settings.ai_quota.enabled_accounts();
@@ -1118,7 +1128,10 @@ impl PawPanelState {
                 let (raw_ptr_pos, pri_pressed, pri_down, pri_released, sec_pressed, sec_released) =
                     ctx.input(|i| {
                         (
-                            i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                            i.pointer
+                                .interact_pos()
+                                .or_else(|| i.pointer.hover_pos())
+                                .or(self.last_top_cursor_in_window),
                             i.pointer.button_pressed(egui::PointerButton::Primary),
                             i.pointer.primary_down(),
                             i.pointer.button_released(egui::PointerButton::Primary),
@@ -1126,9 +1139,9 @@ impl PawPanelState {
                             i.pointer.button_released(egui::PointerButton::Secondary),
                         )
                     });
-                let ptr_pos = raw_ptr_pos.filter(|pos| ui.clip_rect().contains(*pos));
+                let ptr_pos = raw_ptr_pos.filter(|pos| stage_bounds.expand(2.0).contains(*pos));
                 let over_paw_orb = hdr_zones.paw_orb.is_positive()
-                    && ptr_pos.is_some_and(|p| hdr_zones.paw_orb.expand(2.5 * d_s).contains(p));
+                    && ptr_pos.is_some_and(|p| hdr_zones.paw_orb.expand(3.5 * d_s).contains(p));
 
                 if over_paw_orb {
                     ctx.set_cursor_icon(if pri_down {
@@ -1145,11 +1158,10 @@ impl PawPanelState {
                         out.paw_pressed_center_win = Some(hdr_zones.paw_orb.center());
                         out.paw_pressed_kind = Some(PawPressKind::Secondary);
                     }
-                    if pri_released && !gesture_owns_click && out.paw_pressed_center_win.is_none() {
-                        if self.consume_paw_orb_double_click() {
+                    if pri_released && !gesture_owns_click && out.paw_pressed_center_win.is_none()
+                        && self.consume_paw_orb_double_click() {
                             out.commands.push(StageCommand::TogglePureCapsuleMode);
                         }
-                    }
                     if sec_released && !gesture_owns_click {
                         self.show_context_menu = !self.show_context_menu;
                     }
@@ -1437,11 +1449,22 @@ impl PawPanelState {
                 .response
                 .rect
         };
+        if !is_preview && panel_interactive && self.open && overlay_panel_rect.is_positive() {
+            self.render_header_notice_hover_pill(
+                ctx,
+                overlay_panel_rect,
+                overlay_hdr_sep_y,
+                &body,
+                overlay_hovered_notice.as_ref(),
+                d_s,
+            );
+        }
         set_active_drawer_scale(ctx, 1.0);
         visible_bounds.unwrap_or(fallback_rect)
     }
 
-    /// Read-only rendering of the real page body and workbench for the settings skin preview.
+    /// Read-only rendering of the real page body and workbench for preview regression tests.
+    #[cfg(test)]
     pub(crate) fn render_settings_preview(
         &mut self,
         ui: &mut egui::Ui,
@@ -1574,6 +1597,7 @@ impl PawPanelState {
                 PawTab::Care => self.render_tab_care(ui, body, out),
                 PawTab::Wireless => self.render_tab_wireless(ui, body, out),
                 PawTab::Stock => out.editing_text |= self.render_tab_stock(ui, body, out),
+                PawTab::Perf => self.render_tab_perf(ui, body, out),
                 PawTab::Toolbox => out.editing_text |= self.render_tab_toolbox(ui, body, out),
             },
         )
@@ -1629,18 +1653,16 @@ impl PawPanelState {
                     ui.set_width(menu_w - 14.0);
                     ui.spacing_mut().item_spacing.y = 3.0 * s;
                     let _ = bag_count;
-                    if is_floating {
-                        if chip_button(ui, "回到进宝身边", false).clicked() {
+                    if is_floating
+                        && chip_button(ui, "回到进宝身边", false).clicked() {
                             self.show_context_menu = false;
                             out.commands.push(StageCommand::ReturnPawToCat);
                         }
-                    }
-                    if !is_top_fixed {
-                        if chip_button(ui, "固定到屏幕顶部", false).clicked() {
+                    if !is_top_fixed
+                        && chip_button(ui, "固定到屏幕顶部", false).clicked() {
                             self.show_context_menu = false;
                             out.commands.push(StageCommand::SnapPawToTop);
                         }
-                    }
                     let toggle_lbl = if self.open {
                         "收起百宝袋面板"
                     } else {

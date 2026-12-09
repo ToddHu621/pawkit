@@ -5,6 +5,7 @@ use super::super::{LedgeAction, StageCommand};
 use pawkit_pet::window_perch::{PerchPhase, WindowPerch};
 use crate::care::WeatherPairSnapshot;
 use crate::config::{Activity, DailyState, EdgeDock, PetDisplayMode, Settings, SittingAction};
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::theme::{
     active_desktop_skin, active_drawer_scale, chip_button, ensure_contrast_over,
     paint_crisp_galley, pill_action_button, tfont, tfont_w, PawCushionStyle, Surface, TypeRole,
@@ -13,6 +14,56 @@ use crate::ui::theme::{
 use chrono::{DateTime, Local};
 use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
+fn display_mode_label(mode: PetDisplayMode, loc: AppLocale) -> &'static str {
+    match mode {
+        PetDisplayMode::Daily => l_loc(loc, "日常", "Daily"),
+        PetDisplayMode::Office => l_loc(loc, "办公", "Office"),
+        PetDisplayMode::Docked => l_loc(loc, "贴边", "Dock"),
+        PetDisplayMode::Hidden => l_loc(loc, "隐藏", "Hide"),
+    }
+}
+
+fn activity_label(act: Activity, on_window: bool, loc: AppLocale) -> &'static str {
+    match (on_window, act) {
+        (true, Activity::GroundSleep) => l_loc(loc, "窗沿小睡", "Rail Nap"),
+        (true, Activity::Stroll) => l_loc(loc, "沿窗散步", "Rail Walk"),
+        (_, Activity::BedSleep) => l_loc(loc, "回窝睡", "Bed Nap"),
+        (_, Activity::Eat) => l_loc(loc, "去吃饭", "Eat"),
+        (_, Activity::Play) => l_loc(loc, "玩毛线球", "Play Yarn"),
+        (_, Activity::Roll) => l_loc(loc, "打个滚", "Roll"),
+        (_, Activity::Crouch) => l_loc(loc, "趴着陪我", "Loaf"),
+        (_, Activity::GroundSleep) => l_loc(loc, "地上睡", "Floor Nap"),
+        (_, Activity::FrontSit) => l_loc(loc, "正面端坐", "Sit"),
+        (_, Activity::Stroll) => l_loc(loc, "慢慢散步", "Stroll"),
+        (_, Activity::Drink) => l_loc(loc, "去喝水", "Drink"),
+    }
+}
+
+fn sitting_action_label(action: SittingAction, loc: AppLocale) -> &'static str {
+    match action {
+        SittingAction::PetHead => l_loc(loc, "眯眼蹭蹭", "Nuzzle"),
+        SittingAction::Blink => l_loc(loc, "慢眨眼", "Slow Blink"),
+        SittingAction::HeadTilt => l_loc(loc, "歪头看看", "Head Tilt"),
+        SittingAction::RaisePaw => l_loc(loc, "抬爪打招呼", "Wave Paw"),
+    }
+}
+
+fn weather_cond_en(code: u32) -> &'static str {
+    match code {
+        0 => "Clear",
+        1..=3 => "Cloudy",
+        45 | 48 => "Fog",
+        51..=57 => "Drizzle",
+        61..=64 => "Rain",
+        65..=67 => "Heavy Rain",
+        71..=77 => "Snow",
+        80..=82 => "Showers",
+        95..=99 => "Storm",
+        _ => "Overcast",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_bed_drawer(
     ui: &mut egui::Ui,
     settings: &Settings,
@@ -23,12 +74,13 @@ pub(super) fn render_bed_drawer(
     commands: &mut Vec<StageCommand>,
     close_drawer: &mut bool,
 ) {
+    let loc = active_locale(ui.ctx());
     let display_mode = settings.pet_display_mode();
     let s = active_drawer_scale(ui.ctx());
     let skin = active_desktop_skin(ui.ctx());
     drawer_header(
         ui,
-        "桌宠互动",
+        l_loc(loc, "桌宠互动", "Pet Actions"),
         paw_style,
         true,
         settings.paw_reduce_motion,
@@ -66,12 +118,13 @@ pub(super) fn render_bed_drawer(
         );
         let resp = ui.interact(seg_r, ui.id().with(("nest_mode_seg", idx)), Sense::click());
         let active = display_mode == mode;
+        let mode_lbl = display_mode_label(mode, loc);
         resp.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::Button,
                 ui.is_enabled(),
                 active,
-                mode.label(),
+                mode_lbl,
             )
         });
         if ui.is_rect_visible(seg_r) {
@@ -122,7 +175,7 @@ pub(super) fn render_bed_drawer(
             };
             let fg = ensure_contrast_over(raw_ink, bg_ref, 4.6);
             let g = painter.layout_no_wrap(
-                mode.label().to_string(),
+                mode_lbl.to_string(),
                 tfont_w(
                     Surface::Stage,
                     TypeRole::Callout,
@@ -173,24 +226,31 @@ pub(super) fn render_bed_drawer(
                 .filter(|act| !first_actions.contains(act));
             for act in first_actions.into_iter().chain(other_actions) {
                 let cmd = StageCommand::RequestActivity(act);
-                let label = match (on_window.is_some(), act) {
-                    (true, Activity::GroundSleep) => "窗沿小睡",
-                    (true, Activity::Stroll) => "沿窗散步",
-                    _ => act.short_label(),
-                };
+                let label = activity_label(act, on_window.is_some(), loc);
                 daily_items.push((label, selected(&cmd, current_act == act && active_sitting.is_none()), cmd));
             }
             for (label, cmd) in [
-                ("舔爪洗脸", StageCommand::RequestGroom),
-                ("伸个懒腰", StageCommand::TriggerCatStretchOnly),
+                (l_loc(loc, "舔爪洗脸", "Groom"), StageCommand::RequestGroom),
+                (
+                    l_loc(loc, "伸个懒腰", "Stretch"),
+                    StageCommand::TriggerCatStretchOnly,
+                ),
             ] {
                 daily_items.push((label, selected(&cmd, false), cmd));
             }
-            daily_items.push(("睡醒散步", false, StageCommand::RequestWakeStrollShowcase));
+            daily_items.push((
+                l_loc(loc, "睡醒散步", "Wake Walk"),
+                false,
+                StageCommand::RequestWakeStrollShowcase,
+            ));
 
             let sitting_items = SittingAction::INTERACTIVE_MENU.map(|action| {
                 let cmd = StageCommand::RequestSittingAction(action);
-                (action.short_label(), selected(&cmd, active_sitting == Some(action)), cmd)
+                (
+                    sitting_action_label(action, loc),
+                    selected(&cmd, active_sitting == Some(action)),
+                    cmd,
+                )
             });
 
             let tile_width = (full_w - 3.0 * gap) / 4.0;
@@ -210,31 +270,41 @@ pub(super) fn render_bed_drawer(
                 }
             };
 
-            section(ui, "互动动作", &daily_items);
+            section(ui, l_loc(loc, "互动动作", "Activities"), &daily_items);
             ui.add_space(1.5 * s);
-            section(ui, "端坐小动作", &sitting_items);
+            section(ui, l_loc(loc, "端坐小动作", "Sitting Emotes"), &sitting_items);
         }
         PetDisplayMode::Office => {
             let tile_h = 26.2 * s;
             let scale_pct = (settings.stage_scale * 100.0).round() as u32;
             let size_items = [
-                ("小巧", scale_pct <= 85, StageCommand::SetStageScalePercent(80), false),
                 (
-                    "标准",
+                    l_loc(loc, "小巧", "Small"),
+                    scale_pct <= 85,
+                    StageCommand::SetStageScalePercent(80),
+                    false,
+                ),
+                (
+                    l_loc(loc, "标准", "Normal"),
                     (86..=108).contains(&scale_pct),
                     StageCommand::SetStageScalePercent(100),
                     false,
                 ),
-                ("大只", scale_pct >= 109, StageCommand::SetStageScalePercent(115), false),
                 (
-                    "回日常",
+                    l_loc(loc, "大只", "Large"),
+                    scale_pct >= 109,
+                    StageCommand::SetStageScalePercent(115),
+                    false,
+                ),
+                (
+                    l_loc(loc, "回日常", "Daily"),
                     false,
                     StageCommand::SetPetDisplayMode(PetDisplayMode::Daily),
                     false,
                 ),
             ];
             let tile_w_4 = (full_w - 3.0 * gap) / 4.0;
-            nest_section_eyebrow(ui, "桌宠体型", &skin, s);
+            nest_section_eyebrow(ui, l_loc(loc, "桌宠体型", "Pet Size"), &skin, s);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (label, selected, command, should_close) in size_items {
@@ -254,23 +324,23 @@ pub(super) fn render_bed_drawer(
             let tile_h = 24.0 * s;
             let dock_items = [
                 (
-                    "贴左侧",
+                    l_loc(loc, "贴左侧", "Left"),
                     settings.edge_dock == Some(EdgeDock::Left),
                     StageCommand::SetEdgeDock(Some(EdgeDock::Left)),
                 ),
                 (
-                    "贴右侧",
+                    l_loc(loc, "贴右侧", "Right"),
                     settings.edge_dock == Some(EdgeDock::Right),
                     StageCommand::SetEdgeDock(Some(EdgeDock::Right)),
                 ),
                 (
-                    "贴底部",
+                    l_loc(loc, "贴底部", "Bottom"),
                     settings.edge_dock == Some(EdgeDock::Bottom),
                     StageCommand::SetEdgeDock(Some(EdgeDock::Bottom)),
                 ),
             ];
             let tile_w_3 = (full_w - 2.0 * gap) / 3.0;
-            nest_section_eyebrow(ui, "贴边位置", &skin, s);
+            nest_section_eyebrow(ui, l_loc(loc, "贴边位置", "Dock Edge"), &skin, s);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (label, selected, command) in dock_items {
@@ -285,16 +355,16 @@ pub(super) fn render_bed_drawer(
 
             let switch_items = [
                 (
-                    "唤回桌面日常",
+                    l_loc(loc, "唤回桌面日常", "Back to Daily"),
                     StageCommand::SetPetDisplayMode(PetDisplayMode::Daily),
                 ),
                 (
-                    "切到办公陪打字",
+                    l_loc(loc, "切到办公陪打字", "Office Mode"),
                     StageCommand::SetPetDisplayMode(PetDisplayMode::Office),
                 ),
             ];
             let tile_w_2 = (full_w - gap) / 2.0;
-            nest_section_eyebrow(ui, "快速切换", &skin, s);
+            nest_section_eyebrow(ui, l_loc(loc, "快速切换", "Quick Switch"), &skin, s);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (label, command) in switch_items {
@@ -311,7 +381,12 @@ pub(super) fn render_bed_drawer(
             let (cap_rect, _) = ui.allocate_exact_size(Vec2::new(full_w, 18.0 * s), Sense::hover());
             if ui.is_rect_visible(cap_rect) {
                 let caption = ui.painter().layout_no_wrap(
-                    "桌宠休息中 · 百宝袋仍在陪伴".to_string(),
+                    l_loc(
+                        loc,
+                        "桌宠休息中 · 百宝袋仍在陪伴",
+                        "Pet is resting · Paw Bag stays active",
+                    )
+                    .to_string(),
                     tfont(Surface::Stage, TypeRole::Footnote, s),
                     skin.text_secondary,
                 );
@@ -324,7 +399,7 @@ pub(super) fn render_bed_drawer(
             }
             if nest_action_tile_btn(
                 ui,
-                "唤回桌面陪伴",
+                l_loc(loc, "唤回桌面陪伴", "Bring Pet Back"),
                 true,
                 Vec2::new(full_w, 28.0 * s),
                 &skin,
@@ -348,18 +423,19 @@ pub(super) fn render_bowl_drawer(
     commands: &mut Vec<StageCommand>,
     close_drawer: &mut bool,
 ) {
+    let loc = active_locale(ui.ctx());
     let s = active_drawer_scale(ui.ctx());
     let skin = active_desktop_skin(ui.ctx());
     let on_sapphire = ensure_contrast_over(skin.on_accent, skin.sapphire, 4.5);
     let paw_style = PawCushionStyle::from_preset(settings.paw_preset, settings.paw_custom_color);
     drawer_header(
         ui,
-        "猫碗与水杯 · 饮水与养宠管家",
+        l_loc(loc, "猫碗与水杯 · 饮水与养宠管家", "Bowl & Cup · Water & Pet Care"),
         &paw_style,
         false,
         settings.paw_reduce_motion,
         StageCommand::OpenSettingsSection(crate::ui::settings_view::SettingsSection::PetCare),
-        Some("管家设置"),
+        Some(l_loc(loc, "管家设置", "Care Settings")),
         true,
         commands,
         close_drawer,
@@ -391,39 +467,47 @@ pub(super) fn render_bowl_drawer(
                 36.0 * s,
                 |ui| {
                     ui.vertical(|ui| {
+                        let water_main = if loc.is_english() {
+                            format!(
+                                "Water {}/{} cups ({} ml)",
+                                daily.water_cups, settings.water_goal_cups, ml
+                            )
+                        } else {
+                            format!(
+                                "今日饮水 {}/{} 杯（{} ml）",
+                                daily.water_cups, settings.water_goal_cups, ml
+                            )
+                        };
+                        let water_sub = if loc.is_english() {
+                            format!("Gentle reminder every {}m", settings.water_interval_mins)
+                        } else {
+                            format!("每 {} 分钟温和提醒一次", settings.water_interval_mins)
+                        };
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "今日饮水 {}/{} 杯（{} ml）",
-                                    daily.water_cups, settings.water_goal_cups, ml
-                                ))
-                                .font(f_w_main)
-                                .color(skin.text_primary),
+                                egui::RichText::new(water_main)
+                                    .font(f_w_main)
+                                    .color(skin.text_primary),
                             )
                             .truncate(),
                         );
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "每 {} 分钟温和提醒一次",
-                                    settings.water_interval_mins
-                                ))
-                                .font(f_w_sub)
-                                .color(skin.text_secondary),
+                                egui::RichText::new(water_sub)
+                                    .font(f_w_sub)
+                                    .color(skin.text_secondary),
                             )
                             .truncate(),
                         );
                     });
                 },
                 |ui| {
-                    if pill_action_button(
-                        ui,
-                        &format!("+ 喝一杯 ({}ml)", settings.water_cup_ml),
-                        skin.sapphire,
-                        on_sapphire,
-                    )
-                    .clicked()
-                    {
+                    let cup_btn = if loc.is_english() {
+                        format!("+1 Cup ({}ml)", settings.water_cup_ml)
+                    } else {
+                        format!("+ 喝一杯 ({}ml)", settings.water_cup_ml)
+                    };
+                    if pill_action_button(ui, &cup_btn, skin.sapphire, on_sapphire).clicked() {
                         commands.push(StageCommand::DrinkWater);
                         *close_drawer = true;
                     }
@@ -441,16 +525,37 @@ pub(super) fn render_bowl_drawer(
             let office_txt = weather
                 .office
                 .as_ref()
-                .map(|w| format!("办公：{}", w.summary()))
-                .unwrap_or_else(|| "办公天气加载中…".into());
+                .map(|w| {
+                    if loc.is_english() {
+                        format!(
+                            "Work: {} {:.0}° {}",
+                            w.city,
+                            w.temp_c,
+                            weather_cond_en(w.wmo_code)
+                        )
+                    } else {
+                        format!("办公：{}", w.summary())
+                    }
+                })
+                .unwrap_or_else(|| l_loc(loc, "办公天气加载中…", "Loading work weather…").into());
             ui.label(
                 egui::RichText::new(office_txt)
                     .font(f_wea)
                     .color(skin.text_primary),
             );
             if let Some(home) = &weather.home {
+                let home_txt = if loc.is_english() {
+                    format!(
+                        "· Home: {} {:.0}° {}",
+                        home.city,
+                        home.temp_c,
+                        weather_cond_en(home.wmo_code)
+                    )
+                } else {
+                    format!("· 家里：{}", home.summary())
+                };
                 ui.label(
-                    egui::RichText::new(format!("· 家里：{}", home.summary()))
+                    egui::RichText::new(home_txt)
                         .font(f_wea_home)
                         .color(skin.caramel),
                 );
@@ -485,10 +590,17 @@ pub(super) fn render_bowl_drawer(
         ))
         .show(ui, |ui| {
             let f_food = tfont_w(Surface::Stage, TypeRole::Body, Weight::Medium, s);
-            let food_text = format!(
-                "{}：约剩 {}g（够吃 {} 天）",
-                settings.food.brand_note, rem_g, rem_days
-            );
+            let food_text = if loc.is_english() {
+                format!(
+                    "{}: ~{}g left ({}d)",
+                    settings.food.brand_note, rem_g, rem_days
+                )
+            } else {
+                format!(
+                    "{}：约剩 {}g（够吃 {} 天）",
+                    settings.food.brand_note, rem_g, rem_days
+                )
+            };
             split_row_right_first(
                 ui,
                 25.0 * s,
@@ -507,7 +619,7 @@ pub(super) fn render_bowl_drawer(
                     );
                 },
                 |ui| {
-                    if chip_button(ui, "拆新粮重置", false).clicked() {
+                    if chip_button(ui, l_loc(loc, "拆新粮重置", "New Bag"), false).clicked() {
                         commands.push(StageCommand::ResetFoodBag);
                     }
                 },
@@ -516,8 +628,13 @@ pub(super) fn render_bowl_drawer(
 
     ui.add_space(5.0 * s);
     let f_care_hdr = tfont_w(Surface::Stage, TypeRole::Callout, Weight::Medium, s);
+    let care_hdr_txt = if loc.is_english() {
+        format!("{}'s Upcoming Care:", settings.profile.name)
+    } else {
+        format!("{} 的近期护理备忘：", settings.profile.name)
+    };
     ui.label(
-        egui::RichText::new(format!("{} 的近期护理备忘：", settings.profile.name))
+        egui::RichText::new(care_hdr_txt)
             .font(f_care_hdr)
             .color(skin.text_secondary),
     );
@@ -535,9 +652,15 @@ pub(super) fn render_bowl_drawer(
                 let rem = task.days_remaining(today);
                 let due = rem <= 2;
                 let tag = if rem < 0 {
-                    format!("已超期 {} 天", -rem)
+                    if loc.is_english() {
+                        format!("{}d overdue", -rem)
+                    } else {
+                        format!("已超期 {} 天", -rem)
+                    }
                 } else if rem == 0 {
-                    "今天到期".into()
+                    l_loc(loc, "今天到期", "Due today").into()
+                } else if loc.is_english() {
+                    format!("{rem}d left")
                 } else {
                     format!("余 {} 天", rem)
                 };
@@ -556,7 +679,7 @@ pub(super) fn render_bowl_drawer(
                     },
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0 * s;
-                        if chip_button(ui, "已做 ✓", false).clicked() {
+                        if chip_button(ui, l_loc(loc, "已做 ✓", "Done ✓"), false).clicked() {
                             commands.push(StageCommand::MarkCareDone(task.id.clone()));
                         }
                         ui.label(

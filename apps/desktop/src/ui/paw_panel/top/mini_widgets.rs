@@ -137,7 +137,7 @@ pub(crate) fn pick_capsule_wireless_devices<'a>(
 ) -> Vec<&'a BtDevice> {
     let eligible: Vec<&BtDevice> = bt_devices
         .iter()
-        .filter(|d| d.connected && !d.is_receiver_24g)
+        .filter(|d| d.connected && (!d.is_receiver_24g || d.battery.is_some()))
         .collect();
     if eligible.is_empty() {
         return Vec::new();
@@ -268,9 +268,9 @@ pub(crate) fn paint_tiny_battery_glyph(
     }
 }
 
-pub(super) fn active_plugin_capsule<'a>(
-    capsules: &'a [(String, pawkit_core::CapsuleSummary)],
-) -> Option<(&'a str, &'a pawkit_core::CapsuleSummary)> {
+pub(super) fn active_plugin_capsule(
+    capsules: &[(String, pawkit_core::CapsuleSummary)],
+) -> Option<(&str, &pawkit_core::CapsuleSummary)> {
     capsules
         .iter()
         .find(|(_, summary)| !summary.text.trim().is_empty())

@@ -52,7 +52,7 @@ fn stretch_and_groom_gestures_from_all_activities() {
             }
             let semi = stage
                 .current_pixels
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|px| (25..=220).contains(&px[3]))
                 .count();
             max_gesture_semi = max_gesture_semi.max(semi);
@@ -103,7 +103,7 @@ fn stretch_and_groom_gestures_from_all_activities() {
             }
             let semi = stage
                 .current_pixels
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|px| (25..=220).contains(&px[3]))
                 .count();
             max_gesture_semi = max_gesture_semi.max(semi);
@@ -144,7 +144,7 @@ fn stretch_and_groom_gestures_from_all_activities() {
             );
             let semi = stage
                 .current_pixels
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|px| (25..=220).contains(&px[3]))
                 .count();
             assert!(
@@ -612,7 +612,7 @@ fn single_action_pause_and_mouse_gaze_head_eye_tracking() {
             max_gaze_step_diff = max_gaze_step_diff.max(pixel_diff(&prev, &stage.current_pixels));
             let semi = stage
                 .current_pixels
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|px| (25..=220).contains(&px[3]))
                 .count();
             max_gaze_semi = max_gaze_semi.max(semi);

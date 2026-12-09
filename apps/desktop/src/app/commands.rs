@@ -83,7 +83,18 @@ impl CompanionApp {
             | StageCommand::SnapPawToTaskbar
             | StageCommand::ToggleWirelessPin(_)
             | StageCommand::UpdateToolboxConfig(_)
-            | StageCommand::AudioMixer(_)) => self.handle_paw_cmd(cmd),
+            | StageCommand::AudioMixer(_)
+            | StageCommand::StartScreenshot { .. }
+            | StageCommand::ManagePinWindows { .. }
+            | StageCommand::WindowPinAction(_)
+            | StageCommand::ToggleGameMode
+            | StageCommand::ExecuteContextAction(_)
+            | StageCommand::DownloadOfflineTranslateModel
+            | StageCommand::ClearOfflineTranslateModel
+            | StageCommand::CyclePerfTrafficPeriod
+            | StageCommand::TogglePerfShowRemaining
+            | StageCommand::PreviewIslandSound
+            | StageCommand::OpenSoundsFolder) => self.handle_paw_cmd(cmd),
 
             cmd @ (StageCommand::ReviewPetReminder(_)
             | StageCommand::ResolveReminder { .. }
@@ -98,6 +109,8 @@ impl CompanionApp {
             | StageCommand::OpenMessenger(_)
             | StageCommand::IgnoreMessenger(_)
             | StageCommand::MediaControl(_)
+            | StageCommand::SetMusicPinnedSource(_)
+            | StageCommand::ToggleMusicIgnoredSource(_)
             | StageCommand::RefreshWeather
             | StageCommand::CopyOtp(_)
             | StageCommand::TestMailConnection(_)
@@ -110,8 +123,17 @@ impl CompanionApp {
             | StageCommand::RemoveLocalCalendarEvent(_)) => self.handle_assist_cmd(cmd),
 
             cmd @ (StageCommand::RegenerateNoticeApiToken
+            | StageCommand::RegenerateScriptNotifyToken
+            | StageCommand::RegenerateMcpToken
+            | StageCommand::CreateNamedApiToken { .. }
+            | StageCommand::SetNamedApiTokenPaused { .. }
+            | StageCommand::UpdateNamedApiTokenCaps { .. }
+            | StageCommand::RegenerateNamedApiToken(_)
+            | StageCommand::RevokeNamedApiToken(_)
+            | StageCommand::TestMcpConnection
             | StageCommand::ExportConfigBackup
             | StageCommand::ImportConfigBackup
+            | StageCommand::ExportDiagnosticsZip
             | StageCommand::SetPluginEnabled { .. }
             | StageCommand::ReloadPlugins
             | StageCommand::OpenPluginPanel(_)

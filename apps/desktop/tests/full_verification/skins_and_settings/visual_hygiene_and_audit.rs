@@ -18,14 +18,16 @@ fn twelve_ui_motions_end_to_end_and_idle_zero_cpu_settlement() {
     let ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&ctx);
 
-    let mut settings = Settings::default();
-    settings.desktop_skin = DesktopSkinPreset::MochaNight;
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_reduce_motion = false;
+    let settings = Settings {
+        desktop_skin: DesktopSkinPreset::MochaNight,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_reduce_motion: false,
+        water_goal_cups: 8,
+        ..Settings::default()
+    };
 
     let mut daily = DailyState::load("2026-11-19");
     daily.water_cups = 7;
-    settings.water_goal_cups = 8;
 
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -329,11 +331,13 @@ fn buttons_and_capsules_have_zero_white_halos_or_unfeathered_sheen_meshes() {
         DesktopSkinPreset::MistMica,
     ] {
         let skin = DesktopSkinPalette::resolve(preset, 9 * 60 + 11, preset == DesktopSkinPreset::ClassicBlack);
-        let mut settings = Settings::default();
-        settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-        settings.paw_reduce_motion = true;
-        settings.desktop_skin = preset;
-        settings.paw_enabled_tabs = PawTab::ALL.to_vec();
+        let settings = Settings {
+            paw_anchor_mode: PawAnchorMode::TopFixed,
+            paw_reduce_motion: true,
+            desktop_skin: preset,
+            paw_enabled_tabs: PawTab::ALL.to_vec(),
+            ..Settings::default()
+        };
         let mut daily = DailyState::default();
         let mut panel = PawPanelState::default();
         let ctx = egui::Context::default();
@@ -588,11 +592,13 @@ fn paper_ink_single_axis_and_deboxed_canvas_have_zero_foreign_color_nesting() {
         DesktopSkinPreset::WarmPorcelain,
     ] {
         let skin = DesktopSkinPalette::resolve(preset, 10 * 60 + 30, preset == DesktopSkinPreset::ClassicBlack);
-        let mut settings = Settings::default();
-        settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-        settings.paw_reduce_motion = true;
-        settings.desktop_skin = preset;
-        settings.paw_enabled_tabs = PawTab::ALL.to_vec();
+        let settings = Settings {
+            paw_anchor_mode: PawAnchorMode::TopFixed,
+            paw_reduce_motion: true,
+            desktop_skin: preset,
+            paw_enabled_tabs: PawTab::ALL.to_vec(),
+            ..Settings::default()
+        };
         let mut daily = DailyState::default();
         let mut panel = PawPanelState::default();
         let ctx = egui::Context::default();
@@ -837,14 +843,16 @@ fn codebase_has_zero_reference_brand_leaks_and_fixes_weather_and_care_geometry()
     for scale in [1.0_f32, 0.65_f32] {
         let ctx = egui::Context::default();
         pawkit::ui::theme::install_fonts_and_theme(&ctx);
-        let mut settings = Settings::default();
-        settings.stage_scale = scale;
-        settings.desktop_skin = DesktopSkinPreset::ClassicBlack;
-        settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-        settings.paw_reduce_motion = true;
-        settings.paw_enabled_tabs = PawTab::ALL.to_vec();
-        settings.paw_default_tab = PawTab::Weather;
-        settings.weather_enabled = true;
+        let settings = Settings {
+            stage_scale: scale,
+            desktop_skin: DesktopSkinPreset::ClassicBlack,
+            paw_anchor_mode: PawAnchorMode::TopFixed,
+            paw_reduce_motion: true,
+            paw_enabled_tabs: PawTab::ALL.to_vec(),
+            paw_default_tab: PawTab::Weather,
+            weather_enabled: true,
+            ..Settings::default()
+        };
         let mut daily = DailyState::default();
         let mut panel = PawPanelState::default();
         panel.open_with_tab(Some(PawTab::Weather), PawTab::Weather);
@@ -1034,13 +1042,15 @@ fn codebase_has_zero_reference_brand_leaks_and_fixes_weather_and_care_geometry()
     // 3. 养护页 6 项任务在 scroll=0 下严禁第 5 行半截「已做」按钮露头
     let care_ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&care_ctx);
-    let mut care_settings = Settings::default();
-    care_settings.stage_scale = 1.0;
-    care_settings.desktop_skin = DesktopSkinPreset::ClassicBlack;
-    care_settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    care_settings.paw_reduce_motion = true;
-    care_settings.paw_enabled_tabs = PawTab::ALL.to_vec();
-    care_settings.paw_default_tab = PawTab::Care;
+    let care_settings = Settings {
+        stage_scale: 1.0,
+        desktop_skin: DesktopSkinPreset::ClassicBlack,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_reduce_motion: true,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        paw_default_tab: PawTab::Care,
+        ..Settings::default()
+    };
     assert_eq!(
         care_settings.care_tasks.iter().filter(|t| t.enabled).count(),
         6,

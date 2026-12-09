@@ -12,6 +12,7 @@ impl Settings {
             &mut self.active_petpack_dir,
             &mut self.lyrics_local_dir,
             &mut self.calendar_local_ics_path,
+            &mut self.island_sound.custom_wav_path,
         ] {
             if let Some(remapped) =
                 pawkit_core::fs_util::remap_legacy_data_path(field, active_data_dir)
@@ -64,6 +65,18 @@ impl Settings {
                 self.paw_enabled_tabs.push(PawTab::Toolbox);
             }
         }
+        let mut migrated_perf_tab = false;
+        if !self.perf_tab_migrated_v1 {
+            self.perf_tab_migrated_v1 = true;
+            migrated_perf_tab = true;
+            if self.perf_monitor_enabled && !self.paw_enabled_tabs.contains(&PawTab::Perf) {
+                if let Some(tb_idx) = self.paw_enabled_tabs.iter().position(|t| *t == PawTab::Toolbox) {
+                    self.paw_enabled_tabs.insert(tb_idx, PawTab::Perf);
+                } else {
+                    self.paw_enabled_tabs.push(PawTab::Perf);
+                }
+            }
+        }
         let migrated_schema_v2 = self.schema_version < SETTINGS_SCHEMA_VERSION;
         if migrated_schema_v2 {
             self.schema_version = SETTINGS_SCHEMA_VERSION;
@@ -73,6 +86,7 @@ impl Settings {
             || migrated_ai_tab
             || migrated_wireless_tab
             || migrated_toolbox_tab
+            || migrated_perf_tab
             || migrated_schema_v2
     }
 
@@ -121,6 +135,8 @@ impl Settings {
         self.ai_quota.sanitize();
         self.ai_sessions.sanitize();
         self.toolbox.sanitize();
+        self.island_sound.sanitize();
+        crate::assist::perf_monitor::sanitize_capsule_perf_metrics(&mut self.capsule_perf_metrics);
         self.paw_enabled_tabs = self.effective_paw_enabled_tabs();
         if !self.paw_enabled_tabs.contains(&self.paw_default_tab) {
             self.paw_default_tab = self.paw_enabled_tabs[0];

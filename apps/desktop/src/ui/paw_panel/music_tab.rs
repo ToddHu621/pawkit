@@ -130,6 +130,19 @@ impl PawPanelState {
                         self.music_gesture_trail.push(p0);
                     }
                 }
+                if cov_resp.hovered() {
+                    super::mark_panel_wheel_owned(ui.ctx());
+                    let wheel = ui.input(|i| i.raw_scroll_delta.y);
+                    if wheel.abs() > 0.5 {
+                        let cur = eff_vol.map(|(v, _)| v).unwrap_or(50) as i32;
+                        let step = if wheel > 0.0 { 4 } else { -4 };
+                        let next = (cur + step).clamp(0, 100) as u32;
+                        self.music_volume_ui = Some((next, next == 0));
+                        self.music_volume_quiet_until =
+                            Some(now_inst + Duration::from_millis(900));
+                        pending_media_cmd = Some(MediaTransport::SetVolume(next));
+                    }
+                }
 
                 let info_w = ui.available_width().max(1.0);
                 let src_label = friendly_media_source(&media.source);
@@ -156,19 +169,142 @@ impl PawPanelState {
 
                         let artist = format_clean_artist_line(&media.artist);
                         let artist_line = match (artist.is_empty(), src_label.is_empty()) {
-                            (true, _) => src_label,
+                            (true, _) => src_label.clone(),
                             (false, true) => artist,
                             (false, false) => format!("{artist} · {src_label}"),
                         };
-                        if !artist_line.is_empty() {
-                            paint_single_line_text(
-                                ui,
-                                &artist_line,
-                                TypeRole::Callout,
-                                Weight::Regular,
-                                theme.text_secondary,
-                                13.0 * s,
+                        let avail_sources = super::active_media_sources(ctx);
+                        let has_multi_sources = avail_sources.len() > 1
+                            || body.settings.music_pinned_app.is_some();
+                        let live_fft = if media.playing && !reduce_motion {
+                            crate::shell::env_sense::live_spectrum_bands()
+                        } else {
+                            None
+                        };
+                        if !artist_line.is_empty() || has_multi_sources || live_fft.is_some() {
+                            let (art_row, _) = ui.allocate_exact_size(
+                                Vec2::new(info_w, 13.5 * s),
+                                Sense::hover(),
                             );
+                            let mut right_cursor = art_row.right();
+                            if let Some(bands) = live_fft {
+                                let bar_cnt = 12usize;
+                                let eq_w = 34.0 * s;
+                                let eq_h = 9.5 * s;
+                                let eq_r = Rect::from_min_size(
+                                    Pos2::new(
+                                        right_cursor - eq_w,
+                                        art_row.center().y - eq_h * 0.5,
+                                    ),
+                                    Vec2::new(eq_w, eq_h),
+                                );
+                                let step = eq_w / bar_cnt as f32;
+                                for i in 0..bar_cnt {
+                                    let band_idx = (i * 16) / bar_cnt;
+                                    let lvl = bands[band_idx].clamp(0.08, 1.0);
+                                    let bh = (eq_h * lvl).max(1.5 * s);
+                                    let bx = eq_r.left() + i as f32 * step;
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(
+                                            Pos2::new(bx, eq_r.bottom() - bh),
+                                            Vec2::new((step * 0.62).max(1.2), bh),
+                                        ),
+                                        0.7 * s,
+                                        theme.accent.gamma_multiply(0.85),
+                                    );
+                                }
+                                right_cursor = eq_r.left() - 4.0 * s;
+                                out.animating = true;
+                            }
+                            if has_multi_sources {
+                                let pinned_now = body.settings.music_pinned_app.is_some();
+                                let pill_txt = if pinned_now {
+                                    "已锁定"
+                                } else {
+                                    "切源"
+                                };
+                                let pill_g = ui.painter().layout_no_wrap(
+                                    pill_txt.to_owned(),
+                                    tfont(Surface::Panel, TypeRole::Caption, s),
+                                    if pinned_now { theme.accent } else { theme.text_secondary },
+                                );
+                                let pw = pill_g.size().x + 8.0 * s;
+                                let pr = Rect::from_min_size(
+                                    Pos2::new(right_cursor - pw, art_row.top()),
+                                    Vec2::new(pw, art_row.height()),
+                                );
+                                let p_resp = ui
+                                    .interact(pr, ui.id().with("music_source_switch"), Sense::click())
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                if p_resp.hovered() || pinned_now {
+                                    ui.painter().rect_filled(
+                                        pr,
+                                        4.0 * s,
+                                        theme.accent.gamma_multiply(if pinned_now { 0.20 } else { 0.12 }),
+                                    );
+                                }
+                                paint_crisp_galley(
+                                    ui.painter(),
+                                    pr.center() - pill_g.mesh_bounds.center().to_vec2(),
+                                    pill_g,
+                                    if pinned_now { theme.accent } else { theme.text_secondary },
+                                );
+                                if p_resp.clicked() {
+                                    if pinned_now && avail_sources.len() <= 1 {
+                                        out.commands
+                                            .push(StageCommand::SetMusicPinnedSource(None));
+                                    } else if !avail_sources.is_empty() {
+                                        let cur_idx = avail_sources
+                                            .iter()
+                                            .position(|src| src.source.eq_ignore_ascii_case(&media.source))
+                                            .unwrap_or(0);
+                                        let next_idx = (cur_idx + 1) % avail_sources.len();
+                                        let next_src = avail_sources[next_idx].source.clone();
+                                        if pinned_now
+                                            && body
+                                                .settings
+                                                .music_pinned_app
+                                                .as_deref()
+                                                .is_some_and(|p| p.eq_ignore_ascii_case(&next_src))
+                                        {
+                                            out.commands
+                                                .push(StageCommand::SetMusicPinnedSource(None));
+                                        } else {
+                                            out.commands.push(StageCommand::SetMusicPinnedSource(
+                                                Some(next_src),
+                                            ));
+                                        }
+                                    }
+                                } else if p_resp.secondary_clicked() && !media.source.trim().is_empty() {
+                                    out.commands.push(StageCommand::ToggleMusicIgnoredSource(
+                                        media.source.clone(),
+                                    ));
+                                }
+                                right_cursor = pr.left() - 4.0 * s;
+                            }
+                            if !artist_line.is_empty() {
+                                let text_w = (right_cursor - art_row.left()).max(24.0 * s);
+                                let text_rect = Rect::from_min_size(
+                                    art_row.min,
+                                    Vec2::new(text_w, art_row.height()),
+                                );
+                                let g = super::tab_helpers::fit_single_line_galley(
+                                    ui.painter(),
+                                    &artist_line,
+                                    tfont(Surface::Panel, TypeRole::Callout, s),
+                                    theme.text_secondary,
+                                    text_w,
+                                );
+                                paint_crisp_galley(
+                                    &ui.painter().with_clip_rect(text_rect),
+                                    Pos2::new(
+                                        text_rect.left(),
+                                        text_rect.center().y - g.mesh_bounds.center().y,
+                                    ),
+                                    g,
+                                    theme.text_secondary,
+                                );
+                            }
                         }
 
                         if body.settings.lyrics_enabled && !lyrics_open {
@@ -266,6 +402,7 @@ impl PawPanelState {
             );
             center_ui.spacing_mut().item_spacing.x = gap_mid;
             if paint_skip_btn(&mut center_ui, -1.0, s, "上一首", &skin).clicked() {
+                self.music_seek_preview = None;
                 pending_media_cmd = Some(MediaTransport::Prev);
             }
             if paint_play_morph_btn(
@@ -280,6 +417,7 @@ impl PawPanelState {
                 pending_media_cmd = Some(MediaTransport::Toggle);
             }
             if paint_skip_btn(&mut center_ui, 1.0, s, "下一首", &skin).clicked() {
+                self.music_seek_preview = None;
                 pending_media_cmd = Some(MediaTransport::Next);
             }
 
@@ -480,9 +618,11 @@ impl PawPanelState {
                     if let Some(cur) = cur_opt {
                         let dx = cur.x - origin.x;
                         if dx >= 24.0 * s {
+                            self.music_seek_preview = None;
                             out.commands
                                 .push(StageCommand::MediaControl(MediaTransport::Next));
                         } else if dx <= -24.0 * s {
+                            self.music_seek_preview = None;
                             out.commands
                                 .push(StageCommand::MediaControl(MediaTransport::Prev));
                         }
@@ -726,7 +866,7 @@ impl PawPanelState {
             self.music_seek_preview = Some((
                 track_key.to_owned(),
                 target_secs,
-                now_inst + Duration::from_millis(1800),
+                now_inst + Duration::from_millis(2500),
             ));
             if commit_seek {
                 *pending_media_cmd = Some(MediaTransport::Seek(target_secs));

@@ -304,7 +304,7 @@ pub(crate) fn read_from_dir(
 
     let mut seen = HashSet::new();
     let mut latest: Option<ClaudeCacheSnapshot> = None;
-    for (bucket, head) in index[INDEX_HEADER..].chunks_exact(4).enumerate() {
+    for (bucket, head) in index[INDEX_HEADER..].as_chunks::<4>().0.iter().enumerate() {
         let mut address = u32_at(head, 0)?;
         while address != 0 && seen.len() < MAX_HASH_WALK && seen.insert(address) {
             let Some(entry) = cache.stream(address, 256) else {
@@ -319,7 +319,7 @@ pub(crate) fn read_from_dir(
                 if cache
                     .bytes("index", (INDEX_HEADER + bucket * 4) as u64, 4)?
                     .as_slice()
-                    != head
+                    != head.as_slice()
                 {
                     break;
                 }
@@ -414,7 +414,7 @@ pub(crate) fn write_fixture_with_headers(
     metadata[16..24].copy_from_slice(&filetime);
     metadata[24..28].copy_from_slice(&(headers.len() as u32).to_le_bytes());
     metadata.extend_from_slice(headers);
-    while metadata.len() % 4 != 0 {
+    while !metadata.len().is_multiple_of(4) {
         metadata.push(0);
     }
     let payload_size = (metadata.len() - 4) as u32;

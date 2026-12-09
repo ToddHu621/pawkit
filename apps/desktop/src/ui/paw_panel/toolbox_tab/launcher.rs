@@ -1,4 +1,4 @@
-//! 一级页面：舒展 3 列柔彩网格启动器（仅展示实际已安装的小工具，绝不渲染空占位「预留」格）。
+//! 一级页面：舒展 4 列柔彩网格启动器（仅展示实际已安装的小工具，空位自然留白，绝不渲染「预留」占位）。
 
 use super::super::assistant_tabs::fit_single_line_galley;
 use super::super::*;
@@ -11,7 +11,7 @@ use super::ToolboxUiState;
 use crate::assist::toolbox_data::ToolboxTool;
 use crate::ui::theme::{tfont_w, Surface, TypeRole, Weight};
 
-/// 一级页面：3 列宽裕柔彩卡片启动器（<=3 个工具居中单行，4..=6 个工具 3×2 网格，7+ 自动纵向滚动）。
+/// 一级页面：4 列宽裕柔彩卡片启动器（<=4 个工具居中单行，5..=8 个工具 2×4 网格，空位自然留白，9+ 自动纵向滚动）。
 pub(super) fn render_toolbox_launcher(
     state: &mut ToolboxUiState,
     ui: &mut egui::Ui,
@@ -62,7 +62,7 @@ pub(super) fn render_toolbox_launcher(
 
     let mut clicked_tool: Option<ToolboxTool> = None;
 
-    let cols = 3usize;
+    let cols = 4usize;
     let total_cells = installed.len();
     let rows = total_cells.div_ceil(cols);
     let card_h = (avail_h - 1.0 * s).max(86.0 * s);
@@ -189,7 +189,7 @@ pub(super) fn render_toolbox_launcher(
             &caption,
             font,
             txt_col,
-            (cell_r.width() - 10.0 * s).max(36.0 * s),
+            (cell_r.width() - 8.0 * s).max(36.0 * s),
         );
         paint_crisp_galley(
             ui.painter(),

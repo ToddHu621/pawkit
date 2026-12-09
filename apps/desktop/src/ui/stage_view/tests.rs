@@ -218,13 +218,17 @@ mod pet_reminder_tests {
         for scale in [0.65, 1.0, 1.25] {
             let ctx = egui::Context::default();
             crate::ui::theme::install_fonts_and_theme(&ctx);
-            let mut settings = Settings::default();
-            settings.stage_scale = scale;
+            let mut settings = Settings {
+                stage_scale: scale,
+                ..Default::default()
+            };
             settings.reminder_routing.health = Some(ReminderRoute::Pet);
-            let mut renderer = StageRenderer::default();
-            renderer.hide_beside_paw = true;
-            renderer.pet_reminder_surfaces = Some((true, false));
-            renderer.viewport = Some(StageViewport::for_desktop(340.0, false, scale, false));
+            let mut renderer = StageRenderer {
+                hide_beside_paw: true,
+                pet_reminder_surfaces: Some((true, false)),
+                viewport: Some(StageViewport::for_desktop(340.0, false, scale, false)),
+                ..Default::default()
+            };
             let viewport = renderer.visible_desktop_viewport(&stage, false).unwrap();
             let pointer = Pos2::new(
                 cat_point[0] as f32 - viewport.cam_x,
@@ -307,13 +311,15 @@ mod pet_reminder_tests {
         } else {
             AssetPaths::discover().unwrap()
         };
-        let mut settings = Settings::default();
-        settings.office_mode = true;
-        settings.compact_mode = false;
-        settings.stage_scale = 0.6;
-        settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-        settings.paw_visibility = PawVisibility::Hidden;
-        settings.paw_reduce_motion = true;
+        let mut settings = Settings {
+            office_mode: true,
+            compact_mode: false,
+            stage_scale: 0.6,
+            paw_anchor_mode: PawAnchorMode::TopFixed,
+            paw_visibility: PawVisibility::Hidden,
+            paw_reduce_motion: true,
+            ..Default::default()
+        };
         if siamese.is_dir() {
             settings.active_petpack_dir = siamese.to_string_lossy().into_owned();
         }

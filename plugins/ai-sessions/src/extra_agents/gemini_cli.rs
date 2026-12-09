@@ -65,7 +65,7 @@ impl ExtraAgentsEngine {
                 }
             }
         }
-        raw_files.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+        raw_files.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
 
         // 按重复后缀去重（保留最新文件），灵感来自 open-vibe-island
         let mut seen_suffixes: HashSet<String> = HashSet::new();
@@ -161,6 +161,7 @@ impl ExtraAgentsEngine {
                 cwd: None,
                 phase,
                 blocked_reason: reason,
+                notice: None,
                 started_ts,
                 updated_ts,
             },
@@ -238,6 +239,7 @@ impl ExtraAgentsEngine {
                         cwd: None,
                         phase,
                         blocked_reason: reason,
+                        notice: None,
                         started_ts: ts,
                         updated_ts: ts,
                     },

@@ -37,7 +37,7 @@ jobs:
         run: cargo test --locked --workspace
 
       - name: Run clippy on workspace crates
-        run: cargo clippy --locked --workspace --all-targets --no-deps
+        run: cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
 
   msrv-check:
     name: MSRV Check (Rust 1.88.0)

@@ -116,7 +116,7 @@ fn perch_gait(p: WindowPerch, paws: bool) -> Option<(Gait, [f32; 2])> {
                 0.0,
             ],
         )),
-        PerchPhase::Climb if paws => Some((
+        PerchPhase::Climb | PerchPhase::Crest if paws => Some((
             Gait::Ledge(if p.left() {
                 TrailSurface::Right
             } else {
@@ -207,6 +207,17 @@ impl CompanionApp {
 
     fn trail_feet(&self, gait: Gait, rear_offset: [f32; 2]) -> Option<[f32; 2]> {
         let (ground, _, scale) = self.perch_world()?;
+        if let Gait::Ledge(TrailSurface::Left | TrailSurface::Right) = gait {
+            let perch = self.stage.window_perch?;
+            if matches!(perch.phase(), PerchPhase::Crest | PerchPhase::Catch) {
+                // 翻越窗角期间继续沿竖边向上补齐脚印直至转角附近，同时为顶角首枚脚印留出柔和净距防叠印/裁剪。
+                let drop = perch.crest_wall_drop().unwrap_or(0.0);
+                let top_y = ground[1] as f32 + perch.target()[1] as f32 * scale as f32;
+                let y = top_y + (drop as f32 * scale as f32);
+                let x = ground[0] as f32 + (perch.offset()[0] as f32 + rear_offset[0]) * scale as f32;
+                return Some([x, y]);
+            }
+        }
         let offset = match gait {
             Gait::Daily => [0.0; 2],
             Gait::Fetch => self.stage.bag_chase?.offset(),
@@ -261,7 +272,15 @@ impl CompanionApp {
                         dpi,
                         pet_ppp: contact.pet_ppp,
                     };
-                    emit(frame.ledge_step(contact.feet, end));
+                    let mut step = frame.ledge_step(contact.feet, end);
+                    if matches!(surface, TrailSurface::Left | TrailSurface::Right) {
+                        // 转角顶沿首枚脚印居中在 y ≈ 4*art_scale，侧边脚印停在 11*art_scale 处恰好衔接成匀称步距且不与顶角叠印。
+                        let art_s = trail_art_scale(frame.pet_ppp, frame.dpi);
+                        let corner_clear = 11.0 * art_s;
+                        step.from[1] = step.from[1].max(corner_clear);
+                        step.to[1] = step.to[1].max(corner_clear);
+                    }
+                    emit(step);
                 }
                 _ => {
                     let monitors = self.monitor_areas.snapshot();
@@ -288,7 +307,15 @@ impl CompanionApp {
                 }
             }
         } else {
-            self.trails.overlay.break_path();
+            let preserve_paused_rail_path = self.stage.window_perch.is_some_and(|p| {
+                p.phase() == PerchPhase::StepIn
+                    && (p.paused_on_rail() || self.main_fullscreen_hidden)
+            });
+            if preserve_paused_rail_path {
+                self.trails.overlay.touch_active_path(seconds);
+            } else {
+                self.trails.overlay.break_path();
+            }
         }
         let dark = self
             .settings
@@ -411,7 +438,7 @@ mod tests {
                             final_step = (b - a).abs();
                         }
                     }
-                    PerchPhase::Climb => {
+                    PerchPhase::Climb | PerchPhase::Crest => {
                         assert_eq!(
                             sampled.map(|s| s.0),
                             Some(Gait::Ledge(if left {

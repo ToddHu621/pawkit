@@ -6,6 +6,7 @@ use super::{
     PbTrackState, UpsertArgs, COLD_TAIL_WINDOW_BYTES, LOOKBACK_SECS, MAX_JSONL_LINE_BYTES,
 };
 use crate::codex::ScanOutcome;
+use crate::notice::{SessionNotice, SessionNoticeKind as Kind};
 use crate::model::{
     parse_flexible_timestamp, sanitize_thread_id, truncate_chars, AgentProvider, SessionKey,
     SessionOrigin, SessionPhase,
@@ -31,7 +32,7 @@ impl ExtraAgentsEngine {
         let cutoff_ts = now_ts.saturating_sub(LOOKBACK_SECS);
         let mut files: Vec<(PathBuf, i64, u32)> = Vec::new();
         walk_jsonl_files(dir, cutoff_ts, 2, 128, &mut files);
-        files.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+        files.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
         files.truncate(16);
 
         for (path, mtime_ts, _) in files.into_iter().rev() {
@@ -84,6 +85,9 @@ impl ExtraAgentsEngine {
                     .trim()
                     .to_ascii_lowercase();
                 let mut title = None;
+                let turn = v.get("turn_id").or_else(|| v.get("generation_id")).and_then(Value::as_str);
+                let request_id = v.get("request_id").and_then(Value::as_str);
+                let mut notice = None;
                 let update = match role.as_str() {
                     "user" => {
                         if !has_title {
@@ -98,15 +102,16 @@ impl ExtraAgentsEngine {
                         Some((SessionPhase::Running, None))
                     }
                     "approval" | "permission" | "question" => {
-                        let reason = v
-                            .get("reason")
-                            .or_else(|| v.get("question"))
-                            .and_then(|x| x.as_str())
-                            .map(|s| truncate_chars(s, 72))
-                            .unwrap_or_else(|| "等待你的确认".into());
-                        Some((SessionPhase::Blocked, Some(reason)))
+                        let item = if role == "question" {
+                            SessionNotice::question(turn, request_id, &v)
+                        } else {
+                            SessionNotice::new(Kind::Approval, turn, request_id)
+                        };
+                        let label = item.kind.label();
+                        notice = Some(item);
+                        Some((SessionPhase::Blocked, Some(label.into())))
                     }
-                    "assistant" => Some((SessionPhase::Completed, None)),
+                    "response_complete" | "post_cascade_response" => Some((SessionPhase::Completed, None)),
                     _ => None,
                 };
                 if let Some((phase, reason)) = update {
@@ -118,6 +123,7 @@ impl ExtraAgentsEngine {
                             cwd: v.get("cwd").and_then(|x| x.as_str()).map(str::to_string),
                             phase,
                             blocked_reason: reason,
+                            notice,
                             started_ts: ts,
                             updated_ts: ts,
                         },
@@ -156,7 +162,7 @@ impl ExtraAgentsEngine {
                 pbs.push((p, len, ts, ns));
             }
         }
-        pbs.sort_by(|a, b| (b.2, b.3).cmp(&(a.2, a.3)));
+        pbs.sort_by_key(|a| std::cmp::Reverse((a.2, a.3)));
         pbs.truncate(32);
 
         for (path, len, mtime_ts, mtime_ns) in pbs {
@@ -220,6 +226,7 @@ impl ExtraAgentsEngine {
                         cwd: None,
                         phase: SessionPhase::Running,
                         blocked_reason: None,
+                        notice: None,
                         started_ts: now_ts,
                         updated_ts: now_ts,
                     },
@@ -246,8 +253,9 @@ impl ExtraAgentsEngine {
                             origin: SessionOrigin::Ide,
                             title: Some(format!("Windsurf Cascade · {short}")),
                             cwd: None,
-                            phase: SessionPhase::Completed,
+                            phase: SessionPhase::Uncertain,
                             blocked_reason: None,
+                            notice: None,
                             started_ts: last_growth_ts,
                             updated_ts: now_ts,
                         },

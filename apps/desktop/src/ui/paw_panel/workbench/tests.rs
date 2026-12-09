@@ -6,8 +6,10 @@ fn header_settings_route_to_the_current_function() {
     use SettingsSection::*;
     let destinations = [
         Lyrics, Todos, Hydration, FocusTimer, Sedentary, Weather,
-        Calendar, Shelf, Clipboard, Mail, AiQuota, PetCare, Wireless, StockWatch, Plugins,
+        Calendar, Shelf, Clipboard, Mail, AiQuota, PetCare, Wireless, StockWatch, PerfMonitor,
+        Plugins,
     ];
+    assert_eq!(PawTab::ALL.len(), destinations.len());
     for (tab, destination) in PawTab::ALL.into_iter().zip(destinations) {
         assert!(matches!(
             workbench_settings_command(tab, None, false),
@@ -125,8 +127,10 @@ fn visual_pages_keep_health_and_storage_tabs_independent() {
 
 #[test]
 fn workbench_stepping_cycles_across_builtin_tabs_and_plugin_panels() {
-    let mut state = PawPanelState::default();
-    state.active_tab = PawTab::Music;
+    let mut state = PawPanelState {
+        active_tab: PawTab::Music,
+        ..Default::default()
+    };
     let enabled = [PawTab::Music, PawTab::Todo];
     state.set_plugin_panels(
         vec![
@@ -317,8 +321,10 @@ fn ios26_liquid_glass_dock_lens_glides_and_settles_to_zero_cpu() {
     crate::ui::theme::install_fonts_and_theme(&ctx);
     crate::ui::theme::set_desktop_skin(&ctx, DesktopSkinPalette::liquid_glass());
     let pages = build_visual_pages(&PawTab::CORE_PRESET, None, PawTab::Music);
-    let mut panel = PawPanelState::default();
-    panel.active_tab = PawTab::Music;
+    let mut panel = PawPanelState {
+        active_tab: PawTab::Music,
+        ..Default::default()
+    };
     let panel_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 180.0));
 
     let run_dock = |panel: &mut PawPanelState| -> PawFrameOutput {
@@ -387,8 +393,10 @@ fn dock_omits_active_indicator_dot_and_stock_detail_header_omits_back_pill() {
     for preset in [DesktopSkinPreset::LiquidGlass, DesktopSkinPreset::WarmPorcelain, DesktopSkinPreset::ClassicBlack] {
         let skin = DesktopSkinPalette::resolve(preset, 600, false);
         crate::ui::theme::set_desktop_skin(&ctx, skin);
-        let mut panel = PawPanelState::default();
-        panel.active_tab = PawTab::Music;
+        let mut panel = PawPanelState {
+            active_tab: PawTab::Music,
+            ..Default::default()
+        };
         let full = ctx.run(
             egui::RawInput {
                 screen_rect: Some(panel_rect),
@@ -446,8 +454,10 @@ fn dock_omits_active_indicator_dot_and_stock_detail_header_omits_back_pill() {
     let weather = WeatherPairSnapshot::default();
     let style = PawCushionStyle::from_paw_color(settings.effective_paw_color());
     let now = chrono::Local.with_ymd_and_hms(2026, 11, 26, 14, 30, 0).unwrap();
-    let mut panel = PawPanelState::default();
-    panel.active_tab = PawTab::Stock;
+    let mut panel = PawPanelState {
+        active_tab: PawTab::Stock,
+        ..Default::default()
+    };
 
     let render_stock_hdr = |panel: &mut PawPanelState, daily: &mut DailyState| {
         ctx.run(
@@ -694,8 +704,10 @@ fn renamed_headers_stock_status_pill_and_dock_mist_blue_highlight_render_cleanly
             assert_ne!(expected_bg, skin.selected_pill);
         }
 
-        let mut dock_panel = PawPanelState::default();
-        dock_panel.active_tab = PawTab::Stock;
+        let mut dock_panel = PawPanelState {
+            active_tab: PawTab::Stock,
+            ..Default::default()
+        };
         let dock_out = ctx.run(
             egui::RawInput {
                 screen_rect: Some(panel_rect),
@@ -789,8 +801,10 @@ fn todo_header_renders_progress_beside_title_only_when_tasks_exist() {
     // 2026-11-28 is Saturday (weekday bit 5)
     let now = chrono::Local.with_ymd_and_hms(2026, 11, 28, 21, 43, 0).unwrap();
     let today_str = now.date_naive().to_string();
-    let mut panel = PawPanelState::default();
-    panel.active_tab = PawTab::Todo;
+    let mut panel = PawPanelState {
+        active_tab: PawTab::Todo,
+        ..Default::default()
+    };
 
     let render_todo_hdr = |panel: &mut PawPanelState, daily: &mut DailyState| {
         ctx.run(
@@ -898,7 +912,7 @@ fn ai_workbench_header_keeps_14_tabs_hides_pill_when_disabled_and_switches_subta
         }
     }
 
-    assert_eq!(PawTab::ALL.len(), 15, "AI 会话合并入 AI 页签，加上百宝袋小工具箱共维持 15 项");
+    assert_eq!(PawTab::ALL.len(), 16, "AI 会话合并入 AI 页签，加上性能监控与百宝袋小工具箱共维持 16 项");
 
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
@@ -976,8 +990,10 @@ fn ai_workbench_header_keeps_14_tabs_hides_pill_when_disabled_and_switches_subta
         paw_reduce_motion: true,
         ..Default::default()
     };
-    let mut panel = PawPanelState::default();
-    panel.active_tab = PawTab::AiQuota;
+    let mut panel = PawPanelState {
+        active_tab: PawTab::AiQuota,
+        ..Default::default()
+    };
     assert_eq!(panel.effective_ai_subtab(&settings), AiSubTab::Quota);
     let out_off = render_ai_hdr(&mut panel, &settings, &mut daily, vec![]);
     assert!(find_text_rect(&out_off, "AI 额度").is_some());
@@ -1154,8 +1170,10 @@ fn toolbox_headers_render_single_contextual_action_and_keep_clock_centered() {
             .collect()
     };
 
-    let mut ref_panel = PawPanelState::default();
-    ref_panel.active_tab = PawTab::Music;
+    let mut ref_panel = PawPanelState {
+        active_tab: PawTab::Music,
+        ..Default::default()
+    };
     let ref_texts = collect_texts(&render_hdr(&mut ref_panel, &mut daily, vec![]));
     let (ref_date, ref_date_base) = ref_texts
         .iter()
@@ -1166,8 +1184,10 @@ fn toolbox_headers_render_single_contextual_action_and_keep_clock_centered() {
         .find_map(|(t, r, b)| (t == "14:21").then_some((*r, *b)))
         .expect("参考页应渲染时间");
 
-    let mut panel = PawPanelState::default();
-    panel.active_tab = PawTab::Toolbox;
+    let mut panel = PawPanelState {
+        active_tab: PawTab::Toolbox,
+        ..Default::default()
+    };
     panel.toolbox_state.store_loaded = true;
     panel.toolbox_state.stopwatch.start_or_pause();
     panel.toolbox_state.stopwatch.record_lap();
@@ -1175,12 +1195,13 @@ fn toolbox_headers_render_single_contextual_action_and_keep_clock_centered() {
         .toolbox_state
         .set_pinned_in_capsule(ToolboxTool::Salary, true);
 
-    let subpage_cases: [(
-        &str,
+    type ToolboxSubpageCase = (
+        &'static str,
         bool,
-        Option<&str>,
+        Option<&'static str>,
         fn(&mut toolbox_tab::ToolboxUiState),
-    ); 11] = [
+    );
+    let subpage_cases: [ToolboxSubpageCase; 11] = [
         ("小工具", false, Some("插件管理"), |tb| tb.return_launcher()),
         ("插件管理", true, None, |tb| tb.open_plugin_manager()),
         ("应用音量", true, Some("规则"), |tb| {
@@ -1355,4 +1376,349 @@ fn toolbox_headers_render_single_contextual_action_and_keep_clock_centered() {
     assert!(!panel
         .toolbox_state
         .is_pinned_in_capsule(ToolboxTool::Salary));
+}
+
+#[test]
+fn header_notice_icon_collapses_into_inline_reminder_and_keeps_messenger_direct() {
+    use chrono::TimeZone;
+
+    fn flatten<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(v) => {
+                for item in v {
+                    flatten(item, out);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+
+    let ctx = egui::Context::default();
+    crate::ui::theme::install_fonts_and_theme(&ctx);
+    let settings = Settings {
+        paw_reduce_motion: true,
+        paw_treasure_bag_events: true,
+        ..Default::default()
+    };
+    let wechat = UnreadItem {
+        client: MessengerClient::WeChat,
+        pid: 4242,
+        window: 9001,
+    };
+    let weather_notice = PawBagPendingItem {
+        key: "weather-alert".into(),
+        icon: PawBagIcon::Weather,
+        title: "恶劣天气提醒".into(),
+        summary: "广州明日有雷阵雨，出门记得带伞".into(),
+        action_label: String::new(),
+        action: PawBagAction::DismissOnly,
+        reminder_id: Some("weather-alert".into()),
+        can_snooze_bubble: false,
+    };
+    let bag = PawBagSummary {
+        icon: PawBagIcon::WeChat,
+        has_more_dot: true,
+        hover_tooltip: String::new(),
+        items: vec![
+            PawBagPendingItem {
+                key: "im-wechat".into(),
+                icon: PawBagIcon::WeChat,
+                title: "微信新消息".into(),
+                summary: String::new(),
+                action_label: "查看".into(),
+                action: PawBagAction::OpenMessenger(Some(wechat)),
+                reminder_id: None,
+                can_snooze_bubble: false,
+            },
+            weather_notice.clone(),
+        ],
+    };
+    let media = MediaSnapshot::default();
+    let service = SafeClipboardService::start(false, || {});
+    let weather = WeatherPairSnapshot::default();
+    let style = PawCushionStyle::from_paw_color(settings.effective_paw_color());
+    let now = chrono::Local
+        .with_ymd_and_hms(2026, 12, 6, 13, 45, 0)
+        .single()
+        .unwrap();
+    let mut daily = DailyState::default();
+    let panel_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(403.0, 168.0));
+
+    let mut panel = PawPanelState {
+        open: true,
+        active_tab: PawTab::Perf,
+        reminders_managed: true,
+        ..Default::default()
+    };
+    panel.retained_notices.push(weather_notice.clone());
+
+    let run_header_frame = |panel: &mut PawPanelState,
+                            daily: &mut DailyState,
+                            events: Vec<egui::Event>|
+     -> (egui::FullOutput, Vec<Rect>, PawFrameOutput) {
+        let mut controls = Vec::new();
+        let mut frame_out = PawFrameOutput::default();
+        let full = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(panel_rect),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let mut hdr_sep_y = 0.0_f32;
+                let mut hovered_notice = None;
+                let mut close_now = false;
+                let mut body = PawPanelBodyData {
+                    now,
+                    settings: &settings,
+                    daily,
+                    pomo: Pomodoro::Idle,
+                    sedentary_secs: 0.0,
+                    weather: &weather,
+                    clip_svc: &service,
+                    recent_otps: &[],
+                    media: Some(&media),
+                    lyrics: None,
+                    calendar: None,
+                    bag: &bag,
+                    unreads_count: 1,
+                };
+                egui::Area::new(Id::new("test_hdr_notice_panel"))
+                    .order(Order::Foreground)
+                    .fixed_pos(panel_rect.min)
+                    .default_size(panel_rect.size())
+                    .show(ctx, |ui| {
+                        ui.set_width(panel_rect.width());
+                        let zones = panel.render_workbench_header(
+                            ui,
+                            &PawTab::ALL,
+                            &mut body,
+                            &style,
+                            true,
+                            false,
+                            &mut close_now,
+                            &mut frame_out,
+                        );
+                        hdr_sep_y = ui.cursor().top() + 2.5;
+                        hovered_notice = zones.hovered_notice;
+                        controls = zones.controls;
+                    });
+                if panel.open {
+                    panel.render_header_notice_hover_pill(
+                        ctx,
+                        panel_rect,
+                        hdr_sep_y,
+                        &body,
+                        hovered_notice.as_ref(),
+                        1.0,
+                    );
+                }
+            },
+        );
+        (full, controls, frame_out)
+    };
+
+    let collect_texts = |out: &egui::FullOutput| -> Vec<(String, Rect)> {
+        let mut flat = Vec::new();
+        for entry in &out.shapes {
+            flatten(&entry.shape, &mut flat);
+        }
+        flat.into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) if t.fallback_color != Color32::TRANSPARENT => {
+                    Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. 预热两帧完成 egui Area 首次测算；控件顺序为 gear(0)、pin(1)、天气提醒(2)、微信提醒(3)
+    let _ = run_header_frame(&mut panel, &mut daily, vec![]);
+    let (_, controls, _) = run_header_frame(&mut panel, &mut daily, vec![]);
+    assert!(controls.len() >= 4, "顶栏应绘制齿轮、固定与两个提醒图标");
+    let weather_pos = controls[2].center();
+    let wechat_pos = controls[3].center();
+
+    // 2. 悬停天气图标：展示极简预览胶囊「恶劣天气提醒 · 点击查看」
+    let (hover_out, _, _) = run_header_frame(
+        &mut panel,
+        &mut daily,
+        vec![egui::Event::PointerMoved(weather_pos)],
+    );
+    let hover_texts = collect_texts(&hover_out);
+    assert!(
+        hover_texts.iter().any(|(t, _)| t == "恶劣天气提醒")
+            && hover_texts.iter().any(|(t, _)| t == "· 点击查看"),
+        "悬停天气提醒图标应渲染轻量预览胶囊: {hover_texts:?}"
+    );
+
+    // 3. 点击天气图标：不得静默消除，应立即收起面板并切入该条提醒的收起态胶囊提醒
+    for pressed in [true, false] {
+        let (_, _, click_out) = run_header_frame(
+            &mut panel,
+            &mut daily,
+            vec![
+                egui::Event::PointerMoved(weather_pos),
+                egui::Event::PointerButton {
+                    pos: weather_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            click_out.commands.is_empty(),
+            "点击非聊天提醒图标时不应直接静默消除: {:?}",
+            click_out.commands
+        );
+    }
+    assert!(!panel.open, "点击展开态顶栏提醒图标应直接收起主面板");
+    assert!(panel.notice_popover_open, "收起后应立即激活收起态提醒展示");
+    assert_eq!(panel.notice_popover_item.as_deref(), Some("weather-alert"));
+    assert!(panel.hover_rearm_needed, "收起后应要求鼠标重新入界，避免误触再展开");
+
+    // 4. 收起态顶部胶囊立即切入该条天气内联提醒，并提供「知道了」确认按钮
+    let stage_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(560.0, 260.0));
+    let placement = TopFixedPlacement {
+        resolved_monitor: 0,
+        monitor_ppp: 1.0,
+        work_area: (0, 0, 1920, 1040),
+        win_x_px: 680,
+        win_y_px: 0,
+        win_w_pt: stage_rect.width(),
+        win_h_pt: stage_rect.height(),
+        paw_center_x_in_win: stage_rect.width() * 0.5,
+        paw_center_y_in_win: 22.0,
+        panel_opens_upward: false,
+        clamped_top_x: 0.5,
+    };
+    let run_top_frame = |panel: &mut PawPanelState,
+                         daily: &mut DailyState,
+                         cursor: Option<Pos2>,
+                         pointer_pressed: bool,
+                         pointer_down: bool,
+                         events: Vec<egui::Event>|
+     -> (egui::FullOutput, PawFrameOutput) {
+        let mut frame_out = PawFrameOutput::default();
+        let full = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(stage_rect),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                frame_out = panel.render_top_fixed(
+                    ctx,
+                    TopFixedPawInput {
+                        now,
+                        settings: &settings,
+                        daily,
+                        pomo: Pomodoro::Idle,
+                        sedentary_secs: 0.0,
+                        weather: &weather,
+                        clip_svc: &service,
+                        recent_otps: &[],
+                        media: Some(&media),
+                        lyrics: None,
+                        calendar: None,
+                        unreads: &[wechat],
+                        active_bubble_kind: None,
+                        gesture_owns_click: false,
+                        is_top_fixed_mode: true,
+                        top_presents: true,
+                        placement,
+                        cursor_in_window: cursor,
+                        pointer_pressed,
+                        pointer_down,
+                        dt_anim: 0.016,
+                        life_time: 1.0,
+                    },
+                );
+            },
+        );
+        (full, frame_out)
+    };
+
+    // 让收起动画（reduce_motion=true）稳定落位并渲染收起态提醒胶囊
+    let _ = run_top_frame(&mut panel, &mut daily, None, false, false, vec![]);
+    let (collapsed_out, _) = run_top_frame(&mut panel, &mut daily, None, false, false, vec![]);
+    let collapsed_texts = collect_texts(&collapsed_out);
+    assert!(
+        collapsed_texts.iter().any(|(t, _)| t == "恶劣天气提醒"),
+        "收起态胶囊应展示对应天气提醒标题: {collapsed_texts:?}"
+    );
+    let ack_rect = collapsed_texts
+        .iter()
+        .find(|(t, _)| t == "知道了")
+        .expect("收起态 DismissOnly 提醒胶囊应展示「知道了」按钮")
+        .1;
+
+    // 5. 点击收起态胶囊「知道了」：派发 DismissReminder 并收起内联提醒条
+    let mut ack_cmds = Vec::new();
+    for (pressed, down) in [(true, true), (false, false)] {
+        let (_, o) = run_top_frame(
+            &mut panel,
+            &mut daily,
+            Some(ack_rect.center()),
+            pressed,
+            down,
+            vec![
+                egui::Event::PointerMoved(ack_rect.center()),
+                egui::Event::PointerButton {
+                    pos: ack_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        ack_cmds.extend(o.commands);
+    }
+    assert!(!panel.notice_popover_open, "点击「知道了」后应退出收起态提醒条");
+    assert!(
+        ack_cmds
+            .iter()
+            .any(|c| matches!(c, StageCommand::DismissReminder { id } if id == "weather-alert")),
+        "点击收起态「知道了」应正式消除提醒: {ack_cmds:?}"
+    );
+
+    // 6. 聊天软件图标保持一键直达：重新展开后悬停显示「点击打开」，左键直接派发 OpenMessenger
+    panel.open = true;
+    let _ = run_header_frame(&mut panel, &mut daily, vec![]);
+    let (im_hover, _, _) = run_header_frame(
+        &mut panel,
+        &mut daily,
+        vec![egui::Event::PointerMoved(wechat_pos)],
+    );
+    let im_hover_texts = collect_texts(&im_hover);
+    assert!(
+        im_hover_texts.iter().any(|(t, _)| t == "微信新消息")
+            && im_hover_texts.iter().any(|(t, _)| t == "· 点击打开"),
+        "悬停微信图标应展示「微信新消息 · 点击打开」: {im_hover_texts:?}"
+    );
+    let mut im_cmds = Vec::new();
+    for pressed in [true, false] {
+        let (_, _, o) = run_header_frame(
+            &mut panel,
+            &mut daily,
+            vec![
+                egui::Event::PointerMoved(wechat_pos),
+                egui::Event::PointerButton {
+                    pos: wechat_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        im_cmds.extend(o.commands);
+    }
+    assert!(
+        im_cmds
+            .iter()
+            .any(|c| matches!(c, StageCommand::OpenMessenger(Some(u)) if *u == wechat)),
+        "左键点击微信图标应直接拉起聊天窗口: {im_cmds:?}"
+    );
 }

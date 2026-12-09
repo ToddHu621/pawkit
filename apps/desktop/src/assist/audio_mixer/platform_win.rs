@@ -2,6 +2,7 @@
 
 use super::*;
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -250,7 +251,7 @@ pub(super) fn friendly_app_name(exe_path: Option<&PathBuf>, session_display: &st
 }
 
 /// 提取可执行文件 32×32 RGBA 图标（所有 HICON / HBITMAP / HDC 均严格清理，绝不泄漏 GDI 句柄）。
-fn extract_exe_icon(path: &PathBuf) -> Option<Arc<AppIconRgba>> {
+fn extract_exe_icon(path: &Path) -> Option<Arc<AppIconRgba>> {
     let mut wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
     wide.push(0);
     unsafe {
@@ -291,14 +292,16 @@ fn extract_exe_icon(path: &PathBuf) -> Option<Arc<AppIconRgba>> {
                 let h = bm.bmHeight as u32;
                 let hdc = CreateCompatibleDC(None);
                 if !hdc.is_invalid() {
-                    let mut bmi = BITMAPINFO::default();
-                    bmi.bmiHeader = BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w as i32,
-                        biHeight: -(h as i32), // top-down
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
+                    let mut bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: w as i32,
+                            biHeight: -(h as i32), // top-down
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     };
                     let mut buf = vec![0u8; (w * h * 4) as usize];
@@ -314,14 +317,14 @@ fn extract_exe_icon(path: &PathBuf) -> Option<Arc<AppIconRgba>> {
                     let _ = DeleteDC(hdc);
                     if lines > 0 {
                         let mut any_alpha = false;
-                        for px in buf.chunks_exact_mut(4) {
+                        for px in buf.as_chunks_mut::<4>().0 {
                             px.swap(0, 2); // BGRA -> RGBA
                             if px[3] != 0 {
                                 any_alpha = true;
                             }
                         }
                         if !any_alpha {
-                            for px in buf.chunks_exact_mut(4) {
+                            for px in buf.as_chunks_mut::<4>().0 {
                                 if px[0] != 0 || px[1] != 0 || px[2] != 0 {
                                     px[3] = 255;
                                 }

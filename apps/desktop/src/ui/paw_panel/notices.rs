@@ -1,6 +1,7 @@
 //! 待处理提醒清单与收起态单条快捷操作。
 
 use super::*;
+use crate::ui::theme::tfont_w;
 use std::borrow::Cow;
 
 enum NoticeChoice {
@@ -184,6 +185,107 @@ impl PawPanelState {
             }
         }
     }
+
+    /// 展开态顶栏右上角提醒图标的悬停极简预览胶囊（非交互，仅提示标题与点击行为）。
+    pub(super) fn render_header_notice_hover_pill(
+        &self,
+        ctx: &egui::Context,
+        panel_rect: Rect,
+        hdr_sep_y: f32,
+        body: &PawPanelBodyData<'_>,
+        hovered_notice: Option<&(PawBagPendingItem, Rect)>,
+        s: f32,
+    ) {
+        if !body.settings.paw_treasure_bag_events || self.reminders_page_open {
+            return;
+        }
+        let Some((item, icon_rect)) = hovered_notice else {
+            return;
+        };
+
+        let skin = active_desktop_skin(ctx);
+        let card_fill = if skin.is_dark {
+            Color32::from_rgba_unmultiplied(
+                skin.surface.r().saturating_add(14),
+                skin.surface.g().saturating_add(14),
+                skin.surface.b().saturating_add(16),
+                248,
+            )
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 250)
+        };
+        let card_border = if skin.outer_border.a() == 255 {
+            skin.outer_border
+        } else {
+            skin.stage_border
+        };
+        let primary_ink = ensure_contrast_over(skin.text_primary, card_fill, 4.5);
+        let secondary_ink = ensure_contrast_over(skin.text_secondary, card_fill, 4.5);
+
+        let title = inline_notice_title(item);
+        let hint = if item.is_messenger() {
+            "点击打开"
+        } else {
+            "点击查看"
+        };
+        let max_pill_w = (panel_rect.width() - 20.0 * s).clamp(110.0 * s, 248.0 * s);
+        let pill_h = 22.0 * s;
+        let pill_y = (hdr_sep_y + 3.0 * s).min(panel_rect.bottom() - pill_h - 6.0 * s);
+
+        let (title_g, hint_g) = ctx.fonts(|fonts| {
+            let hint_g = fonts.layout_no_wrap(
+                format!("· {hint}"),
+                tfont(Surface::Panel, TypeRole::Caption, s),
+                secondary_ink,
+            );
+            let max_title_w = (max_pill_w - 18.0 * s - hint_g.size().x - 4.0 * s).max(40.0 * s);
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                title.into_owned(),
+                tfont_w(Surface::Panel, TypeRole::Footnote, Weight::Medium, s),
+                primary_ink,
+            );
+            job.wrap = egui::text::TextWrapping {
+                max_width: max_title_w,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            (fonts.layout_job(job), hint_g)
+        });
+        let pill_w = (title_g.size().x + hint_g.size().x + 20.0 * s).min(max_pill_w);
+        let min_x = panel_rect.left() + 10.0 * s;
+        let max_x = (panel_rect.right() - 10.0 * s - pill_w).max(min_x);
+        let pill_x = (icon_rect.right() + 4.0 * s - pill_w).clamp(min_x, max_x);
+        let r = Rect::from_min_size(Pos2::new(pill_x, pill_y), Vec2::new(pill_w, pill_h));
+        let rad = pill_h * 0.5;
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            Order::Tooltip,
+            Id::new("peeko_header_notice_hover_pill"),
+        ));
+        let shadow_slot = reserve_card_shadow(&painter);
+        painter.rect_filled(r, rad, card_fill);
+        painter.rect_stroke(
+            r,
+            rad,
+            Stroke::new((0.9_f32 * s).max(0.85_f32), card_border),
+            StrokeKind::Inside,
+        );
+        commit_card_shadow(&painter, shadow_slot, r, rad);
+        let tx = r.left() + 8.0 * s;
+        let tw = title_g.size().x;
+        paint_crisp_galley(
+            &painter,
+            Pos2::new(tx, r.center().y - title_g.size().y * 0.5),
+            title_g,
+            primary_ink,
+        );
+        paint_crisp_galley(
+            &painter,
+            Pos2::new(tx + tw + 4.0 * s, r.center().y - hint_g.size().y * 0.5),
+            hint_g,
+            secondary_ink,
+        );
+    }
 }
 
 fn draw_notice_row(
@@ -250,8 +352,17 @@ fn notice_actions(
 ) -> Option<NoticeChoice> {
     ui.spacing_mut().item_spacing.x = 4.0 * s;
     let mut choice = None;
-    if !item.action_label.is_empty() && paw_primary_button(ui, &item.action_label).clicked() {
-        choice = Some(NoticeChoice::Primary);
+    let primary_lbl = if !item.action_label.is_empty() {
+        Some(item.action_label.as_str())
+    } else if item.action == PawBagAction::DismissOnly && !dismiss {
+        Some("知道了")
+    } else {
+        None
+    };
+    if let Some(label) = primary_lbl {
+        if paw_primary_button(ui, label).clicked() {
+            choice = Some(NoticeChoice::Primary);
+        }
     }
     if snooze && panel_borderless_chip(ui, "稍后", false, s).clicked() {
         choice = Some(NoticeChoice::Snooze);

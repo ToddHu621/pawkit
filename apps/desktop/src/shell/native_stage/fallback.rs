@@ -105,7 +105,7 @@ impl NativeStage {
         has_drawer: bool,
         ppp: f32,
         saved_origin: Option<[f32; 2]>,
-    ) -> Option<([f32; 2], StageViewport, (i32, i32, i32, i32), bool)> {
+    ) -> Option<super::DesktopViewportSync> {
         self.sync_desktop_viewport_with_extra(
             cat_stage_x,
             compact,
@@ -130,7 +130,7 @@ impl NativeStage {
         saved_origin: Option<[f32; 2]>,
         current_work_area: Option<(i32, i32, i32, i32)>,
         _carry_surface: bool,
-    ) -> Option<([f32; 2], StageViewport, (i32, i32, i32, i32), bool)> {
+    ) -> Option<super::DesktopViewportSync> {
         let wa = current_work_area.unwrap_or((0, 0, 1920, 1040));
         let (orig, vp, _) = resolve_desktop_placement_with_extra(
             saved_origin,
@@ -161,6 +161,7 @@ impl NativeStage {
     pub fn anchor_for_quick_dock(&self, _dock: EdgeDock, _ppp: f32) -> Option<[f32; 2]> {
         None
     }
+    pub fn wake_show(&self, _topmost: bool) {}
     pub fn sync_frame(
         &mut self,
         _snap: HitSnapshot,
@@ -168,6 +169,7 @@ impl NativeStage {
         _topmost: bool,
         _hide_fs: bool,
         user_hidden: bool,
+        _dragging: bool,
     ) -> bool {
         user_hidden
     }
@@ -187,4 +189,10 @@ pub fn take_drawer_escape() -> bool {
 }
 pub fn last_external_foreground_hwnd() -> isize {
     0
+}
+pub fn set_pin_across_virtual_desktops(_enabled: bool) {}
+pub fn set_top_paw_click_through(_enabled: bool) {}
+pub fn notify_taskbar_created() {}
+pub fn focus_process_window_by_title(_title: &str) -> bool {
+    false
 }

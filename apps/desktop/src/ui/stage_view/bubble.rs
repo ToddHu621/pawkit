@@ -1133,6 +1133,9 @@ impl StageRenderer {
                             payload,
                         });
                     }
+                    BubbleAction::ContextAction(action) => {
+                        commands.push(StageCommand::ExecuteContextAction(action));
+                    }
                 }
             }
             if let Some(key) = &self.pet_reminder_key {

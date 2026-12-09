@@ -12,7 +12,7 @@ use crate::assist::safe_clipboard::{
     classify_clip_text, copy_from_history, preview_single_line, ClipKind,
     SafeClipboardService,
 };
-use crate::assist::{drag_file_out, open_file_or_reveal};
+use crate::assist::open_file_or_reveal;
 use crate::care::reminders::{
     active_valid_reminders, CalendarEventPhase, DEFAULT_SNOOZE_SECS,
 };
@@ -57,6 +57,8 @@ use std::time::{Duration, Instant};
 pub(crate) mod ai_quota_tab;
 pub(crate) mod ai_sessions_tab;
 mod bag_events;
+mod ai_notices;
+pub(crate) use ai_notices::AiNoticeVisibility;
 mod calendar_tab;
 mod clipboard_tab;
 mod daily_tabs;
@@ -69,6 +71,7 @@ mod music_empty;
 mod music_tab;
 mod music_theme;
 mod notices;
+pub(crate) mod perf_tab;
 pub(crate) mod plugin_tab;
 mod sedentary_theme;
 mod shelf_tab;
@@ -152,6 +155,20 @@ pub(super) fn active_bt_devices(ctx: &egui::Context) -> Vec<crate::assist::bluet
         .unwrap_or_default()
 }
 
+pub fn set_active_media_sources(
+    ctx: &egui::Context,
+    sources: &[crate::shell::env_sense::MediaSourceInfo],
+) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("peeko_active_media_sources"), sources.to_vec()));
+}
+
+pub(super) fn active_media_sources(
+    ctx: &egui::Context,
+) -> Vec<crate::shell::env_sense::MediaSourceInfo> {
+    ctx.data(|d| d.get_temp(Id::new("peeko_active_media_sources")))
+        .unwrap_or_default()
+}
+
 pub fn set_active_system_battery(ctx: &egui::Context, bat: Option<(u8, bool)>) {
     ctx.data_mut(|d| d.insert_temp(Id::new("peeko_active_system_battery"), bat));
 }
@@ -173,6 +190,48 @@ pub(crate) fn active_privacy_usage(
 ) -> crate::shell::system_status::PrivacyUsage {
     ctx.data(|d| d.get_temp(Id::new("peeko_active_privacy_usage")))
         .unwrap_or_default()
+}
+
+pub(crate) fn set_active_input_lamp(
+    ctx: &egui::Context,
+    lamp: crate::shell::system_status::InputLampState,
+) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("pawkit_active_input_lamp"), lamp));
+}
+
+pub(crate) fn active_input_lamp(
+    ctx: &egui::Context,
+) -> crate::shell::system_status::InputLampState {
+    ctx.data(|d| d.get_temp(Id::new("pawkit_active_input_lamp")))
+        .unwrap_or_default()
+}
+
+pub(crate) fn set_active_center_snap(
+    ctx: &egui::Context,
+    snap: Option<crate::shell::paw_physics::CenterSnapFeedback>,
+) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("pawkit_active_center_snap"), snap));
+}
+
+pub(crate) fn active_center_snap(
+    ctx: &egui::Context,
+) -> Option<crate::shell::paw_physics::CenterSnapFeedback> {
+    ctx.data(|d| d.get_temp(Id::new("pawkit_active_center_snap")))
+        .flatten()
+}
+
+pub(crate) fn set_active_perf_snapshot(
+    ctx: &egui::Context,
+    snap: std::sync::Arc<crate::assist::PerfSnapshot>,
+) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("pawkit_active_perf_snapshot"), snap));
+}
+
+pub(crate) fn active_perf_snapshot(
+    ctx: &egui::Context,
+) -> std::sync::Arc<crate::assist::PerfSnapshot> {
+    ctx.data(|d| d.get_temp(Id::new("pawkit_active_perf_snapshot")))
+        .unwrap_or_else(|| std::sync::Arc::new(crate::assist::PerfSnapshot::default()))
 }
 
 pub struct PawDesktopInput<'a> {
@@ -330,6 +389,7 @@ pub struct PawPanelState {
     pub temp_unlisted_tab: Option<PawTab>,
     pub reminders_page_open: bool,
     pub notice_popover_open: bool,
+    pub(crate) ai_notices: ai_notices::AiNoticeCards,
     notice_popover_item: Option<String>,
     pub show_context_menu: bool,
     pub pending_charge_ratio: Option<f32>,
@@ -351,8 +411,10 @@ pub struct PawPanelState {
     pub(super) todo_nag: bool,
     pub(super) todo_time_open: bool,
     weather_home: bool,
+    weather_hourly_mode: bool,
     clipboard_tab: clipboard_tab::ClipboardTab,
     shelf_tab: shelf_tab::ShelfTab,
+    perf_tab: perf_tab::PerfTabState,
     pub water_beads_view: bool,
     sedentary_stand_recorded: bool,
     focus_break_selected: bool,
@@ -462,6 +524,7 @@ pub struct PawPanelState {
     pub(super) prev_open_panel_rect: Option<Rect>,
     pub(super) panel_shrink_guard_age: f32,
     pub(super) slim_wake_hover_cooldown: f32,
+    pub(super) last_top_cursor_in_window: Option<Pos2>,
 }
 
 impl Default for PawPanelState {
@@ -476,6 +539,7 @@ impl Default for PawPanelState {
             temp_unlisted_tab: None,
             reminders_page_open: false,
             notice_popover_open: false,
+            ai_notices: Default::default(),
             notice_popover_item: None,
             show_context_menu: false,
             pending_charge_ratio: None,
@@ -497,8 +561,10 @@ impl Default for PawPanelState {
             todo_nag: false,
             todo_time_open: false,
             weather_home: false,
+            weather_hourly_mode: false,
             clipboard_tab: clipboard_tab::ClipboardTab::default(),
             shelf_tab: shelf_tab::ShelfTab::default(),
+            perf_tab: perf_tab::PerfTabState::default(),
             water_beads_view: false,
             sedentary_stand_recorded: false,
             focus_break_selected: false,
@@ -602,6 +668,7 @@ impl Default for PawPanelState {
             prev_open_panel_rect: None,
             panel_shrink_guard_age: 0.0,
             slim_wake_hover_cooldown: 0.0,
+            last_top_cursor_in_window: None,
         }
     }
 }
@@ -725,7 +792,7 @@ impl PawPanelState {
         }
     }
 
-    const PAW_ORB_DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
+    const PAW_ORB_DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(550);
 
     pub(crate) fn note_paw_orb_press(&mut self, on_orb: bool) {
         self.last_press_was_paw_orb = on_orb;
@@ -755,7 +822,6 @@ impl PawPanelState {
 
     pub(crate) fn consume_paw_orb_double_click(&mut self) -> bool {
         if !std::mem::take(&mut self.last_press_was_paw_orb) {
-            self.last_paw_orb_click_at = None;
             return false;
         }
         self.register_paw_orb_click()
@@ -1150,6 +1216,7 @@ impl PawPanelState {
         self.notice_popover_open = false;
         self.clipboard_tab.reset_interaction();
         self.shelf_tab.close_menu();
+        self.perf_tab.reset_ephemeral();
         self.stock_state.reset_ephemeral();
         self.revealed_otp_key = None;
         self.wireless_focus_id = None;
@@ -1171,6 +1238,18 @@ impl PawPanelState {
         self.last_paw_orb_click_at = None;
         self.panel_t = 0.0;
         self.panel_vel = 0.0;
+    }
+
+    /// 从展开态顶栏点击某条提醒图标时，原子收起主面板并直接切入该条提醒的收起态展示。
+    pub(super) fn collapse_to_notice(&mut self, item_key: String) {
+        self.close();
+        self.live_notice_key = None;
+        self.live_notice_remaining = 0.0;
+        self.ai_notices.popover = None;
+        self.notice_popover_open = true;
+        self.notice_popover_item = Some(item_key);
+        self.hover_rearm_needed = true;
+        self.top_hover_dwell = 0.0;
     }
 
     pub fn is_animating(&self) -> bool {

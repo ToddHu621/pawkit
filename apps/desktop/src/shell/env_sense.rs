@@ -3,20 +3,23 @@
 mod activity;
 mod avoidance;
 pub(crate) mod perch;
-#[cfg(any(windows, test))]
 mod fullscreen;
 mod media;
 
-pub use activity::{screen_locked, user_idle_seconds};
+pub use activity::{display_powered_off, mark_display_active, screen_locked, user_idle_seconds};
 #[cfg(windows)]
 pub(crate) use avoidance::foreground_overlaps_top_capsule;
 pub(crate) use avoidance::{
     avoidance_exe_name, is_avoidance_browser, running_avoidance_apps, same_avoidance_app,
     AvoidanceApp,
 };
+pub use fullscreen::{foreground_app_info, foreground_is_fullscreen, ForegroundAppInfo};
 #[cfg(windows)]
-pub use fullscreen::fullscreen_covering_stage;
-pub use media::{is_likely_video_title_or_source, MediaSenseService};
+pub use fullscreen::{fullscreen_covering_stage, query_process_exe_name};
+pub use media::{
+    is_likely_video_title_or_source, live_spectrum_bands, sync_spectrum_demand, MediaSenseService,
+    MediaSourceInfo,
+};
 pub use pawkit_core::media::{
     snapshots_meaningfully_equal, MediaPlaybackState, MediaSnapshot, MediaThumbnail, MediaTransport,
 };

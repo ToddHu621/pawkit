@@ -186,9 +186,14 @@ pub fn remap_legacy_data_path(raw: &str, active_data_dir: &Path) -> Option<Strin
 }
 
 /// 用户数据目录：默认 `%APPDATA%\Pawkit`（升级时自动无感迁移旧 `%APPDATA%\Peeko`），
-/// 支持 `PAWKIT_DATA_DIR`（向下兼容 `PEEKO_DATA_DIR` / `JINBAO_DATA_DIR`）覆盖。
+/// 支持 `PAWKIT_DATA_DIR`（向下兼容 `PAWKIT_CONFIG_DIR` / `PEEKO_DATA_DIR` / `JINBAO_DATA_DIR`）覆盖。
 pub fn config_dir() -> PathBuf {
-    for key in ["PAWKIT_DATA_DIR", "PEEKO_DATA_DIR", "JINBAO_DATA_DIR"] {
+    for key in [
+        "PAWKIT_DATA_DIR",
+        "PAWKIT_CONFIG_DIR",
+        "PEEKO_DATA_DIR",
+        "JINBAO_DATA_DIR",
+    ] {
         if let Some(custom) = std::env::var_os(key) {
             if !custom.is_empty() {
                 return PathBuf::from(custom);
@@ -207,6 +212,26 @@ pub fn config_dir() -> PathBuf {
             resolve_and_migrate_data_dir_in(&base)
         })
         .clone()
+}
+
+/// 本地提示音效目录：`%APPDATA%\Pawkit\sounds`。
+pub fn sounds_dir() -> PathBuf {
+    config_dir().join("sounds")
+}
+
+/// 计算指定 UNIX 时间戳所在本地日期的 00:00:00 对应 UNIX 秒数。
+pub fn local_midnight_unix(now_unix: i64) -> i64 {
+    use chrono::{Local, TimeZone};
+    let Some(dt) = Local.timestamp_opt(now_unix, 0).single() else {
+        return now_unix.saturating_sub(now_unix.rem_euclid(86_400));
+    };
+    let date = dt.date_naive();
+    date.and_hms_opt(0, 0, 0)
+        .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+        .map_or_else(
+            || now_unix.saturating_sub(now_unix.rem_euclid(86_400)),
+            |m| m.timestamp(),
+        )
 }
 
 /// 崩溃安全的原子落盘：先写临时文件并刷盘，再替换目标文件。
@@ -321,6 +346,91 @@ pub fn parse_hhmm(s: &str) -> Option<u16> {
         Some(h * 60 + m)
     } else {
         None
+    }
+}
+
+/// 枚举本机已注册的 Windows WSL 发行版名称（纯只读注册表查询，无子进程）。
+pub fn list_registered_wsl_distros() -> Vec<String> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::{w, PCWSTR, PWSTR};
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+            KEY_READ, REG_SZ, REG_VALUE_TYPE,
+        };
+
+        let mut root = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Lxss"),
+            0,
+            KEY_READ,
+            &mut root,
+        )
+        .is_err()
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut idx = 0u32;
+        let mut sub_buf = [0u16; 128];
+        loop {
+            let mut sub_len = sub_buf.len() as u32;
+            if RegEnumKeyExW(
+                root,
+                idx,
+                PWSTR(sub_buf.as_mut_ptr()),
+                &mut sub_len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            )
+            .is_err()
+            {
+                break;
+            }
+            idx += 1;
+            let mut sub_key = HKEY::default();
+            if RegOpenKeyExW(
+                root,
+                PCWSTR(sub_buf.as_ptr()),
+                0,
+                KEY_READ,
+                &mut sub_key,
+            )
+            .is_ok()
+            {
+                let mut val_type = REG_VALUE_TYPE(0);
+                let mut data = [0u16; 128];
+                let mut cb = (data.len() * 2) as u32;
+                if RegQueryValueExW(
+                    sub_key,
+                    w!("DistributionName"),
+                    None,
+                    Some(&mut val_type),
+                    Some(data.as_mut_ptr() as *mut u8),
+                    Some(&mut cb),
+                )
+                .is_ok()
+                    && val_type == REG_SZ
+                {
+                    let u16_len = (cb as usize / 2).min(data.len());
+                    let nul = data[..u16_len].iter().position(|&c| c == 0).unwrap_or(u16_len);
+                    let name = String::from_utf16_lossy(&data[..nul]).trim().to_owned();
+                    if !name.is_empty() && !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+                let _ = RegCloseKey(sub_key);
+            }
+        }
+        let _ = RegCloseKey(root);
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
     }
 }
 

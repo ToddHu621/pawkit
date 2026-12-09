@@ -36,11 +36,13 @@ fn top_capsule_hover_expand_no_tooltips_single_line_lyrics_and_compact_tabs() {
         scale_factor_x100: 100,
         primary: true,
     }];
-    let mut settings = Settings::default();
-    settings.stage_scale = 1.0;
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_enabled_tabs = PawTab::ALL.to_vec();
-    settings.paw_default_tab = PawTab::Music;
+    let mut settings = Settings {
+        stage_scale: 1.0,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        paw_default_tab: PawTab::Music,
+        ..Settings::default()
+    };
     settings.food.opened_date = "2026-11-18".into();
     let mut daily = DailyState::default();
     let weather = WeatherPairSnapshot::default();

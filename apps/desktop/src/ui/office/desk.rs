@@ -755,7 +755,7 @@ fn is_tabby(settings: &Settings) -> bool {
 fn prop_mask(rect: Rect, contains: impl Fn(Pos2) -> bool) -> Arc<CroppedProp> {
     let (w, h) = (96, 48);
     let mut pixels = vec![0; w * h * 4];
-    for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+    for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let u = (i % w) as f32 / w as f32 + 0.5 / w as f32;
         let v = (i / w) as f32 / h as f32 + 0.5 / h as f32;
         if contains(rect.min + Vec2::new(u * rect.width(), v * rect.height())) {

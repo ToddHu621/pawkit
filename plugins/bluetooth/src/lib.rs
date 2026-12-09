@@ -7,13 +7,24 @@
 
 mod classify;
 mod gatt;
+pub mod hid;
+pub mod phone_link;
 mod pnp;
 mod usb;
+pub mod vendor;
 
 pub use classify::classify_device_kind;
-pub use gatt::parse_bas_status_2bed;
+pub use gatt::{classify_gatt_battery_slot, parse_bas_status_2bed, TwsPart};
+pub use vendor::{VendorBatteryDecoder, VendorBatteryRegistry, VendorBatteryResult, VendorFrame};
+pub use hid::{
+    fast_pair_consistent_with_hfp, parse_apple_continuity_airpods, parse_google_fast_pair_battery,
+    AirPodsBattery, HidBatteryReading, HidProtocolKind, TwsBattery,
+};
 pub use pnp::{extract_bt_address, parse_pnp_remote_mac};
-pub use usb::{lookup_usb_receiver, parse_usb_root_vid_pid};
+pub use usb::{
+    lookup_usb_receiver, lookup_usb_receiver_spec, parse_usb_root_vid_pid, receiver_table_len,
+    resolve_receiver_display_name, UsbReceiverSpec,
+};
 
 use gatt::GattReading;
 #[cfg(windows)]
@@ -58,6 +69,9 @@ pub enum BatterySource {
     Unknown,
     Windows,
     Gatt,
+    Hid24G,
+    AirPodsBle,
+    PhoneLink,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -129,10 +143,38 @@ pub struct BtDevice {
     pub source: BatterySource,
     pub is_receiver_24g: bool,
     pub updated_unix: i64,
+    /// 真无线耳机分耳/充电仓紧凑电量说明（如 `"左 90% · 右 80% · 盒 60%"`）。
+    pub airpods_detail: Option<String>,
+    /// 真无线耳机结构化分耳与充电仓电量（来源：Apple Continuity / Google Fast Pair / BLE GATT 多实例 BAS）。
+    pub tws_battery: Option<TwsBattery>,
+}
+
+impl BtDeviceKind {
+    pub fn is_tws_earbuds(self) -> bool {
+        matches!(
+            self,
+            Self::Earbuds | Self::EarbudsStem | Self::EarbudsStemTips | Self::OpenEar
+        )
+    }
+}
+
+/// 过滤手机本体及其蓝牙通话/音频网关端点干扰，仅保留真正的电脑无线外设。
+pub fn should_filter_phone_or_audio_endpoint(name: &str, kind: BtDeviceKind) -> bool {
+    if kind == BtDeviceKind::Phone {
+        return true;
+    }
+    let low = name.trim().to_ascii_lowercase();
+    low.contains("hands-free ag")
+        || low.contains("avrcp transport")
+        || low.contains("phone audio")
+        || low.contains("bluetooth gateway")
 }
 
 impl BtDevice {
     pub fn summary(&self) -> String {
+        if let Some(detail) = self.airpods_detail.as_deref().filter(|s| !s.is_empty()) {
+            return format!("{} · {detail}", self.name);
+        }
         if self.is_receiver_24g {
             return match (self.battery, self.charging) {
                 (Some(b), Some(true)) => format!("{} · {}% · 充电中", self.name, b),
@@ -166,10 +208,11 @@ struct ScanCache {
     last_classic: Vec<pnp::DiscoveredBt>,
     #[cfg(windows)]
     last_ble: Vec<pnp::DiscoveredBt>,
+    usb_specs: HashMap<String, usb::UsbReceiverSpec>,
 }
 
 impl ScanCache {
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn update(
         &mut self,
         devices: Vec<BtDevice>,
@@ -199,6 +242,11 @@ impl ScanCache {
                 d.charging = old.charging;
                 d.source = old.source;
                 d.updated_unix = old.updated_unix;
+                d.airpods_detail = old.airpods_detail.clone();
+                d.tws_battery = old.tws_battery;
+                if d.is_receiver_24g && !old.name.is_empty() {
+                    d.name = old.name.clone();
+                }
                 if d.kind == BtDeviceKind::Other && old.kind != BtDeviceKind::Other && d.name == old.name {
                     d.kind = old.kind;
                 }
@@ -210,6 +258,11 @@ impl ScanCache {
                 continue;
             }
             if let Some(g) = gatt_readings.get(&d.id).filter(|r| r.is_fresh(now)) {
+                if let Some(tws) = g.tws.filter(|t| t.has_any()) {
+                    d.tws_battery = Some(tws);
+                    let lbl = tws.detail_label();
+                    d.airpods_detail = (!lbl.is_empty()).then_some(lbl);
+                }
                 if let Some(lvl) = g.battery {
                     d.battery = Some(lvl);
                     d.charging = g.charging;
@@ -222,7 +275,7 @@ impl ScanCache {
                     }
                     d.updated_unix = d.updated_unix.max(g.updated_unix);
                 }
-            } else if d.charging.is_some() {
+            } else if d.charging.is_some() && d.source != BatterySource::AirPodsBle {
                 d.charging = None;
             }
         }
@@ -281,6 +334,11 @@ impl ScanCache {
                 (Some(g), _) if g.battery.is_some() => {
                     d.battery = g.battery;
                     d.charging = g.charging;
+                    if let Some(tws) = g.tws.filter(|t| t.has_any()) {
+                        d.tws_battery = Some(tws);
+                        let lbl = tws.detail_label();
+                        d.airpods_detail = (!lbl.is_empty()).then_some(lbl);
+                    }
                     d.source = BatterySource::Gatt;
                     d.updated_unix = g.updated_unix;
                 }
@@ -290,6 +348,15 @@ impl ScanCache {
                     d.charging = g_opt.and_then(|g| g.charging);
                     d.source = BatterySource::Windows;
                     d.updated_unix = g_opt.map_or(now_unix, |g| now_unix.max(g.updated_unix));
+                    // 若之前缓存了 Fast Pair 分耳电量但已与最新 HFP 整机电量严重矛盾，立即清理防冻死
+                    if let Some(tws) = d.tws_battery {
+                        if !hid::airpods::is_airpods_device_name(&d.name)
+                            && !fast_pair_consistent_with_hfp(lvl, tws)
+                        {
+                            d.tws_battery = None;
+                            d.airpods_detail = None;
+                        }
+                    }
                 }
                 // 3) 仅新鲜 GATT 充电状态（无电量字节）
                 (Some(g), None) if g.charging.is_some() => {
@@ -300,16 +367,18 @@ impl ScanCache {
                     d.updated_unix = d.updated_unix.max(g.updated_unix);
                 }
                 // 4) 刚发生连接变化且本次 PnP 扫描无此设备电量
-                (_, None) if pnp_scanned && topology_changed => {
+                (_, None)
+                    if pnp_scanned
+                        && topology_changed
+                        && d.source != BatterySource::AirPodsBle =>
+                {
                     d.battery = None;
                     d.charging = None;
                     d.source = BatterySource::Unknown;
                 }
                 // 5) 既无新鲜 GATT 也无新 PnP：若 GATT 已过期，清除可能过期的充电态标记
-                (None, None) => {
-                    if d.charging.is_some() {
-                        d.charging = None;
-                    }
+                (None, None) if d.charging.is_some() && d.source != BatterySource::AirPodsBle => {
+                    d.charging = None;
                 }
                 _ => {}
             }
@@ -327,7 +396,7 @@ impl ScanCache {
         self.devices != before
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn update_with_gatt(
         &mut self,
         devices: Vec<BtDevice>,
@@ -356,12 +425,19 @@ impl ScanCache {
                 continue;
             };
             if let Some(lvl) = g.battery {
+                let next_tws = g.tws.filter(|t| t.has_any());
                 if d.battery != Some(lvl)
                     || d.charging != g.charging
                     || d.source != BatterySource::Gatt
+                    || (next_tws.is_some() && d.tws_battery != next_tws)
                 {
                     d.battery = Some(lvl);
                     d.charging = g.charging;
+                    if let Some(tws) = next_tws {
+                        d.tws_battery = Some(tws);
+                        let lbl = tws.detail_label();
+                        d.airpods_detail = (!lbl.is_empty()).then_some(lbl);
+                    }
                     d.source = BatterySource::Gatt;
                     d.updated_unix = g.updated_unix;
                     modified = true;
@@ -373,6 +449,128 @@ impl ScanCache {
                 }
                 d.updated_unix = d.updated_unix.max(g.updated_unix);
                 modified = true;
+            }
+        }
+        modified
+    }
+
+    fn apply_hid_and_airpods(
+        &mut self,
+        now: Instant,
+        hid_readings: &HashMap<String, hid::reader::CachedHidReading>,
+        airpods: Option<AirPodsBattery>,
+        fast_pair: Option<TwsBattery>,
+    ) -> bool {
+        let mut modified = false;
+        let now_unix = unix_now();
+        let non_apple_tws_count = self
+            .devices
+            .iter()
+            .filter(|d| {
+                !d.is_receiver_24g
+                    && d.kind.is_tws_earbuds()
+                    && !hid::airpods::is_airpods_device_name(&d.name)
+            })
+            .count();
+        for d in &mut self.devices {
+            if d.is_receiver_24g {
+                let Some(reading) = hid_readings.get(&d.id).filter(|r| r.is_fresh(now)) else {
+                    continue;
+                };
+                if let Some(spec) = self.usb_specs.get(&d.id) {
+                    let next_name =
+                        resolve_receiver_display_name(spec, reading.product_name.as_deref());
+                    if d.name != next_name {
+                        d.name = next_name;
+                        modified = true;
+                    }
+                }
+                if let Some(bat) = reading.battery {
+                    if d.battery != Some(bat.percent)
+                        || d.charging != bat.charging
+                        || d.source != BatterySource::Hid24G
+                    {
+                        d.battery = Some(bat.percent);
+                        d.charging = bat.charging;
+                        d.source = BatterySource::Hid24G;
+                        d.updated_unix = reading.updated_unix;
+                        modified = true;
+                    }
+                }
+            } else if hid::airpods::is_airpods_device_name(&d.name) {
+                if let Some(ap) = airpods.filter(|b| b.has_any()) {
+                    let label = ap.detail_label();
+                    let next_detail = (!label.is_empty()).then_some(label);
+                    if d.airpods_detail != next_detail || d.tws_battery != Some(ap) {
+                        d.airpods_detail = next_detail;
+                        d.tws_battery = Some(ap);
+                        modified = true;
+                    }
+                    if d.battery.is_none() || d.source == BatterySource::AirPodsBle {
+                        let next_bat = ap.primary_percent();
+                        let next_chg = ap.any_bud_charging();
+                        if d.battery != next_bat
+                            || d.charging != next_chg
+                            || (next_bat.is_some() && d.source != BatterySource::AirPodsBle)
+                        {
+                            d.battery = next_bat;
+                            d.charging = next_chg;
+                            if next_bat.is_some() {
+                                d.source = BatterySource::AirPodsBle;
+                            }
+                            d.updated_unix = now_unix;
+                            modified = true;
+                        }
+                    }
+                } else if d.source == BatterySource::AirPodsBle
+                    && (d.airpods_detail.is_some() || d.tws_battery.is_some())
+                {
+                    d.airpods_detail = None;
+                    d.tws_battery = None;
+                    modified = true;
+                }
+            } else if d.source != BatterySource::Gatt {
+                // 仅在连接唯一一台非 Apple 真无线耳机、且 Fast Pair 帧未过期并与 HFP 读数一致时才关联；
+                // 否则立即清理旧的 Fast Pair 分耳缓存，防止过期冻死或跨设备串台。
+                let accepted_fp = if d.kind.is_tws_earbuds() && non_apple_tws_count == 1 {
+                    fast_pair.filter(|fp| {
+                        fp.has_any()
+                            && match (d.source, d.battery) {
+                                (BatterySource::Windows, Some(hfp_pct)) => {
+                                    fast_pair_consistent_with_hfp(hfp_pct, *fp)
+                                }
+                                _ => true,
+                            }
+                    })
+                } else {
+                    None
+                };
+
+                if let Some(fp) = accepted_fp {
+                    let label = fp.detail_label();
+                    let next_detail = (!label.is_empty()).then_some(label);
+                    if d.airpods_detail != next_detail || d.tws_battery != Some(fp) {
+                        d.airpods_detail = next_detail;
+                        d.tws_battery = Some(fp);
+                        modified = true;
+                    }
+                    if d.battery.is_none() {
+                        if let Some(next_bat) = fp.primary_percent() {
+                            d.battery = Some(next_bat);
+                            d.charging = fp.any_bud_charging();
+                            d.updated_unix = now_unix;
+                            modified = true;
+                        }
+                    }
+                } else if d.airpods_detail.is_some() || d.tws_battery.is_some() {
+                    d.airpods_detail = None;
+                    d.tws_battery = None;
+                    if d.source == BatterySource::Unknown {
+                        d.battery = None;
+                        d.charging = None;
+                    }
+                    modified = true;
+                }
             }
         }
         modified
@@ -442,6 +640,8 @@ impl BluetoothCareService {
             let shared = devices.clone();
             let sample_time = observed_at.clone();
             let wake_tx = signal_tx.clone();
+            let hid_wake_tx = signal_tx.clone();
+            let airpods_wake_tx = Arc::new(Mutex::new(signal_tx.clone()));
             let dev_tx = signal_tx.clone();
             BLUETOOTH.spawn(move || {
                 const DEVICE_EVENT_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -453,6 +653,11 @@ impl BluetoothCareService {
                 let gatt_worker = gatt::GattWorker::spawn(move || {
                     let _ = wake_tx.send(ServiceSignal::Wake);
                 });
+                let hid_worker = hid::HidBatteryWorker::spawn(move || {
+                    let _ = hid_wake_tx.send(ServiceSignal::Wake);
+                });
+                let mut airpods_watcher = hid::airpods::AirPodsBleWatcher::new();
+                let mut phone_link_reader = phone_link::PhoneLinkReader::default();
                 let dev_tx = Mutex::new(dev_tx);
                 let event_watchers = pnp::BluetoothEventWatchers::start(move || {
                     if let Ok(tx) = dev_tx.lock() {
@@ -475,7 +680,14 @@ impl BluetoothCareService {
                     }
 
                     if !GUARD.tripped() {
-                        match query_connected_fast(&mut cache, &gatt_worker) {
+                        match query_connected_fast(
+                            &mut cache,
+                            &gatt_worker,
+                            &hid_worker,
+                            &mut airpods_watcher,
+                            &mut phone_link_reader,
+                            &airpods_wake_tx,
+                        ) {
                             Ok((fast_devices, merged_bt, topology_changed)) => {
                                 fail_streak = 0;
                                 // 第一阶段：连接/断开变化立即发布给 UI，绝不等待慢速 PnP 电量或 FromIdAsync 分类
@@ -539,10 +751,7 @@ impl BluetoothCareService {
                     if let Some(retry_at) = cache.pending_retry_at {
                         deadline = deadline.min(retry_at);
                     }
-                    loop {
-                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                            break;
-                        };
+                    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
                         match signal_rx.recv_timeout(rem) {
                             Ok(ServiceSignal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                                 return;
@@ -550,19 +759,22 @@ impl BluetoothCareService {
                             Ok(ServiceSignal::DeviceChanged) => {
                                 // 120ms 去抖合并同一物理插拔/连接触发的一连串 PnP/WinRT 突发事件
                                 let debounce_end = Instant::now() + DEVICE_EVENT_DEBOUNCE;
-                                loop {
-                                    let Some(drem) =
-                                        debounce_end.checked_duration_since(Instant::now())
-                                    else {
-                                        break;
-                                    };
+                                while let Some(drem) =
+                                    debounce_end.checked_duration_since(Instant::now())
+                                {
                                     match signal_rx.recv_timeout(drem) {
                                         Ok(ServiceSignal::Stop)
                                         | Err(mpsc::RecvTimeoutError::Disconnected) => return,
                                         Ok(ServiceSignal::DeviceChanged) => {}
                                         Ok(ServiceSignal::Wake) => {
+                                            let now = Instant::now();
                                             let gatt_snap = gatt_worker.snapshot_readings();
-                                            if cache.apply_gatt_readings(Instant::now(), &gatt_snap)
+                                            let hid_snap = hid_worker.snapshot_readings();
+                                            let airpods_snap = airpods_watcher.latest_fresh(now);
+                                            let fp_snap = airpods_watcher.latest_fast_pair_fresh(now);
+                                            let mut any = cache.apply_gatt_readings(now, &gatt_snap);
+                                            any |= cache.apply_hid_and_airpods(now, &hid_snap, airpods_snap, fp_snap);
+                                            if any
                                                 && publish_devices(
                                                     &shared,
                                                     &sample_time,
@@ -580,8 +792,14 @@ impl BluetoothCareService {
                                 break;
                             }
                             Ok(ServiceSignal::Wake) => {
+                                let now = Instant::now();
                                 let gatt_snap = gatt_worker.snapshot_readings();
-                                if cache.apply_gatt_readings(Instant::now(), &gatt_snap)
+                                let hid_snap = hid_worker.snapshot_readings();
+                                let airpods_snap = airpods_watcher.latest_fresh(now);
+                                let fp_snap = airpods_watcher.latest_fast_pair_fresh(now);
+                                let mut any = cache.apply_gatt_readings(now, &gatt_snap);
+                                any |= cache.apply_hid_and_airpods(now, &hid_snap, airpods_snap, fp_snap);
+                                if any
                                     && publish_devices(
                                         &shared,
                                         &sample_time,
@@ -695,13 +913,22 @@ fn publish_devices(
 fn query_connected_fast(
     cache: &mut ScanCache,
     gatt_worker: &gatt::GattWorker,
+    hid_worker: &hid::HidBatteryWorker,
+    airpods_watcher: &mut hid::airpods::AirPodsBleWatcher,
+    phone_link_reader: &mut phone_link::PhoneLinkReader,
+    airpods_wake_tx: &Arc<Mutex<mpsc::Sender<ServiceSignal>>>,
 ) -> Result<(Vec<BtDevice>, Vec<pnp::MergedBt>, bool), ()> {
     let classic_res = pnp::query_transport_fast(true, &cache.devices);
     let ble_res = pnp::query_transport_fast(false, &cache.devices);
     let now_unix = unix_now();
-    let usb_receivers = usb::enumerate_usb_receivers(now_unix);
+    let usb_discovered = usb::enumerate_usb_receivers_with_specs(now_unix);
+    let phone_link_dev = phone_link_reader.poll(now_unix);
 
-    if classic_res.is_err() && ble_res.is_err() && usb_receivers.is_empty() {
+    if classic_res.is_err()
+        && ble_res.is_err()
+        && usb_discovered.is_empty()
+        && phone_link_dev.is_none()
+    {
         return Err(());
     }
     if let Ok(c) = classic_res {
@@ -711,7 +938,11 @@ fn query_connected_fast(
         cache.last_ble = b;
     }
 
-    let merged_bt = pnp::merge_bt_endpoints(cache.last_classic.clone(), cache.last_ble.clone());
+    let merged_bt: Vec<pnp::MergedBt> =
+        pnp::merge_bt_endpoints(cache.last_classic.clone(), cache.last_ble.clone())
+            .into_iter()
+            .filter(|m| !should_filter_phone_or_audio_endpoint(&m.name, m.kind))
+            .collect();
 
     // 将具备 BLE WinRT ID 的设备同步给非阻塞 GATT 后台线程
     let gatt_targets: Vec<gatt::GattTarget> = merged_bt
@@ -725,6 +956,34 @@ fn query_connected_fast(
         .collect();
     gatt_worker.sync_targets(gatt_targets);
 
+    // 同步 2.4G 无线接收器至原生 HID 电量轮询线程
+    cache.usb_specs = usb_discovered
+        .iter()
+        .map(|u| (u.device.id.clone(), u.spec))
+        .collect();
+    let hid_targets: Vec<hid::reader::HidTarget> = usb_discovered
+        .iter()
+        .map(|u| hid::reader::HidTarget {
+            device_id: u.device.id.clone(),
+            vid: u.spec.vid,
+            pid: u.spec.pid,
+            protocol: u.spec.protocol,
+            shared_id: u.spec.shared_id,
+        })
+        .collect();
+    hid_worker.sync_targets(hid_targets);
+
+    // 仅在检测到已连接真无线耳机时按需启动被动 BLE 广播监听（Apple Continuity + Google Fast Pair）
+    let has_tws_earbuds = merged_bt.iter().any(|m| {
+        hid::airpods::is_airpods_device_name(&m.name) || m.kind.is_tws_earbuds()
+    });
+    let wake = Arc::clone(airpods_wake_tx);
+    airpods_watcher.sync_active(has_tws_earbuds, move || {
+        if let Ok(tx) = wake.lock() {
+            let _ = tx.send(ServiceSignal::Wake);
+        }
+    });
+
     let mut devices: Vec<BtDevice> = merged_bt
         .iter()
         .map(|m| BtDevice {
@@ -737,14 +996,24 @@ fn query_connected_fast(
             source: BatterySource::Unknown,
             is_receiver_24g: false,
             updated_unix: now_unix,
+            airpods_detail: None,
+            tws_battery: None,
         })
         .collect();
-    devices.extend(usb_receivers);
+    devices.extend(usb_discovered.into_iter().map(|u| u.device));
+    if let Some(phone) = phone_link_dev {
+        devices.push(phone);
+    }
     devices.sort_by(|a, b| a.id.cmp(&b.id));
 
+    let now = Instant::now();
     let gatt_snap = gatt_worker.snapshot_readings();
-    let (fast_devices, topology_changed) =
-        cache.apply_topology_fast(devices, Instant::now(), now_unix, &gatt_snap);
+    let (_, topology_changed) = cache.apply_topology_fast(devices, now, now_unix, &gatt_snap);
+    let hid_snap = hid_worker.snapshot_readings();
+    let airpods_snap = airpods_watcher.latest_fresh(now);
+    let fp_snap = airpods_watcher.latest_fast_pair_fresh(now);
+    let _ = cache.apply_hid_and_airpods(now, &hid_snap, airpods_snap, fp_snap);
+    let fast_devices = cache.devices.clone();
     cache
         .probed_class_ids
         .retain(|id| fast_devices.iter().any(|d| &d.id == id));
@@ -823,6 +1092,8 @@ mod tests {
             source: BatterySource::Unknown,
             is_receiver_24g: false,
             updated_unix: 0,
+            airpods_detail: None,
+            tws_battery: None,
         }
     }
 
@@ -1247,6 +1518,7 @@ mod tests {
             GattReading {
                 battery: Some(72),
                 charging: Some(true),
+                tws: None,
                 read_at: t0,
                 updated_unix: 1000,
             },
@@ -1332,6 +1604,165 @@ mod tests {
         assert!(!pnp::is_relevant_cm_symbolic_link(&to_u16(
             "\\\\?\\PCI#VEN_8086&DEV_1234#3&11583659"
         )));
+    }
+
+    #[test]
+    fn phone_audio_filter_and_hid_airpods_enrichment_work() {
+        assert!(should_filter_phone_or_audio_endpoint(
+            "iPhone 16 Pro",
+            BtDeviceKind::Phone
+        ));
+        assert!(should_filter_phone_or_audio_endpoint(
+            "Pixel Hands-Free AG Audio",
+            BtDeviceKind::Other
+        ));
+        assert!(!should_filter_phone_or_audio_endpoint(
+            "AirPods Pro",
+            BtDeviceKind::EarbudsStemTips
+        ));
+        assert!(!should_filter_phone_or_audio_endpoint(
+            "GPW Superlight 2",
+            BtDeviceKind::Mouse
+        ));
+
+        let now = Instant::now();
+        let mut cache = ScanCache::default();
+        let spec = *lookup_usb_receiver_spec(0x25A7, 0xFA67).expect("compx spec");
+        cache.usb_specs.insert("usb:INST1".into(), spec);
+
+        let mut dongle = mk_device(
+            "usb:INST1",
+            spec.label,
+            None,
+            BtDeviceKind::Receiver24G,
+        );
+        dongle.is_receiver_24g = true;
+        let airpods = mk_device("AP01", "AirPods Pro", None, BtDeviceKind::EarbudsStemTips);
+        let empty = HashMap::new();
+        let _ = cache.apply_topology_fast(vec![dongle, airpods], now, 1000, &empty);
+
+        let mut hid_map = HashMap::new();
+        hid_map.insert(
+            "usb:INST1".into(),
+            hid::reader::CachedHidReading {
+                battery: Some(HidBatteryReading {
+                    percent: 78,
+                    charging: Some(true),
+                }),
+                product_name: Some("VXE R1 Pro Max".into()),
+                read_at: now,
+                updated_unix: 1001,
+            },
+        );
+        let ap_bat = AirPodsBattery {
+            left: Some(90),
+            right: Some(80),
+            case: Some(60),
+            left_charging: false,
+            right_charging: true,
+            case_charging: true,
+        };
+        assert!(cache.apply_hid_and_airpods(now, &hid_map, Some(ap_bat), None));
+
+        let d0 = cache.devices.iter().find(|d| d.id == "usb:INST1").unwrap();
+        assert_eq!(d0.name, "VXE R1 Pro Max");
+        assert_eq!(d0.battery, Some(78));
+        assert_eq!(d0.charging, Some(true));
+        assert_eq!(d0.source, BatterySource::Hid24G);
+        assert_eq!(d0.summary(), "VXE R1 Pro Max · 78% · 充电中");
+
+        let d1 = cache.devices.iter().find(|d| d.id == "AP01").unwrap();
+        assert_eq!(d1.battery, Some(80));
+        assert_eq!(d1.charging, Some(true));
+        assert_eq!(d1.source, BatterySource::AirPodsBle);
+        assert_eq!(
+            d1.airpods_detail.as_deref(),
+            Some("左 90% · 右 80%⚡ · 盒 60%⚡")
+        );
+        assert_eq!(d1.summary(), "AirPods Pro · 左 90% · 右 80%⚡ · 盒 60%⚡");
+        assert_eq!(d1.tws_battery, Some(ap_bat));
+    }
+
+    #[test]
+    fn fast_pair_attaches_split_tws_battery_to_open_ear_earbuds() {
+        let now = Instant::now();
+        let mut cache = ScanCache::default();
+        let bose = mk_device(
+            "35F93DFF113C",
+            "Bose Open Earbuds Ultra",
+            Some(60),
+            BtDeviceKind::OpenEar,
+        );
+        let empty = HashMap::new();
+        let _ = cache.apply_topology_fast(vec![bose], now, 1000, &empty);
+        let fp = TwsBattery {
+            left: Some(85),
+            right: Some(75),
+            case: Some(60),
+            left_charging: false,
+            right_charging: false,
+            case_charging: true,
+        };
+        assert!(cache.apply_hid_and_airpods(now, &HashMap::new(), None, Some(fp)));
+        let dev = &cache.devices[0];
+        assert_eq!(dev.tws_battery, Some(fp));
+        assert_eq!(dev.airpods_detail.as_deref(), Some("左 85% · 右 75% · 盒 60%⚡"));
+    }
+
+    #[test]
+    fn fast_pair_rejects_hfp_crosstalk_and_clears_stale_tws_battery_on_expiry() {
+        let t0 = Instant::now();
+        let mut cache = ScanCache::default();
+        let empty = HashMap::new();
+        let bose = mk_device(
+            "35F93DFF113C",
+            "Bose Open Earbuds Ultra",
+            None,
+            BtDeviceKind::OpenEar,
+        );
+        // 1. Windows HFP 上报真实整机电量 80%
+        let out = cache.update_with_gatt(vec![bose], t0, 1000, &empty, |_| {
+            Ok(vec![("35F93DFF113C".into(), 80)])
+        });
+        assert_eq!(out[0].battery, Some(80));
+        assert_eq!(out[0].source, BatterySource::Windows);
+
+        // 2. 附近他人 Fast Pair 串台帧（左耳未知，右耳 66%，仓 50%，与 HFP 80% 偏差 14% > 12%）必须被拒收
+        let crosstalk_fp = TwsBattery {
+            left: None,
+            right: Some(66),
+            case: Some(50),
+            ..Default::default()
+        };
+        assert!(!cache.apply_hid_and_airpods(t0, &HashMap::new(), None, Some(crosstalk_fp)));
+        assert_eq!(cache.devices[0].tws_battery, None);
+        assert_eq!(cache.devices[0].airpods_detail, None);
+
+        // 3. 与 HFP 一致的自有 Fast Pair 帧（左 80%、右 78%、仓 50%）正常关联
+        let genuine_fp = TwsBattery {
+            left: Some(80),
+            right: Some(78),
+            case: Some(50),
+            ..Default::default()
+        };
+        assert!(cache.apply_hid_and_airpods(t0, &HashMap::new(), None, Some(genuine_fp)));
+        assert_eq!(cache.devices[0].tws_battery, Some(genuine_fp));
+        assert_eq!(
+            cache.devices[0].airpods_detail.as_deref(),
+            Some("左 80% · 右 78% · 盒 50%")
+        );
+
+        // 4. 超过 180 秒未收到新帧（fast_pair == None）时，必须自动清空过期分耳缓存并保留 HFP 整机电量
+        assert!(cache.apply_hid_and_airpods(
+            t0 + Duration::from_secs(200),
+            &HashMap::new(),
+            None,
+            None
+        ));
+        assert_eq!(cache.devices[0].tws_battery, None);
+        assert_eq!(cache.devices[0].airpods_detail, None);
+        assert_eq!(cache.devices[0].battery, Some(80));
+        assert_eq!(cache.devices[0].source, BatterySource::Windows);
     }
 
     #[cfg(windows)]

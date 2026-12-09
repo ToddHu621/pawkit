@@ -276,7 +276,7 @@ impl Jb6Atlas {
         mut raw: Vec<u8>,
         landmarks: &LandmarkBook,
     ) -> Arc<PoseFrame> {
-        for px in raw.chunks_exact_mut(4) {
+        for px in raw.as_chunks_mut::<4>().0 {
             let a = px[3];
             if a == 0 {
                 if px[0] != 0 || px[1] != 0 || px[2] != 0 {
@@ -318,10 +318,15 @@ impl Jb6Atlas {
         landmarks: &LandmarkBook,
     ) -> Arc<PoseFrame> {
         let mut premul = Box::new([0u8; FRAME_BYTES]);
-        for (dst, src) in premul.chunks_exact_mut(4).zip(straight_rgba.chunks_exact(4)) {
+        for (dst, src) in premul
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(straight_rgba.as_chunks::<4>().0)
+        {
             match src[3] {
                 0 => {}
-                255 => dst.copy_from_slice(src),
+                255 => *dst = *src,
                 a => {
                     let a16 = a as u16;
                     dst[0] = ((src[0] as u16 * a16 + 127) / 255) as u8;

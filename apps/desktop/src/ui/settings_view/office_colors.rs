@@ -3,6 +3,7 @@ use super::{
     themed_chip_button, SettingsPalette, TypeRole, Weight,
 };
 use crate::config::{OfficeColorPart, OfficeDeskColors, PawColor, Settings};
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::office::desk::DeskColorPreview;
 use crate::ui::theme::{paw_color_to_color32, wcag_contrast};
 use eframe::egui::{self, Color32, Pos2, Sense, Stroke, StrokeKind, Vec2};
@@ -21,15 +22,27 @@ const MOUSE_PARTS: [OfficeColorPart; 3] = [
 ];
 
 impl OfficeColorPart {
-    fn labels(self) -> (&'static str, &'static str) {
-        match self {
-            Self::KeyboardCase => ("外壳", "键盘外壳"),
-            Self::MainKeys => ("普通键", "普通键"),
-            Self::FunctionKeys => ("功能键", "功能键"),
-            Self::PatternKeys => ("花纹键", "花纹键"),
-            Self::MouseCase => ("外壳", "鼠标外壳"),
-            Self::MouseButtons => ("左右键", "鼠标左右键"),
-            Self::MouseWheel => ("滚轮", "鼠标滚轮"),
+    fn labels(self, loc: AppLocale) -> (&'static str, &'static str) {
+        if loc.is_english() {
+            match self {
+                Self::KeyboardCase => ("Case", "Keyboard Case"),
+                Self::MainKeys => ("Keys", "Main Keys"),
+                Self::FunctionKeys => ("Fn Keys", "Function Keys"),
+                Self::PatternKeys => ("Accent", "Accent Keys"),
+                Self::MouseCase => ("Body", "Mouse Body"),
+                Self::MouseButtons => ("Buttons", "Mouse Buttons"),
+                Self::MouseWheel => ("Wheel", "Scroll Wheel"),
+            }
+        } else {
+            match self {
+                Self::KeyboardCase => ("外壳", "键盘外壳"),
+                Self::MainKeys => ("普通键", "普通键"),
+                Self::FunctionKeys => ("功能键", "功能键"),
+                Self::PatternKeys => ("花纹键", "花纹键"),
+                Self::MouseCase => ("外壳", "鼠标外壳"),
+                Self::MouseButtons => ("左右键", "鼠标左右键"),
+                Self::MouseWheel => ("滚轮", "鼠标滚轮"),
+            }
         }
     }
 }
@@ -63,9 +76,10 @@ enum Example {
 }
 
 pub(super) fn is_color_query(query: &str) -> bool {
-    ["键盘", "鼠标", "键帽", "键鼠"]
+    let lower = query.to_lowercase();
+    ["键盘", "鼠标", "键帽", "键鼠", "keyboard", "mouse", "keycap"]
         .iter()
-        .any(|word| query.contains(*word))
+        .any(|word| lower.contains(*word))
 }
 
 #[derive(Default)]
@@ -142,13 +156,18 @@ impl OfficeColorsUi {
         pal: &SettingsPalette,
         settings: &mut Settings,
     ) -> bool {
+        let loc = active_locale(ui.ctx());
         let mut changed = false;
         let original = OfficeDeskColors::default();
         let is_original = settings.office_desk_colors == original;
         collapsible_drawer_header(
             ui,
-            "键盘和鼠标配色",
-            if is_original { "原版" } else { "自定义" },
+            l_loc(loc, "键盘和鼠标配色", "Keyboard & Mouse Colors"),
+            if is_original {
+                l_loc(loc, "原版", "Default")
+            } else {
+                l_loc(loc, "自定义", "Custom")
+            },
             &mut self.open,
             pal,
         );
@@ -181,17 +200,19 @@ impl OfficeColorsUi {
             active_example == Some(Example::Mouse),
         );
         ui.horizontal_wrapped(|ui| {
-            for (label, example) in [("试按空格", Example::Space), ("试点鼠标", Example::Mouse)]
-            {
+            for (label, example) in [
+                (l_loc(loc, "试按空格", "Test Space"), Example::Space),
+                (l_loc(loc, "试点鼠标", "Test Click"), Example::Mouse),
+            ] {
                 if themed_chip_button(ui, label, active_example == Some(example), pal).clicked() {
                     self.example = Some((example, Instant::now()));
                     ui.ctx().request_repaint();
                 }
             }
             let reset_label = if self.undo.is_some() {
-                "撤销恢复"
+                l_loc(loc, "撤销恢复", "Undo Reset")
             } else {
-                "恢复原版配色"
+                l_loc(loc, "恢复原版配色", "Reset Colors")
             };
             let response = ui
                 .add_enabled_ui(!is_original || self.undo.is_some(), |ui| {
@@ -207,7 +228,7 @@ impl OfficeColorsUi {
         self.swatches(
             ui,
             pal,
-            "键盘",
+            l_loc(loc, "键盘", "Keyboard"),
             &KEYBOARD_PARTS,
             &settings.office_desk_colors,
             &mut anchor,
@@ -216,7 +237,7 @@ impl OfficeColorsUi {
         if setting_switch_row(
             ui,
             "office_mouse_linked",
-            "鼠标跟随键盘配色",
+            l_loc(loc, "鼠标跟随键盘配色", "Sync mouse with keyboard"),
             "",
             &mut linked,
             pal,
@@ -230,7 +251,7 @@ impl OfficeColorsUi {
             self.swatches(
                 ui,
                 pal,
-                "鼠标",
+                l_loc(loc, "鼠标", "Mouse"),
                 &MOUSE_PARTS,
                 &settings.office_desk_colors,
                 &mut anchor,
@@ -299,6 +320,7 @@ impl OfficeColorsUi {
         let Some(draft) = &mut self.draft else {
             return false;
         };
+        let loc = active_locale(ui.ctx());
         let id = Self::popup_id();
         let screen = ui.ctx().screen_rect();
         let below = screen.bottom() - anchor.rect.bottom();
@@ -323,7 +345,7 @@ impl OfficeColorsUi {
                 ui.set_width((screen.width() - 32.0).clamp(160.0, 224.0));
                 ui.spacing_mut().slider_width = ui.available_width();
                 ui.label(
-                    egui::RichText::new(draft.part.labels().1)
+                    egui::RichText::new(draft.part.labels(loc).1)
                         .font(sfont_w(TypeRole::Callout, Weight::Medium))
                         .color(pal.text),
                 );
@@ -341,7 +363,7 @@ impl OfficeColorsUi {
                 }
                 let hex = ui
                     .horizontal(|ui| {
-                        let label = ui.label("色号");
+                        let label = ui.label(l_loc(loc, "色号", "Hex"));
                         let mut hex = egui::TextEdit::singleline(&mut draft.text)
                             .id_salt(("office_color_hex", draft.part))
                             .return_key(None)
@@ -367,9 +389,13 @@ impl OfficeColorsUi {
                 let valid = PawColor::from_hex(&draft.text).is_some();
                 if !valid {
                     ui.label(
-                        egui::RichText::new("请输入 6 位色号，例如 #88A68B")
-                            .font(sfont(TypeRole::Footnote))
-                            .color(pal.coral),
+                        egui::RichText::new(l_loc(
+                            loc,
+                            "请输入 6 位色号，例如 #88A68B",
+                            "Enter a 6-digit hex, e.g. #88A68B",
+                        ))
+                        .font(sfont(TypeRole::Footnote))
+                        .color(pal.coral),
                     );
                 }
                 if !opened
@@ -381,10 +407,12 @@ impl OfficeColorsUi {
                 }
                 ui.horizontal(|ui| {
                     finish |= ui
-                        .add_enabled_ui(valid, |ui| settings_primary_button(ui, "完成", None, pal))
+                        .add_enabled_ui(valid, |ui| {
+                            settings_primary_button(ui, l_loc(loc, "完成", "Done"), None, pal)
+                        })
                         .inner
                         .clicked();
-                    cancel = themed_chip_button(ui, "取消", false, pal).clicked();
+                    cancel = themed_chip_button(ui, l_loc(loc, "取消", "Cancel"), false, pal).clicked();
                 });
             },
         );
@@ -414,7 +442,8 @@ fn swatch(
     color: PawColor,
     selected: bool,
 ) -> egui::Response {
-    let (label, name) = part.labels();
+    let loc = active_locale(ui.ctx());
+    let (label, name) = part.labels(loc);
     let text = ui
         .painter()
         .layout_no_wrap(label.into(), sfont(TypeRole::Callout), pal.text);
@@ -637,11 +666,13 @@ mod tests {
         saved.set_color(OfficeColorPart::MouseCase, PawColor::new(53, 56, 61));
         saved.set_linked(true);
         let original_choice = saved;
-        let mut ui = OfficeColorsUi::default();
-        ui.draft = Some(ColorDraft::new(
-            OfficeColorPart::MainKeys,
-            PawColor::new(1, 1, 1),
-        ));
+        let mut ui = OfficeColorsUi {
+            draft: Some(ColorDraft::new(
+                OfficeColorPart::MainKeys,
+                PawColor::new(1, 1, 1),
+            )),
+            ..Default::default()
+        };
         assert_ne!(ui.sample(saved), saved);
         ui.close();
         assert_eq!(ui.sample(saved), saved);

@@ -740,7 +740,7 @@ fn resolve_taskbar_paw_canvas_is_fixed_across_tabs_and_clamps_capsule_inside_ban
         resolve_taskbar_paw_canvas(Some(&tb_tight), &mons, Some(0), 0.5, 200.0, true);
     assert!((alt_cap_w - 120.0).abs() < 1e-3);
     let alt_cx = alt_canvas.win_x_px as f32 + alt_canvas.paw_center_x_in_win;
-    assert!(alt_cx >= 160.0 && alt_cx <= 280.0);
+    assert!((160.0..=280.0).contains(&alt_cx));
     assert!((eff_cap_a - eff_cap_b).abs() < 1e-4);
 }
 

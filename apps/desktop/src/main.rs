@@ -25,7 +25,7 @@ struct DesktopPawGeometry {
     panel_size_pt: Option<(i32, i32)>,
     avoid_bubble: bool,
     office_desk: bool,
-    perch_target: Option<(i32,i32)>,
+    perch_extents: Option<((i32, i32), (i32, i32))>,
     carrying_perch: bool,
     bag_destination: Option<(i32, i32)>,
 }
@@ -45,12 +45,20 @@ impl DesktopPawGeometry {
             office_desk: app.settings.office_mode && app.settings.edge_dock.is_none(),
             bag_destination: app.stage.bag_chase.map(|c| { let [x, y] = c.destination(); (x.round() as i32, y.round() as i32) }),
             carrying_perch: app.carrying_window_perch(),
-            perch_target: app.stage.window_perch.map(|p| { let [x,y]=p.target(); (x.round() as i32,y.round() as i32) }),
+            perch_extents: app.stage.window_perch.map(|p| {
+                let (near, far) = p.travel_extents();
+                (
+                    (near[0].floor() as i32, near[1].floor() as i32),
+                    (far[0].ceil() as i32, far[1].ceil() as i32),
+                )
+            }),
         }
     }
 }
 
 const DEFAULT_FRAME_BUDGET: Duration = Duration::from_nanos(16_666_667);
+const IDLE_ANIM_FRAME_BUDGET: Duration = Duration::from_nanos(33_333_333);
+const INTERACTIVE_BOOST_WINDOW: Duration = Duration::from_millis(550);
 
 /// Windows 10/11 原生高精度可等待定时器：仅在走动/顺毛连续 60Hz 动画期间提供 <0.3ms 帧率节拍，
 /// 不修改系统全局 `timeBeginPeriod`，静息时完全零唤醒开销。
@@ -115,6 +123,8 @@ struct StageDrag {
     monitor: MonitorWorkArea,
 }
 
+type PlacementSig = (bool, Option<EdgeDock>, bool, i32, i32, i32, i32);
+
 struct Shell {
     app: CompanionApp,
     native: Option<NativeStage>,
@@ -124,11 +134,12 @@ struct Shell {
     pacer: HighResPacer,
     frame_budget: Duration,
     last_hz_probe: Instant,
+    last_interactive_at: Instant,
     #[cfg(windows)]
     probed_top_paw_hz: bool,
     next_frame_at: Instant,
     was_continuous: bool,
-    placement_sig: Option<(bool, Option<EdgeDock>, bool, i32, i32, i32, i32)>,
+    placement_sig: Option<PlacementSig>,
     paw_sig: Option<DesktopPawGeometry>,
     corridor_sig: Option<(i32, i32)>,
     drag_anchor: Option<StageDrag>,
@@ -142,6 +153,10 @@ impl Shell {
     ) -> Result<Self, String> {
         diagnostics::graphics(cc);
         let compat_running = cc.wgpu_render_state.is_some();
+        pawkit::shell::material::set_active_wgpu_target_format(
+            &cc.egui_ctx,
+            cc.wgpu_render_state.as_ref().map(|s| s.target_format),
+        );
 
         #[cfg(windows)]
         eframe::set_root_viewport_scale(settings.stage_scale);
@@ -169,6 +184,8 @@ impl Shell {
                 hidden: app.user_hidden,
                 autostart: app.autostart,
                 paw_panel_open: app.renderer.paw_panel.open,
+                game_mode: app.settings.game_mode_enabled,
+                locale: app.settings.locale,
             },
             move || ctx_tray.request_repaint(),
         );
@@ -192,6 +209,7 @@ impl Shell {
             pacer: HighResPacer::new(),
             frame_budget,
             last_hz_probe: Instant::now(),
+            last_interactive_at: Instant::now(),
             #[cfg(windows)]
             probed_top_paw_hz: false,
             next_frame_at: Instant::now(),
@@ -213,6 +231,13 @@ impl Shell {
             match ev {
                 TrayEvent::Quit => match self.app.flush_before_exit() {
                     Ok(()) => {
+                        if self.app.settings.toolbox.window_pin.restore_on_exit {
+                            self.app.window_pin_svc.restore_all_managed();
+                        }
+                        pawkit::assist::offline_translate::unload_worker();
+                        if self.app.settings.auto_install_update_on_exit {
+                            let _ = self.app.install_staged_update_on_exit();
+                        }
                         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
                         return true;
@@ -222,13 +247,23 @@ impl Shell {
                         self.app.say_bubble("保存失败，小兜仍在运行", err, None, None, 8.0);
                     }
                 },
-                TrayEvent::OpenSettings => self.app.open_settings(None),
+                TrayEvent::OpenSettings => {
+                    self.app.open_settings(None);
+                    ctx.request_repaint_of(egui::ViewportId::from_hash_of(
+                        "peeko_settings_book_v1",
+                    ));
+                }
                 TrayEvent::OpenAbout => {
                     self.app.open_settings_section(
                         pawkit::ui::settings_view::SettingsSection::About,
                     );
+                    ctx.request_repaint_of(egui::ViewportId::from_hash_of(
+                        "peeko_settings_book_v1",
+                    ));
                 }
-                TrayEvent::WakeShow => {
+                TrayEvent::WakeShow | TrayEvent::WakeFromLaunch => {
+                    let from_launch = matches!(ev, TrayEvent::WakeFromLaunch);
+                    let was_hidden = self.app.user_hidden;
                     if self.app.user_hidden {
                         self.app.user_hidden = false;
                         if self.app.pure_capsule_mode {
@@ -236,21 +271,48 @@ impl Shell {
                             self.app.renderer.paw_panel.pure_capsule_mode = false;
                         }
                     }
-                    ctx.send_viewport_cmd_to(
-                        egui::ViewportId::ROOT,
-                        egui::ViewportCommand::Visible(true),
-                    );
-                    ctx.send_viewport_cmd_to(
-                        egui::ViewportId::ROOT,
-                        egui::ViewportCommand::Focus,
-                    );
+                    #[cfg(windows)]
+                    if let Some(native) = &self.native {
+                        native.wake_show(self.app.settings.topmost);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        ctx.send_viewport_cmd_to(
+                            egui::ViewportId::ROOT,
+                            egui::ViewportCommand::Visible(true),
+                        );
+                        ctx.send_viewport_cmd_to(
+                            egui::ViewportId::ROOT,
+                            egui::ViewportCommand::Focus,
+                        );
+                    }
                     if self.app.settings_ui.open {
                         self.app.settings_ui.focus_requested = true;
+                        ctx.request_repaint_of(egui::ViewportId::from_hash_of(
+                            "peeko_settings_book_v1",
+                        ));
+                    } else if from_launch && !was_hidden {
+                        self.app.open_settings(None);
+                        ctx.request_repaint_of(egui::ViewportId::from_hash_of(
+                            "peeko_settings_book_v1",
+                        ));
                     }
                     ctx.request_repaint();
                 }
                 TrayEvent::TogglePawPanel => {
                     self.app.execute_command(now, StageCommand::TogglePawPanel);
+                }
+                TrayEvent::StartScreenshot => {
+                    self.app.execute_command(
+                        now,
+                        StageCommand::StartScreenshot {
+                            mode: pawkit::assist::screenshot::ScreenshotTriggerMode::Region,
+                            delay_ms: 80,
+                        },
+                    );
+                }
+                TrayEvent::ToggleGameMode => {
+                    self.app.execute_command(now, StageCommand::ToggleGameMode);
                 }
                 TrayEvent::ToggleCompactMode => {
                     self.app.user_hidden = false;
@@ -344,6 +406,8 @@ impl Shell {
             hidden: self.app.user_hidden,
             autostart: self.app.autostart,
             paw_panel_open: self.app.renderer.paw_panel.open,
+            game_mode: self.app.settings.game_mode_enabled,
+            locale: self.app.settings.locale,
         });
         false
     }
@@ -355,6 +419,23 @@ impl eframe::App for Shell {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_started = Instant::now();
+        let interactive_now = self.drag_anchor.is_some()
+            || self.app.paw_gesture.is_active_floating()
+            || self.app.stage.bag_chase.is_some()
+            || (!self.app.main_fullscreen_hidden && self.app.stage.window_perch.is_some())
+            || self.app.stage.behavior.current == Activity::Stroll
+            || ctx.input(|i| {
+                i.pointer.any_down()
+                    || i.pointer.delta().length_sq() > 0.25
+                    || i.raw_scroll_delta.length_sq() > 0.25
+            });
+        if interactive_now {
+            self.last_interactive_at = frame_started;
+        }
+        let high_refresh_active =
+            self.last_interactive_at.elapsed() <= INTERACTIVE_BOOST_WINDOW;
+
         #[cfg(windows)]
         {
             let top_paw_ready = self.app.top_paw_stage.has_hwnd();
@@ -383,21 +464,27 @@ impl eframe::App for Shell {
                     self.frame_budget = DEFAULT_FRAME_BUDGET;
                 }
             }
-            // 仅在上一帧请求连续动画刷新时执行高精度 VBlank 整数倍节拍等待；首帧交互唤醒零延迟立即响应
+            // 动静分频节拍：交互/动画态严格按显示器真实刷新率（60/120/144/240Hz）推进；
+            // 无交互被动动画（如收起态跑马灯歌词/轻呼吸）自动节流至 ~30fps 以降低核显与分层窗口负载。
+            let active_budget = if high_refresh_active {
+                self.frame_budget
+            } else {
+                self.frame_budget.max(IDLE_ANIM_FRAME_BUDGET)
+            };
             if self.was_continuous {
                 let now = Instant::now();
                 if self.next_frame_at > now {
                     self.pacer.sleep_exact(self.next_frame_at - now);
                 }
                 let after = Instant::now();
-                self.next_frame_at += self.frame_budget;
+                self.next_frame_at += active_budget;
                 if self.next_frame_at < after
-                    || self.next_frame_at > after + self.frame_budget * 2
+                    || self.next_frame_at > after + active_budget * 2
                 {
-                    self.next_frame_at = after + self.frame_budget;
+                    self.next_frame_at = after + active_budget;
                 }
             } else {
-                self.next_frame_at = Instant::now() + self.frame_budget;
+                self.next_frame_at = Instant::now() + active_budget;
             }
         }
 
@@ -795,6 +882,7 @@ impl eframe::App for Shell {
                 self.app.settings.topmost,
                 self.app.settings.hide_in_fullscreen,
                 self.app.user_hidden,
+                self.drag_anchor.is_some() || stage_out.dragging_window,
             );
             self.app.main_fullscreen_hidden = effective_hidden && !self.app.user_hidden;
             let final_repaint = if self.app.main_fullscreen_hidden {
@@ -811,6 +899,19 @@ impl eframe::App for Shell {
             self.schedule_next_frame(ctx, final_repaint);
         } else {
             self.schedule_next_frame(ctx, repaint_after);
+        }
+        let elapsed_ms = frame_started.elapsed().as_secs_f32() * 1000.0;
+        if elapsed_ms >= 40.0 {
+            diagnostics::record_slow_frame(
+                elapsed_ms,
+                &format!(
+                    "interactive={} continuous={} top_anim={} panel_open={}",
+                    high_refresh_active,
+                    self.was_continuous,
+                    self.app.top_paw_animating,
+                    self.app.renderer.paw_panel.open
+                ),
+            );
         }
     }
 }
@@ -956,6 +1057,7 @@ fn main() {
         return;
     };
     diagnostics::install();
+    let _ = pawkit::shell::notice_mcp::sync_pawkit_ctl_to_stable_bin();
 
     diagnostics::startup("读取小兜配置");
     let (mut settings, is_first_run) = Settings::load_with_first_run();
@@ -993,7 +1095,8 @@ fn main() {
     };
 
     let prefer_compat = settings.render_compat;
-    let run_result = graphics::run(options, prefer_compat, |opts| {
+    let prefer_vulkan = settings.render_prefer_vulkan;
+    let run_result = graphics::run_with_vulkan_pref(options, prefer_compat, prefer_vulkan, |opts| {
         let s = settings.clone();
         eframe::run_native(
             "小兜 · Pawkit",

@@ -1252,16 +1252,17 @@ impl StageEvaluator {
         };
 
         if accepts_hover {
-            self.touch.step_dynamics(
-                active_pet,
-                self.petting.head,
-                self.petting.energy,
-                local_hand,
-                gaze_target,
-                pose.landmark.face[0] as f64,
-                dt,
-                sleeping,
-            );
+            self.touch
+                .step_dynamics(crate::touch_deform::TouchDynamicsInput {
+                    active: active_pet,
+                    head: self.petting.head,
+                    energy: self.petting.energy,
+                    local_hand,
+                    gaze_target,
+                    face_x_hint: pose.landmark.face[0] as f64,
+                    dt,
+                    sleeping,
+                });
         }
 
         let pose_ptr = Arc::as_ptr(&pose) as usize;

@@ -14,6 +14,22 @@ const OPEN_FRAME_WAIT: Duration = Duration::from_secs(2);
 const OPEN_LIFETIME: Duration = Duration::from_secs(24);
 const MAX_PENDING_OPENS: usize = 8;
 const MOVE_INVITATION_LIFETIME: Duration = Duration::from_secs(12);
+/// Window-edge paw inset (keeps both front and hind paws on the title bar).
+const WINDOW_PAW_MARGIN: f64 = STANCE + 8.0;
+/// Monitor-edge body margin so sitting (85pt), walking (100pt), crouching (99pt),
+/// sleeping (94pt), and rolling (115pt) never clip past the left/right screen edges.
+const SCREEN_BODY_MARGIN: f64 = 116.0;
+/// Vertical headroom above a window's top edge when starting a new perch (`frontsit` ears ~192.5pt).
+const SCREEN_TOP_MARGIN: f64 = 192.0;
+/// Minimum headroom while already attached before a window pushed to the top releases the cat.
+const ATTACHED_MIN_TOP_MARGIN: f64 = 128.0;
+/// Side room outside a window edge needed to climb vertically without the body (~185pt) leaving screen.
+const WALL_CLIMB_SIDE_MARGIN: f64 = 192.0;
+/// Side room outside a low window edge needed for a ground takeoff jump without the walking body (100pt) leaving screen.
+const JUMP_SIDE_MARGIN: f64 = FOREPAW_FROM_CENTER + 10.0 + 100.0;
+const WALK_BODY_HALF: f64 = 100.0;
+
+type ExcursionScreenSpan = ([f32; 2], (i32, i32, i32, i32));
 
 #[derive(Clone, Copy)]
 struct Anchor {
@@ -30,6 +46,7 @@ struct Landing {
     approach: Approach,
     contact: [i32; 2],
     work: [i32; 4],
+    safe_x: [f64; 2],
 }
 
 fn choose_landing(
@@ -45,47 +62,75 @@ fn choose_landing(
     }
     let [x, top, right, bottom] = w.bounds.map(f64::from);
     let [gx, gy] = ground.map(f64::from);
-    let [wl, wt, wr, _] = w.work.map(f64::from);
+    let [wl, wt, wr, wb] = w.work.map(f64::from);
     let width = (right - x) / scale;
     let rise = (gy - top) / scale;
-    if width <= 0.0 || bottom <= top {
+    if width <= 0.0 || bottom <= top || rise <= 0.0 || top >= wb {
         return None;
     }
     let attached = anchor.is_some();
-    // A resting cat belongs to this window, including when it crosses monitors or
-    // passes behind another app. Reachability is an entry condition only.
     let visible = [x.max(wl), right.min(wr)];
     let clearance = (visible[1] - visible[0]) / scale;
-    if !attached && (clearance < 2.0 * STANCE + 8.0
-        || top - wt < 12.0 * scale || (bottom - top) < 42.0 * scale) {
+    if !attached
+        && (clearance < 2.0 * STANCE + 8.0
+            || top - wt < SCREEN_TOP_MARGIN * scale
+            || (bottom - top) < 42.0 * scale)
+    {
         return None;
     }
-    let margin = STANCE + 8.0;
+    if attached && top - wt < ATTACHED_MIN_TOP_MARGIN * scale {
+        return None;
+    }
+    let screen_min_x = wl + SCREEN_BODY_MARGIN * scale;
+    let screen_max_x = wr - SCREEN_BODY_MARGIN * scale;
+    if screen_min_x > screen_max_x {
+        return None;
+    }
+    let inset = (WINDOW_PAW_MARGIN * scale).min((right - x) * 0.5);
+    let rail_min = (x + inset).max(screen_min_x);
+    let rail_max = (right - inset).min(screen_max_x);
+    if rail_min > rail_max {
+        return None;
+    }
     let side_room = |left: bool| if left { wr - right } else { x - wl };
     let outside = FOREPAW_FROM_CENTER + 26.0;
+    let via_edge = anchor.map_or(rise > MAX_DIRECT_RISE, |a| a.via_edge);
+    let min_side_room = if via_edge {
+        WALL_CLIMB_SIDE_MARGIN
+    } else {
+        JUMP_SIDE_MARGIN
+    };
+    let preferred_side_room = if via_edge {
+        WALL_CLIMB_SIDE_MARGIN
+    } else {
+        outside + WALK_BODY_HALF
+    };
+    let safe_x = [(screen_min_x - gx) / scale, (screen_max_x - gx) / scale];
     let feet_x = gx + walking_x * scale;
     let preferred_left = (feet_x - right).abs() < (feet_x - x).abs();
     let route_to = |left| {
         let dir = if left { -1.0 } else { 1.0 };
         let edge = if left { right } else { x };
-        // Keep both paws on the window, including while its width is changing.
-        let inset = (margin * scale).min((right - x) * 0.5);
-        let entry = edge + dir * inset;
-        let far_clearance = anchor.map_or_else(|| {
-            let clipped = if left { visible[0] - x } else { right - visible[1] };
-            margin + clipped / scale
-        }, |a| a.far_clearance);
+        // Keep both paws on the window AND the full body inside the monitor work area.
+        let entry = (edge + dir * inset).clamp(rail_min, rail_max);
         let far_edge = if left { x } else { right };
-        let far = far_edge - dir * far_clearance * scale;
-        let length = ((far - entry) * dir).clamp(0.0, (right - x - 2.0 * inset).max(0.0));
-        let resting_x = entry + dir * length;
-        let via_edge = anchor.map_or(rise > MAX_DIRECT_RISE, |a| a.via_edge);
+        let far_limit = if left { rail_min } else { rail_max };
+        let far_clearance = anchor.map_or_else(|| {
+            ((far_edge - far_limit) * dir).max(WINDOW_PAW_MARGIN * scale) / scale
+        }, |a| a.far_clearance);
+        let far_raw = far_edge - dir * far_clearance * scale;
+        let resting_x = if left {
+            far_raw.clamp(rail_min, entry)
+        } else {
+            far_raw.clamp(entry, rail_max)
+        };
         let edge_x = (edge - gx) / scale;
         let approach = if via_edge {
             Approach::Wall { edge_x }
         } else {
-            // The ground run stops outside the frame before the cat jumps.
-            Approach::Jump { from_x: edge_x - dir * outside.min(side_room(left).max(0.0) / scale) }
+            // The ground run stops outside the frame while keeping the cat's body inside the screen.
+            let max_jump = ((side_room(left) / scale) - WALK_BODY_HALF).max(0.0);
+            Approach::Jump { from_x: edge_x - dir * outside.min(max_jump) }
         };
         let gap = (gy - bottom) / scale;
         let base_gap = if gap > MAX_WALL_GAP {
@@ -99,20 +144,21 @@ fn choose_landing(
             approach,
             contact: [entry.round() as i32, w.bounds[1]],
             work: w.work,
+            safe_x,
         }
     };
     if let Some(anchor) = anchor {
         return std::iter::once(route_to(anchor.left)).find(clear);
     }
-    let first = if side_room(preferred_left) >= outside * scale {
+    let first = if side_room(preferred_left) >= preferred_side_room * scale {
         preferred_left
-    } else if side_room(!preferred_left) >= outside * scale {
+    } else if side_room(!preferred_left) >= preferred_side_room * scale {
         !preferred_left
     } else {
         side_room(true) > side_room(false)
     };
     [first, !first].into_iter()
-        .filter(|&left| side_room(left) >= (STANCE + 3.0) * scale)
+        .filter(|&left| side_room(left) >= min_side_room * scale)
         .map(route_to)
         .find(clear)
 }
@@ -344,10 +390,27 @@ fn spring_contact_rect(window: LedgeWindow, contact: [i32; 2]) -> [i32; 4] {
 /// ascent and rail walk, turn from the resting pose, and redirect at the next ground contact.
 fn transfer_when_grounded(pet: &mut WindowPerch, target: Landing) -> bool {
     if pet.redirect_on_ground(target.rail, target.anchor.left, target.approach) {
+        pet.set_safe_x(Some(target.safe_x));
         return true;
     }
     if pet.resting() {
         pet.leave();
+    }
+    false
+}
+
+/// 全屏避让（如截图遮罩、临时全屏视频）期间暂挂窗沿停靠，返回 `true` 表示原宿主窗已真实关闭/最小化需要清理。
+fn suspend_perch_during_fullscreen(
+    pet: &mut Option<WindowPerch>,
+    support_change: SupportChange,
+) -> bool {
+    if support_change == SupportChange::Withdrawn {
+        return true;
+    }
+    if let Some(p) = pet.as_mut() {
+        if p.on_rail() {
+            p.set_rail_obscured(true, false);
+        }
     }
     false
 }
@@ -396,7 +459,7 @@ impl CompanionApp {
 
     /// Allow the native stage to paint on the supporting monitor without changing the
     /// saved desktop position to which the cat returns when that window closes.
-    pub fn pet_excursion_screen_span(&self) -> Option<([f32; 2], (i32, i32, i32, i32))> {
+    pub fn pet_excursion_screen_span(&self) -> Option<ExcursionScreenSpan> {
         let support = if self.stage.bag_chase.is_some() {
             self.bag_play.monitor_area()?
         } else {
@@ -419,8 +482,34 @@ impl CompanionApp {
             return None;
         }
         let walking_x = self.stage.window_perch.map_or(0.0, |p| p.offset()[0]);
+        let side_guard = anchor.is_some()
+            && self.stage.window_perch.is_some_and(|p| {
+                !p.on_rail()
+                    && !matches!(
+                        p.phase(),
+                        pawkit_pet::window_perch::PerchPhase::Spring
+                            | pawkit_pet::window_perch::PerchPhase::Crest
+                    )
+            });
         let committed = anchor.is_some() && self.stage.window_perch.is_some_and(committed_to_support);
         choose_landing(window, ground, scale, anchor, walking_x, |spot| {
+            if side_guard {
+                let side_px = if spot.anchor.left {
+                    f64::from(window.work[2] - window.bounds[2])
+                } else {
+                    f64::from(window.bounds[0] - window.work[0])
+                };
+                let min_px = if committed {
+                    120.0 * scale
+                } else if spot.anchor.via_edge {
+                    WALL_CLIMB_SIDE_MARGIN * scale
+                } else {
+                    JUMP_SIDE_MARGIN * scale
+                };
+                if side_px < min_px {
+                    return false;
+                }
+            }
             if committed {
                 return true;
             }
@@ -446,7 +535,11 @@ impl CompanionApp {
 
     fn start_perch(&mut self, target: Landing) {
         let rest = self.stage.next_perch_rest();
-        self.stage.window_perch = Some(WindowPerch::on_window(target.rail, target.anchor.left, target.approach).with_arrival(rest));
+        self.stage.window_perch = Some(
+            WindowPerch::on_window(target.rail, target.anchor.left, target.approach)
+                .with_safe_x(Some(target.safe_x))
+                .with_arrival(rest),
+        );
         self.bind_perch(target);
     }
 
@@ -691,10 +784,30 @@ impl CompanionApp {
         if !watch_moves {
             self.window_perch.invitation = Invitation::default();
         }
-        if !available {
+        if !enabled {
             let openings = std::mem::take(&mut self.window_perch.openings);
             self.clear_window_perch();
             self.window_perch.openings = openings;
+            return;
+        }
+        if self.main_fullscreen_hidden {
+            // 微信/QQ/系统截图等临时全屏遮罩会触发全屏隐藏：此时保留当前窗沿停靠，
+            // 退出截图后猫咪继续留在窗沿上，不会突然瞬移回桌面。若原窗确实关闭/最小化则同步清理。
+            self.window_perch.waiting = None;
+            if suspend_perch_during_fullscreen(
+                &mut self.stage.window_perch,
+                perch::take_support_change(),
+            ) {
+                if let Some(anchor) = self.window_perch.anchor {
+                    self.discard_window_trails(anchor.window);
+                }
+                let openings = std::mem::take(&mut self.window_perch.openings);
+                self.clear_window_perch();
+                self.window_perch.openings = openings;
+            } else {
+                // 退出全屏后的第一帧立即重新采样宿主窗位置与可见性。
+                self.window_perch.last_sample = None;
+            }
             return;
         }
         if dragging {
@@ -801,6 +914,7 @@ impl CompanionApp {
             if let Some(p) = &mut self.stage.window_perch {
                 if let Some(t) = target {
                     self.window_perch.support_work = Some(t.work);
+                    p.set_safe_x(Some(t.safe_x));
                     p.follow_route(t.rail, t.approach);
                     if committed_to_support(*p) {
                         let contact_obscured =
@@ -899,7 +1013,7 @@ mod tests {
     #[test]
     fn an_obstructed_near_edge_can_use_the_other_side() {
         let (mut window, _) = fixture(1.0, 0);
-        window.bounds = [240, 180, 760, 640];
+        window.bounds = [240, 200, 760, 640];
         let feet = [200, 530];
         let preferred = unobstructed_landing(window, feet, 1.0, None, 0.0).unwrap();
         assert!(!preferred.anchor.left);
@@ -1003,7 +1117,10 @@ mod tests {
     #[test]
     fn replacement_window_chooses_its_nearest_edge_from_the_walking_cat() {
         for scale in [0.4, 1.0, 1.5] {
-            let (w, mut ground) = fixture(scale, -1600);
+            let (mut w, mut ground) = fixture(scale, -1600);
+            let shift = (100.0 * scale).round() as i32;
+            w.bounds[0] += shift;
+            w.bounds[2] += shift;
             ground[0] = w.bounds[0] - (80.0 * scale) as i32;
             let old = unobstructed_landing(w, ground, scale, None, 0.0).unwrap();
             let new = unobstructed_landing(w, ground, scale, None, 710.0).unwrap();
@@ -1056,19 +1173,29 @@ mod tests {
             for left in [false, true] {
                 let mut w = fixture(1., 0).0;
                 w.work = [-2400, 0, 0, 1600];
-                w.bounds = [-2100, 280, -300, 910];
-                let ground = [if left { -180 } else { -2220 }, 530];
+                w.bounds = [-2040, 350, -360, 910];
+                let ground = [if left { -180 } else { -2220 }, 600];
                 let full = unobstructed_landing(w, ground, scale, None, 0.).unwrap();
                 assert_eq!(full.anchor.left, left);
-                assert!(((full.rail.entry_x - full.rail.rest[0]).abs() - (1800. / scale - 2. * (STANCE + 8.))).abs() < 0.01);
+                assert!(((full.rail.entry_x - full.rail.rest[0]).abs() - (1680. / scale - 2. * (STANCE + 8.))).abs() < 0.01);
                 if left { w.bounds[0] -= 800; } else { w.bounds[2] += 800; }
                 let clipped = unobstructed_landing(w, ground, scale, None, 0.).unwrap();
-                let expected = if left { -2400. + (STANCE + 8.) * scale } else { -(STANCE + 8.) * scale };
+                let expected = if left { -2400. + SCREEN_BODY_MARGIN * scale } else { -SCREEN_BODY_MARGIN * scale };
                 assert!((f64::from(ground[0]) + clipped.rail.rest[0] * scale - expected).abs() < 0.01);
-                w.bounds[0] += 35;
-                w.bounds[2] += 35;
+                // Dragging the clipped window inward carries the cat smoothly with it.
+                let inward = if left { 35 } else { -35 };
+                w.bounds[0] += inward;
+                w.bounds[2] += inward;
                 let carried = unobstructed_landing(w, ground, scale, Some(clipped.anchor), 0.).unwrap();
-                assert!(((carried.rail.rest[0] - clipped.rail.rest[0]) * scale - 35.).abs() < 0.01);
+                assert!(((carried.rail.rest[0] - clipped.rail.rest[0]) * scale - f64::from(inward)).abs() < 0.01);
+                // Dragging the window further off-screen clamps the cat inside the monitor work area.
+                let outward = -inward * 3;
+                w.bounds[0] += outward;
+                w.bounds[2] += outward;
+                let clamped = unobstructed_landing(w, ground, scale, Some(clipped.anchor), 0.).unwrap();
+                let clamped_x = f64::from(ground[0]) + clamped.rail.rest[0] * scale;
+                assert!(clamped_x >= -2400. + SCREEN_BODY_MARGIN * scale - 0.01);
+                assert!(clamped_x <= -SCREEN_BODY_MARGIN * scale + 0.01);
             }
         }
     }
@@ -1076,9 +1203,9 @@ mod tests {
     fn ground_takeoff_precedes_the_outer_frame_on_both_sides_at_all_pet_sizes() {
         for scale in [0.4, 0.6, 1.0, 1.5] {
             let mut window = fixture(1., 0).0;
-            window.bounds = [230, 270, 700, 510];
+            window.bounds = [230, 300, 700, 540];
             for gx in [40, 310, 640, 900] {
-                let ground = [gx, 300];
+                let ground = [gx, 330];
                 let landing = unobstructed_landing(window, ground, scale, None, 0.0).unwrap();
                 let dir = if landing.anchor.left { -1. } else { 1. };
                 let edge = if landing.anchor.left { 700. } else { 230. };
@@ -1267,5 +1394,90 @@ mod tests {
             spring_contact_rect(window, [630, 430]),
             [629, 430, 630, 431]
         );
+    }
+
+    #[test]
+    fn temporary_fullscreen_overlay_suspends_perch_without_dropping_unless_host_withdrawn() {
+        let rail = Rail {
+            entry_x: -100.0,
+            rest: [-600.0, -200.0],
+            base_gap: 0.0,
+        };
+        let mut pet = Some(WindowPerch::on_window(
+            rail,
+            true,
+            Approach::Jump { from_x: 0.0 },
+        ));
+        // Advance until the cat is resting on the top-left of the window.
+        for _ in 0..2000 {
+            if pet.as_ref().is_some_and(WindowPerch::resting) {
+                break;
+            }
+            assert!(pet.as_mut().unwrap().advance(1.0 / 60.0));
+        }
+        assert!(pet.as_ref().unwrap().resting());
+        let saved_offset = pet.as_ref().unwrap().offset();
+
+        // Screenshot fullscreen overlay appears: perch is preserved and paused on rail, not cleared.
+        assert!(!suspend_perch_during_fullscreen(&mut pet, SupportChange::ZOrder));
+        assert!(pet.is_some());
+        assert!(pet.as_ref().unwrap().paused_on_rail());
+        assert!(pet.as_mut().unwrap().advance(0.5));
+        assert_eq!(pet.as_ref().unwrap().offset(), saved_offset);
+
+        // Screenshot overlay closes: un-obscuring resumes seamlessly in place.
+        pet.as_mut().unwrap().set_rail_obscured(false, false);
+        assert!(pet.as_ref().unwrap().resting());
+        assert_eq!(pet.as_ref().unwrap().offset(), saved_offset);
+
+        // Only if the underlying host window was actually closed/minimized should we clear.
+        assert!(suspend_perch_during_fullscreen(&mut pet, SupportChange::Withdrawn));
+    }
+
+    #[test]
+    fn window_against_screen_edge_keeps_full_cat_body_inside_work_area_even_while_dragged_offscreen() {
+        let scale = 1.05;
+        let work = [0, 0, 2560, 1528];
+        let ground = [1975, 1148];
+        // Window flush against the left monitor edge (like WeChat snapped/placed on the left).
+        let mut w = LedgeWindow {
+            id: WindowId { handle: 9, process: 3 },
+            bounds: [0, 240, 1300, 1100],
+            work,
+            moving: false,
+        };
+        let landing = unobstructed_landing(w, ground, scale, None, 0.0).unwrap();
+        // Must climb from the open right edge rather than squeezing off the left edge.
+        assert!(landing.anchor.left);
+        let rest_px = f64::from(ground[0]) + landing.rail.rest[0] * scale;
+        let min_safe_px = SCREEN_BODY_MARGIN * scale;
+        let max_safe_px = 2560.0 - SCREEN_BODY_MARGIN * scale;
+        assert!((rest_px - min_safe_px).abs() < 0.01);
+
+        // Dragging the same window partially past the left screen edge while perched must not
+        // push the cat outside the monitor.
+        w.bounds = [-140, 240, 1160, 1100];
+        let dragged = unobstructed_landing(w, ground, scale, Some(landing.anchor), 0.0).unwrap();
+        let dragged_rest_px = f64::from(ground[0]) + dragged.rail.rest[0] * scale;
+        let dragged_entry_px = f64::from(ground[0]) + dragged.rail.entry_x * scale;
+        assert!(dragged_rest_px >= min_safe_px - 0.01);
+        assert!(dragged_entry_px <= max_safe_px + 0.01);
+
+        // Dragging the window almost completely off-screen releases the perch cleanly.
+        w.bounds = [-1150, 240, 150, 1100];
+        assert!(unobstructed_landing(w, ground, scale, Some(landing.anchor), 0.0).is_none());
+
+        // Pushing a window too close to the top of the monitor prevents clipping the cat's head.
+        w.bounds = [300, 120, 1500, 900];
+        assert!(unobstructed_landing(w, ground, scale, None, 0.0).is_none());
+        w.bounds = [300, 80, 1500, 900];
+        assert!(unobstructed_landing(w, ground, scale, Some(landing.anchor), 0.0).is_none());
+
+        // Symmetric check against the right monitor edge.
+        w.bounds = [1260, 240, 2560, 1100];
+        let right_landing = unobstructed_landing(w, ground, scale, None, 0.0).unwrap();
+        assert!(!right_landing.anchor.left);
+        let right_rest_px = f64::from(ground[0]) + right_landing.rail.rest[0] * scale;
+        assert!((right_rest_px - max_safe_px).abs() < 0.01);
     }
 }

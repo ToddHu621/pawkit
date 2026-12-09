@@ -10,17 +10,52 @@ use super::super::todo_theme::TodoPageTheme;
 use super::super::*;
 use super::{format_plus_minutes, normalize_hhmm_input, repeat_short_label, TodoAction};
 use crate::config::TodoItem;
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::theme::{tfont, tfont_w, Surface, TypeRole};
 
-fn schedule_summary_label(repeat_mask: u8, remind_time: &str, nag: bool) -> Option<String> {
+fn repeat_short_label_loc(mask: u8, loc: AppLocale) -> String {
+    if !loc.is_english() {
+        return repeat_short_label(mask);
+    }
+    let m = mask & 0b0111_1111;
+    match m {
+        0 => "Once".into(),
+        0b0111_1111 => "Daily".into(),
+        0b0001_1111 => "Wkdays".into(),
+        0b0110_0000 => "Wkends".into(),
+        _ => {
+            let count = m.count_ones();
+            const SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+            const TINY: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+            let names = if count <= 2 { &SHORT } else { &TINY };
+            let parts: Vec<&str> = (0..7)
+                .filter(|b| (m & (1 << b)) != 0)
+                .map(|b| names[b])
+                .collect();
+            parts.join("·")
+        }
+    }
+}
+
+fn schedule_summary_label(
+    repeat_mask: u8,
+    remind_time: &str,
+    nag: bool,
+    loc: AppLocale,
+) -> Option<String> {
     let time_part = normalize_hhmm_input(remind_time).map(|rt| {
         if nag {
-            format!("{rt}·催")
+            if loc.is_english() {
+                format!("{rt}·Nag")
+            } else {
+                format!("{rt}·催")
+            }
         } else {
             rt
         }
     });
-    let repeat_part = (repeat_mask & 0b0111_1111 != 0).then(|| repeat_short_label(repeat_mask));
+    let repeat_part =
+        (repeat_mask & 0b0111_1111 != 0).then(|| repeat_short_label_loc(repeat_mask, loc));
     match (repeat_part, time_part) {
         (Some(rep), Some(tm)) => Some(format!("{rep} {tm}")),
         (None, Some(tm)) => Some(tm),
@@ -45,6 +80,7 @@ pub(super) fn render_inline_add_bar(
     theme: TodoPageTheme,
     s: f32,
 ) -> (Option<TodoAction>, bool) {
+    let loc = active_locale(ui.ctx());
     let focused_before = ui.ctx().memory(|m| m.focused() == Some(input_id));
     let can_submit = !draft.trim().is_empty();
 
@@ -52,7 +88,7 @@ pub(super) fn render_inline_add_bar(
     let submit_h = 24.0 * s;
     let submit_rect = right_control(row, submit_w, submit_h, 4.0 * s);
 
-    let sched_label = schedule_summary_label(repeat_mask, remind_time, nag);
+    let sched_label = schedule_summary_label(repeat_mask, remind_time, nag, loc);
     let has_schedule = sched_label.is_some();
     let sched_h = 21.0 * s;
     let sched_w = match &sched_label {
@@ -118,7 +154,7 @@ pub(super) fn render_inline_add_bar(
             egui::WidgetType::Button,
             ui.is_enabled(),
             time_open || has_schedule,
-            "定时与重复",
+            l_loc(loc, "定时与重复", "Schedule & repeat"),
         )
     });
     if ui.is_rect_visible(sched_rect) {
@@ -165,7 +201,11 @@ pub(super) fn render_inline_add_bar(
         )
         .on_hover_cursor(CursorIcon::PointingHand);
     submit_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, can_submit, "添加待办")
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            can_submit,
+            l_loc(loc, "添加待办", "Add task"),
+        )
     });
     if ui.is_rect_visible(submit_rect) {
         if can_submit && (submit_resp.hovered() || submit_resp.has_focus()) {
@@ -184,9 +224,9 @@ pub(super) fn render_inline_add_bar(
         s,
     );
     let hint = if is_empty {
-        "写下第一件事..."
+        l_loc(loc, "写下第一件事...", "Add your first task...")
     } else {
-        "添加一条待办..."
+        l_loc(loc, "添加一条待办...", "Add a task...")
     };
     let mut input_ui = ui.new_child(
         egui::UiBuilder::new()
@@ -264,6 +304,7 @@ pub(super) fn render_schedule_card(
     theme: TodoPageTheme,
     s: f32,
 ) -> ScheduleCardOut {
+    let loc = active_locale(ui.ctx());
     let focused_before = ui.ctx().memory(|m| m.focused() == Some(time_input_id));
     let normalized_now = normalize_hhmm_input(remind_time);
     let invalid_nonempty = !remind_time.trim().is_empty() && normalized_now.is_none();
@@ -338,7 +379,21 @@ pub(super) fn render_schedule_card(
     );
 
     let has_any = !remind_time.trim().is_empty() || *nag || (*repeat_mask & 0b0111_1111) != 0;
-    let clear_w = 28.0 * s;
+    let clear_lbl = l_loc(loc, "清除", "Clear");
+    let clear_w = if loc.is_english() {
+        (ui.painter()
+            .layout_no_wrap(
+                clear_lbl.to_owned(),
+                tfont_w(Surface::Panel, TypeRole::Caption, Weight::Medium, s),
+                theme.primary,
+            )
+            .size()
+            .x
+            + 9.0 * s)
+            .max(28.0 * s)
+    } else {
+        28.0 * s
+    };
     let clear_rect = right_control(row1, clear_w, pill_h, 4.0 * s);
     let right_limit = if has_any {
         clear_rect.left() - 4.0 * s
@@ -346,7 +401,7 @@ pub(super) fn render_schedule_card(
         row1.right() - 4.0 * s
     };
 
-    let nag_label = "每15分催";
+    let nag_label = l_loc(loc, "每15分催", "15m nag");
     let nag_w = ui
         .painter()
         .layout_no_wrap(
@@ -364,14 +419,14 @@ pub(super) fn render_schedule_card(
     let preset_limit = nag_rect.left() - 4.0 * s;
 
     let plus_30_val = format_plus_minutes(now_minutes, 30);
-    let quick_presets: [(&str, &str); 4] = [
-        ("+30分", plus_30_val.as_str()),
-        ("09:00", "09:00"),
-        ("12:00", "12:00"),
-        ("18:00", "18:00"),
+    let quick_presets: [(&str, &str, &str); 4] = [
+        ("+30分", l_loc(loc, "+30分", "+30m"), plus_30_val.as_str()),
+        ("09:00", "09:00", "09:00"),
+        ("12:00", "12:00", "12:00"),
+        ("18:00", "18:00", "18:00"),
     ];
     let mut cur_x = time_box.right() + 4.0 * s;
-    for (label, target_hhmm) in quick_presets {
+    for (id_key, label, target_hhmm) in quick_presets {
         let w = ui
             .painter()
             .layout_no_wrap(
@@ -390,7 +445,7 @@ pub(super) fn render_schedule_card(
         let resp = ui
             .interact(
                 rect,
-                ui.make_persistent_id((id_prefix, "time_preset", label)),
+                ui.make_persistent_id((id_prefix, "time_preset", id_key)),
                 Sense::click(),
             )
             .on_hover_cursor(CursorIcon::PointingHand);
@@ -465,7 +520,7 @@ pub(super) fn render_schedule_card(
             )
             .on_hover_cursor(CursorIcon::PointingHand);
         clear_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "清除")
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), clear_lbl)
         });
         if ui.is_rect_visible(clear_rect) {
             let hov = clear_resp.hovered() || clear_resp.has_focus();
@@ -475,7 +530,7 @@ pub(super) fn render_schedule_card(
                 theme.pill_bg
             };
             let ink = if hov { theme.primary } else { theme.muted };
-            paint_action_pill(ui.painter(), clear_rect, "清除", fill, ink, s);
+            paint_action_pill(ui.painter(), clear_rect, clear_lbl, fill, ink, s);
         }
         if clear_resp.clicked() {
             remind_time.clear();
@@ -489,7 +544,12 @@ pub(super) fn render_schedule_card(
     let mut rx = row2.left() + 5.0 * s;
     let r_limit = row2.right() - 4.0 * s;
     let cur_mask = *repeat_mask & 0b0111_1111;
-    for (lbl, preset_mask) in [("单次", 0u8), ("每天", 0b0111_1111u8), ("工作日", 0b0001_1111u8)] {
+    for (id_key, en_lbl, preset_mask) in [
+        ("单次", "Once", 0u8),
+        ("每天", "Daily", 0b0111_1111u8),
+        ("工作日", "Wkdays", 0b0001_1111u8),
+    ] {
+        let lbl = l_loc(loc, id_key, en_lbl);
         let w = ui
             .painter()
             .layout_no_wrap(
@@ -508,7 +568,7 @@ pub(super) fn render_schedule_card(
         let resp = ui
             .interact(
                 rect,
-                ui.make_persistent_id((id_prefix, "rep_preset", lbl)),
+                ui.make_persistent_id((id_prefix, "rep_preset", id_key)),
                 Sense::click(),
             )
             .on_hover_cursor(CursorIcon::PointingHand);
@@ -537,7 +597,12 @@ pub(super) fn render_schedule_card(
 
     rx += 3.0 * s;
     let day_w = 19.0 * s;
-    for (bit, day_lbl) in ["一", "二", "三", "四", "五", "六", "日"].iter().enumerate() {
+    let day_labels: [&str; 7] = if loc.is_english() {
+        ["M", "T", "W", "T", "F", "S", "S"]
+    } else {
+        ["一", "二", "三", "四", "五", "六", "日"]
+    };
+    for (bit, day_lbl) in day_labels.iter().enumerate() {
         if rx + day_w > r_limit + 0.5 {
             break;
         }
@@ -604,9 +669,12 @@ pub(super) fn render_edit_composer(
     theme: TodoPageTheme,
     s: f32,
 ) -> (Option<TodoAction>, bool) {
+    let loc = active_locale(ui.ctx());
+    let save_lbl = l_loc(loc, "保存", "Save");
+    let cancel_lbl = l_loc(loc, "取消", "Cancel");
     let pill_h = 21.0 * s;
-    let cancel_w = 34.0 * s;
-    let save_w = 34.0 * s;
+    let cancel_w = if loc.is_english() { 42.0 * s } else { 34.0 * s };
+    let save_w = if loc.is_english() { 36.0 * s } else { 34.0 * s };
     let right_inset = 4.0 * s;
     let gap = 4.0 * s;
     let cancel_rect = right_control(header_rect, cancel_w, pill_h, right_inset);
@@ -644,7 +712,7 @@ pub(super) fn render_edit_composer(
             .margin(egui::Margin::ZERO)
             .font(tfont(Surface::Panel, TypeRole::Body, s))
             .text_color(theme.primary)
-            .hint_text(egui::RichText::new("待办名称").color(theme.muted)),
+            .hint_text(egui::RichText::new(l_loc(loc, "待办名称", "Task title")).color(theme.muted)),
     );
 
     let save_resp = ui
@@ -658,7 +726,7 @@ pub(super) fn render_edit_composer(
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
             !draft.trim().is_empty(),
-            "保存",
+            save_lbl,
         )
     });
     let cancel_resp = ui
@@ -669,7 +737,7 @@ pub(super) fn render_edit_composer(
         )
         .on_hover_cursor(CursorIcon::PointingHand);
     cancel_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "取消")
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), cancel_lbl)
     });
 
     if ui.is_rect_visible(header_rect) {
@@ -692,7 +760,7 @@ pub(super) fn render_edit_composer(
         } else {
             theme.muted
         };
-        paint_action_pill(ui.painter(), save_rect, "保存", save_bg, save_ink, s);
+        paint_action_pill(ui.painter(), save_rect, save_lbl, save_bg, save_ink, s);
 
         let cancel_bg = if cancel_resp.hovered() || cancel_resp.has_focus() {
             theme.pill_hover_bg
@@ -704,7 +772,7 @@ pub(super) fn render_edit_composer(
         } else {
             theme.secondary
         };
-        paint_action_pill(ui.painter(), cancel_rect, "取消", cancel_bg, cancel_ink, s);
+        paint_action_pill(ui.painter(), cancel_rect, cancel_lbl, cancel_bg, cancel_ink, s);
     }
 
     let sched_out = render_schedule_card(
@@ -785,6 +853,7 @@ pub(super) fn render_task_row(
     theme: TodoPageTheme,
     s: f32,
 ) -> Option<TodoAction> {
+    let loc = active_locale(ui.ctx());
     let done = scheduled_today && item.is_done(today);
     let due_undone = scheduled_today && !done && item.is_due_undone(date, today, now_minutes);
     let check_rect = checkbox_rect(row, s);
@@ -804,8 +873,10 @@ pub(super) fn render_task_row(
     let text_ct = if scheduled_today { ct } else { 0.52 };
 
     if menu_open {
+        let edit_lbl = l_loc(loc, "编辑", "Edit");
+        let remove_lbl = l_loc(loc, "移除", "Delete");
         let pill_h = 19.0 * s;
-        let remove_w = 34.0 * s;
+        let remove_w = if loc.is_english() { 42.0 * s } else { 34.0 * s };
         let edit_w = 34.0 * s;
         let pill_gap = 4.0 * s;
         let right_inset = 5.0 * s;
@@ -849,7 +920,7 @@ pub(super) fn render_task_row(
             )
             .on_hover_cursor(CursorIcon::PointingHand);
         edit_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "编辑")
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), edit_lbl)
         });
         let remove_resp = ui
             .interact(
@@ -859,7 +930,7 @@ pub(super) fn render_task_row(
             )
             .on_hover_cursor(CursorIcon::PointingHand);
         remove_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "移除")
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), remove_lbl)
         });
 
         if ui.is_rect_visible(row) {
@@ -888,7 +959,7 @@ pub(super) fn render_task_row(
             paint_action_pill(
                 ui.painter(),
                 edit_rect,
-                "编辑",
+                edit_lbl,
                 if edit_resp.hovered() || edit_resp.has_focus() {
                     theme.pill_hover_bg
                 } else {
@@ -900,7 +971,7 @@ pub(super) fn render_task_row(
             paint_action_pill(
                 ui.painter(),
                 remove_rect,
-                "移除",
+                remove_lbl,
                 if remove_resp.hovered() || remove_resp.has_focus() {
                     theme.danger_hover
                 } else {
@@ -958,7 +1029,11 @@ pub(super) fn render_task_row(
         )
         .on_hover_cursor(CursorIcon::PointingHand);
     more_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "更多操作")
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            l_loc(loc, "更多操作", "More actions"),
+        )
     });
 
     let row_hovered =

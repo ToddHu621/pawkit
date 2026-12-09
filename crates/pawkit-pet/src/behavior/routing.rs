@@ -616,16 +616,14 @@ impl Behavior {
         if self.phase == Phase::Rest {
             self.performing_wind_down = None;
             if self.current == activity && activity != Activity::Stroll && !self.will_travel() {
-                if activity == Activity::Eat && self.elapsed >= EAT_HEAD_LIFT_SECS {
-                    self.elapsed = 0.0;
-                } else if activity == Activity::Play
-                    && self.elapsed.rem_euclid(PLAY_CYCLE_SECS)
-                        >= PLAY_CONTACT_SECS + PLAY_BALL_SETTLE_SECS
-                {
-                    self.elapsed = 0.0;
-                } else if activity == Activity::Roll
-                    && self.elapsed.rem_euclid(ROLL_CYCLE_SECS) >= ROLL_END_SECS
-                {
+                let restart_cycle = (activity == Activity::Eat
+                    && self.elapsed >= EAT_HEAD_LIFT_SECS)
+                    || (activity == Activity::Play
+                        && self.elapsed.rem_euclid(PLAY_CYCLE_SECS)
+                            >= PLAY_CONTACT_SECS + PLAY_BALL_SETTLE_SECS)
+                    || (activity == Activity::Roll
+                        && self.elapsed.rem_euclid(ROLL_CYCLE_SECS) >= ROLL_END_SECS);
+                if restart_cycle {
                     self.elapsed = 0.0;
                 }
                 if activity.rest_clip() == "frontsit" {
@@ -685,7 +683,13 @@ impl Behavior {
             return;
         }
         self.stroll_limits = limits;
-        let Some((lo, hi)) = limits.filter(|_| self.is_strolling()) else { return };
+        let strolling = self.is_strolling();
+        let non_prop_route = strolling
+            || matches!(
+                self.desired,
+                Activity::FrontSit | Activity::GroundSleep | Activity::Crouch | Activity::Roll
+            );
+        let Some((lo, hi)) = limits.filter(|_| non_prop_route) else { return };
         if self.redirect_pending {
             self.pending_x = self.pending_x.clamp(lo, hi);
         }
@@ -696,17 +700,23 @@ impl Behavior {
         let target = self.target_x.clamp(lo, hi);
         match self.phase {
             Phase::Preparing | Phase::Rising | Phase::Standing | Phase::Stretching => {
-                self.target_x = self.stroll_destination(lo, hi);
+                self.target_x = if strolling {
+                    self.stroll_destination(lo, hi)
+                } else {
+                    target
+                };
             }
             Phase::Walking => {
                 let dir = if self.facing_left { -1.0 } else { 1.0 };
                 let remaining = (target - self.x) * dir;
                 self.target_x = target;
                 if remaining <= 0.5 {
-                    let destination = self.stroll_destination(lo, hi);
                     self.enter_walk_stopping(0.0);
-                    self.pending_x = destination;
-                    self.redirect_pending = (destination - self.x).abs() > 0.5;
+                    if strolling {
+                        let destination = self.stroll_destination(lo, hi);
+                        self.pending_x = destination;
+                        self.redirect_pending = (destination - self.x).abs() > 0.5;
+                    }
                 } else if self.walk_stage == WalkStage::Stopping {
                     self.enter_walk_stopping(remaining);
                 }
@@ -839,31 +849,45 @@ impl Behavior {
                     self.rng.range_i32(315, 406) as f64
                 }
             }
-            Activity::FrontSit | Activity::GroundSleep | Activity::Crouch | Activity::Roll
-                if !(130.0..=670.0).contains(&self.x) => self.x,
-            Activity::FrontSit => {
-                if self.x >= 320.0 && (self.x - self.prop_station_x(Activity::Drink)).abs() > 28.0 {
+            Activity::FrontSit | Activity::GroundSleep | Activity::Crouch | Activity::Roll => {
+                let raw = if !(130.0..=670.0).contains(&self.x) {
                     self.x
                 } else {
-                    500.0
-                }
-            }
-            Activity::GroundSleep if self.current == Activity::Crouch => self.x,
-            Activity::Crouch if self.current == Activity::GroundSleep => self.x,
-            Activity::Roll | Activity::GroundSleep => {
-                if self.x >= 440.0
-                    && !matches!(self.current, Activity::Eat | Activity::Drink)
-                {
-                    self.x
+                    match activity {
+                        Activity::FrontSit => {
+                            if self.x >= 320.0
+                                && (self.x - self.prop_station_x(Activity::Drink)).abs() > 28.0
+                            {
+                                self.x
+                            } else {
+                                500.0
+                            }
+                        }
+                        Activity::GroundSleep if self.current == Activity::Crouch => self.x,
+                        Activity::Crouch if self.current == Activity::GroundSleep => self.x,
+                        Activity::Roll | Activity::GroundSleep => {
+                            if self.x >= 440.0
+                                && !matches!(self.current, Activity::Eat | Activity::Drink)
+                            {
+                                self.x
+                            } else {
+                                610.0
+                            }
+                        }
+                        Activity::Crouch => {
+                            if self.rng.range_i32(0, 2) == 0 {
+                                445.0
+                            } else {
+                                590.0
+                            }
+                        }
+                        _ => self.x,
+                    }
+                };
+                if let Some((lo, hi)) = self.stroll_limits {
+                    raw.clamp(lo, hi)
                 } else {
-                    610.0
-                }
-            }
-            Activity::Crouch => {
-                if self.rng.range_i32(0, 2) == 0 {
-                    445.0
-                } else {
-                    590.0
+                    raw
                 }
             }
         }

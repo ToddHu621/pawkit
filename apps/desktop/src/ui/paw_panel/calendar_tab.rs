@@ -215,21 +215,23 @@ fn empty_calendar_art(ctx: &egui::Context) -> egui::TextureHandle {
 
 const CALENDAR_COMPOSER_DRAFT_ID: &str = "peeko_calendar_composer_draft";
 
-const REMIND_CHIPS: [(&str, Option<u32>); 5] = [
-    ("不提醒", None),
-    ("准时", Some(0)),
-    ("提前5分", Some(5)),
-    ("提前15分", Some(15)),
-    ("提前30分", Some(30)),
+const REMIND_CHIPS: [(&str, crate::assist::calendar::CalendarReminderChoice); 5] = [
+    ("不提醒", crate::assist::calendar::CalendarReminderChoice::Disabled),
+    ("准时", crate::assist::calendar::CalendarReminderChoice::OnTime),
+    ("提前5分", crate::assist::calendar::CalendarReminderChoice::BeforeMinutes(5)),
+    ("提前15分", crate::assist::calendar::CalendarReminderChoice::BeforeMinutes(15)),
+    ("提前30分", crate::assist::calendar::CalendarReminderChoice::BeforeMinutes(30)),
 ];
 
-fn snap_remind_chip(mins: Option<u32>) -> Option<u32> {
-    match mins {
-        None => None,
-        Some(0) => Some(0),
-        Some(1..=9) => Some(5),
-        Some(10..=22) => Some(15),
-        Some(_) => Some(30),
+fn snap_new_default_remind_choice(
+    default_remind: u32,
+) -> crate::assist::calendar::CalendarReminderChoice {
+    use crate::assist::calendar::CalendarReminderChoice as C;
+    match default_remind {
+        0 => C::Disabled,
+        1..=9 => C::BeforeMinutes(5),
+        10..=22 => C::BeforeMinutes(15),
+        _ => C::BeforeMinutes(30),
     }
 }
 
@@ -266,7 +268,7 @@ struct CalendarComposerDraft {
     end_date: String,
     start_hm: String,
     end_hm: String,
-    remind_mins: Option<u32>,
+    remind_choice: crate::assist::calendar::CalendarReminderChoice,
     location: String,
     confirm_delete: bool,
     focus_title_once: bool,
@@ -279,11 +281,7 @@ impl CalendarComposerDraft {
         let rounded_start = (((total_mins / 30) + 1) * 30).min(22 * 60 + 30);
         let rounded_end = (rounded_start + 60).min(23 * 60 + 59);
         let ymd = day.format("%Y-%m-%d").to_string();
-        let remind_mins = if default_remind == 0 {
-            None
-        } else {
-            snap_remind_chip(Some(default_remind))
-        };
+        let remind_choice = snap_new_default_remind_choice(default_remind);
         Self {
             uid: None,
             title: String::new(),
@@ -291,7 +289,7 @@ impl CalendarComposerDraft {
             end_date: ymd,
             start_hm: format!("{:02}:{:02}", rounded_start / 60, rounded_start % 60),
             end_hm: format!("{:02}:{:02}", rounded_end / 60, rounded_end % 60),
-            remind_mins,
+            remind_choice,
             location: String::new(),
             confirm_delete: false,
             focus_title_once: true,
@@ -330,6 +328,7 @@ impl CalendarComposerDraft {
                 .map(|dt| dt.with_timezone(&Local).format("%H:%M").to_string())
                 .unwrap_or_else(|| "10:30".into())
         };
+        // 原样保留已有日程的精确提醒设置（如提前 10/60/120 分钟或继承默认），绝不在打开编辑器时强行吸附改值（AI-07）
         Self {
             uid: Some(ev.uid.clone()),
             title: ev.title.clone(),
@@ -337,7 +336,7 @@ impl CalendarComposerDraft {
             end_date: end_day.format("%Y-%m-%d").to_string(),
             start_hm,
             end_hm,
-            remind_mins: snap_remind_chip(ev.reminder_mins),
+            remind_choice: ev.reminder_choice(),
             location: ev.location.clone(),
             confirm_delete: false,
             focus_title_once: true,

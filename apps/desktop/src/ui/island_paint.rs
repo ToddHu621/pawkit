@@ -32,7 +32,7 @@ pub use primitives::{
     paint_speaker_icon, paint_stopwatch_icon, paint_teacup_break, paint_tray_icon,
 };
 
-pub use wireless_glyphs::paint_wireless_device_glyph;
+pub use wireless_glyphs::{paint_earbud_case_glyph, paint_wireless_device_glyph};
 
 pub use weather_art::{
     paint_weather_hero_ambient_halo, paint_weather_illustration,

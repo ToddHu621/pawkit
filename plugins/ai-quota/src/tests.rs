@@ -265,6 +265,7 @@ fn claude_local_merge_prefers_desktop_cache_while_retaining_local_tokens() {
     let tokens = AiLocalTokenSummary {
         today_tokens: 12_345,
         week_tokens: 98_765,
+        ..Default::default()
     };
     let history = vec![AiQuotaWindow {
         label: "5小时".into(),
@@ -767,4 +768,30 @@ fn spawn_verify_account_respects_cancel_flag_without_invoking_callback() {
         "pre-cancelled verify must disconnect immediately without sending result"
     );
     assert!(!called.load(Ordering::Acquire));
+}
+
+#[test]
+fn rate_limit_exponential_backoff_and_offpeak_wrap_work() {
+    use crate::service::compute_rate_limit_backoff_secs;
+    assert_eq!(compute_rate_limit_backoff_secs(1, 0), 120);
+    assert_eq!(compute_rate_limit_backoff_secs(2, 0), 240);
+    assert_eq!(compute_rate_limit_backoff_secs(3, 0), 480);
+    assert_eq!(compute_rate_limit_backoff_secs(4, 0), 960);
+    assert_eq!(compute_rate_limit_backoff_secs(5, 0), 1800);
+    assert_eq!(compute_rate_limit_backoff_secs(8, 0), 1800);
+    assert_eq!(compute_rate_limit_backoff_secs(1, 600), 600);
+    assert_eq!(compute_rate_limit_backoff_secs(1, 3600), 1800);
+
+    let mut cfg = AiQuotaConfig::default();
+    assert!(!cfg.is_in_offpeak_at(2, 0));
+    cfg.offpeak_enabled = true;
+    cfg.offpeak_start = "00:30".into();
+    cfg.offpeak_end = "08:30".into();
+    assert!(cfg.is_in_offpeak_at(3, 15));
+    assert!(!cfg.is_in_offpeak_at(9, 0));
+    cfg.offpeak_start = "23:00".into();
+    cfg.offpeak_end = "07:00".into();
+    assert!(cfg.is_in_offpeak_at(23, 30));
+    assert!(cfg.is_in_offpeak_at(6, 59));
+    assert!(!cfg.is_in_offpeak_at(12, 0));
 }

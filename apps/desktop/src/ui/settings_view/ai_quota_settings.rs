@@ -10,9 +10,126 @@ use crate::assist::ai_quota::{
     spawn_verify_account, validate_provider_secret, AiAccent, AiAccount, AiAccountSnapshot,
     AiAccountStatus, AiDisplayMode, AiProvider, AiRegion, RelayFlavor,
 };
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
+
+fn ai_provider_label(loc: AppLocale, p: AiProvider) -> &'static str {
+    if !loc.is_english() {
+        return p.label();
+    }
+    match p {
+        AiProvider::Glm => "Zhipu GLM",
+        AiProvider::Moonshot => "Moonshot",
+        AiProvider::GeminiWeb => "Gemini Web",
+        AiProvider::Doubao => "Doubao",
+        AiProvider::Relay => "AI Relay",
+        _ => p.label(),
+    }
+}
+
+fn ai_provider_picker_label(loc: AppLocale, p: AiProvider) -> &'static str {
+    if !loc.is_english() {
+        return p.picker_label();
+    }
+    match p {
+        AiProvider::Codex => "Codex (Local CLI)",
+        AiProvider::Claude => "Claude (Local Cache + Token)",
+        AiProvider::KimiCode => "Kimi Code (Local CLI)",
+        AiProvider::Kiro => "Kiro (Local IDE)",
+        AiProvider::OpenCodeLocal => "OpenCode (Local CLI)",
+        AiProvider::WorkBuddy => "WorkBuddy (Local / Token)",
+        AiProvider::Antigravity => "Antigravity CLI (Local CLI)",
+        AiProvider::DeepSeek => "DeepSeek (API Balance)",
+        AiProvider::Glm => "Zhipu GLM / Z.ai (Plan)",
+        AiProvider::MiniMax => "MiniMax (Token Plan)",
+        AiProvider::Moonshot => "Moonshot Kimi (API Balance)",
+        AiProvider::OpenRouter => "OpenRouter (Credits)",
+        AiProvider::OpenCodeGo => "OpenCode Go (API Key)",
+        AiProvider::CursorGrok => "Cursor / Grok Bot (Weekly Quota)",
+        AiProvider::GeminiWeb => "Gemini Web (Cookie)",
+        AiProvider::Doubao => "Doubao (Web Cookie)",
+        AiProvider::Relay => "AI Relay (New API / Sub2API / One API)",
+    }
+}
+
+fn ai_provider_setup_hint(loc: AppLocale, p: AiProvider) -> &'static str {
+    if !loc.is_english() {
+        return p.setup_hint();
+    }
+    match p {
+        AiProvider::Codex => "Reads ~/.codex/auth.json and session token stats in read-only mode without modifying login state.",
+        AiProvider::Claude => "Reads local Claude Desktop disk cache (Cache_Data) and ~/.claude session tokens offline with zero network calls.",
+        AiProvider::KimiCode => "Reads ~/.kimi-code or ~/.kimi credentials in read-only mode to check plan quota windows.",
+        AiProvider::Kiro => "Reads ~/.aws/sso/cache/kiro-auth-token.json in read-only mode for available credits and bonus quota.",
+        AiProvider::OpenCodeLocal => "Reads ~/.local/share/opencode/auth.json in read-only mode to check Go plan windows.",
+        AiProvider::WorkBuddy => "Auto-detects local WorkBuddy login, or paste an optional Bearer / Cookie to query remaining points.",
+        AiProvider::Antigravity => "Auto-detects local agy / antigravity CLI to read model quota windows and remaining credits.",
+        AiProvider::DeepSeek => "Enter your DeepSeek API Key (stored encrypted in Windows Credential Manager).",
+        AiProvider::Glm => "Enter your Zhipu (China) or Z.ai (Global) API Key to track Coding Plan windows and calls.",
+        AiProvider::MiniMax => "Enter your MiniMax Token Plan API Key to track remaining cycle quota.",
+        AiProvider::Moonshot => "Enter your Moonshot API Key to view available cash and voucher balance.",
+        AiProvider::OpenRouter => "Enter your OpenRouter API Key to sync total Credits and daily/monthly spend.",
+        AiProvider::OpenCodeGo => "Enter your OpenCode Go API Key to monitor 5-hour and weekly rolling quotas.",
+        AiProvider::CursorGrok => "Enter a Cursor / Grok Bot Bearer Token (leave blank to read local sand-secrets.json) for weekly quota.",
+        AiProvider::GeminiWeb => "Paste a gemini.google.com Google Cookie header (optionally set email for authuser) to track 5h & weekly limits.",
+        AiProvider::Doubao => "Paste a doubao.com Cookie header with sessionid to track 5h, weekly, and membership limits.",
+        AiProvider::Relay => "Enter the relay base URL (e.g., https://api.example.com) and token; auto-detects New API / Sub2API / One API.",
+    }
+}
+
+fn ai_provider_secret_label(loc: AppLocale, p: AiProvider) -> &'static str {
+    if !loc.is_english() {
+        return p.secret_field_label();
+    }
+    match p {
+        AiProvider::GeminiWeb => "Google Cookie",
+        AiProvider::Doubao => "Doubao Cookie",
+        AiProvider::CursorGrok => "Bearer Token (opt)",
+        AiProvider::WorkBuddy => "Bearer / Cookie (opt)",
+        _ => "API Key / Token",
+    }
+}
+
+fn ai_provider_secret_hint(loc: AppLocale, p: AiProvider) -> &'static str {
+    if !loc.is_english() {
+        return p.secret_field_hint();
+    }
+    match p {
+        AiProvider::CursorGrok => "Leave blank to auto-detect local Grok Bot, or paste Bearer Token",
+        AiProvider::WorkBuddy => "Leave blank to auto-detect local client, or paste Bearer/Cookie",
+        _ => p.secret_field_hint(),
+    }
+}
+
+fn ai_provider_missing_secret(loc: AppLocale, p: AiProvider) -> &'static str {
+    if !loc.is_english() {
+        return p.missing_secret_message();
+    }
+    match p {
+        AiProvider::GeminiWeb => "Please enter a valid Google Cookie header",
+        AiProvider::Doubao => "Please enter a Doubao Cookie header containing sessionid",
+        AiProvider::CursorGrok => "Please enter a Cursor / Grok Bot Bearer Token",
+        _ => "Please enter an API Key",
+    }
+}
+
+fn ai_accent_label(loc: AppLocale, accent: AiAccent) -> &'static str {
+    if !loc.is_english() {
+        return accent.label();
+    }
+    match accent {
+        AiAccent::Brand => "Brand Default",
+        AiAccent::Violet => "Violet",
+        AiAccent::Orange => "Orange",
+        AiAccent::Blue => "Blue",
+        AiAccent::Cyan => "Cyan",
+        AiAccent::Pink => "Pink",
+        AiAccent::Gold => "Gold",
+        AiAccent::Green => "Green",
+    }
+}
 
 pub(crate) struct AiQuotaDraftState {
     pub composer_open: bool,
@@ -162,17 +279,21 @@ impl SettingsBookUi {
         pal: &SettingsPalette,
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
+        jump_to: &mut Option<SettingGroup>,
     ) {
+        let loc = active_locale(ui.ctx());
         let quota_active =
             crate::app::plugins::plugin_enabled_in_settings(settings, "ai-quota");
         let enabled_cnt = settings.ai_quota.enabled_accounts().len();
         let total_cnt = settings.ai_quota.accounts.len();
         let badge_txt = if !quota_active {
-            "已关闭".to_string()
+            l_loc(loc, "已关闭", "Off").to_string()
         } else if self.ai_quota_snap.refreshing {
-            "后台同步中…".to_string()
+            l_loc(loc, "后台同步中…", "Syncing…").to_string()
         } else if total_cnt == 0 {
-            "待连接账号".to_string()
+            l_loc(loc, "待连接账号", "No accounts").to_string()
+        } else if loc.is_english() {
+            format!("{enabled_cnt}/{total_cnt} active")
         } else {
             format!("{enabled_cnt}/{total_cnt} 监控中")
         };
@@ -188,10 +309,14 @@ impl SettingsBookUi {
             let mut trigger_discover = false;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                if settings_primary_button(ui, "+ 添加账号", None, pal).clicked() {
+                if settings_primary_button(ui, l_loc(loc, "+ 添加账号", "+ Add Account"), None, pal)
+                    .clicked()
+                {
                     self.ai_quota_draft.open_fresh_add();
                 }
-                if themed_chip_button(ui, "识别本机账号", false, pal).clicked() {
+                if themed_chip_button(ui, l_loc(loc, "识别本机账号", "Detect Local"), false, pal)
+                    .clicked()
+                {
                     trigger_discover = true;
                 }
                 status_pill(ui, &badge_txt, badge_fg, badge_bg);
@@ -199,16 +324,20 @@ impl SettingsBookUi {
             if total_cnt == 0 {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new("还未连接账号。可以添加已在用的服务，也可以识别本机工具。")
-                            .font(sfont(TypeRole::Footnote))
-                            .color(pal.muted),
+                        egui::RichText::new(l_loc(
+                            loc,
+                            "还未连接账号。可以添加已在用的服务，也可以识别本机工具。",
+                            "No accounts connected yet. Add an AI service or auto-detect local tools.",
+                        ))
+                        .font(sfont(TypeRole::Footnote))
+                        .color(pal.muted),
                     )
                     .wrap(),
                 );
             }
 
             if trigger_discover {
-                self.run_ai_local_discovery(settings, flags);
+                self.run_ai_local_discovery(loc, settings, flags);
             }
 
             if let Some((ok, msg)) = &self.ai_quota_draft.feedback {
@@ -234,43 +363,52 @@ impl SettingsBookUi {
             }
 
             card_divider(ui, pal);
-            let mut quota_enabled =
-                crate::app::plugins::plugin_enabled_in_settings(settings, "ai-quota");
-            if setting_switch_row(
-                ui,
-                "ai_quota_body_enable_sw",
-                "自动更新用量",
-                "每 3 分钟更新一次账号额度与余额；关闭后不影响下方的 AI 会话追踪",
-                &mut quota_enabled,
-                pal,
-            ) {
-                crate::app::plugins::set_plugin_enabled_in_settings(
-                    settings,
-                    "ai-quota",
-                    quota_enabled,
-                );
-                flags.ai_quota_changed = true;
-                flags.plugins_changed = true;
-                flags.settings_changed = true;
-            }
-
-            card_divider(ui, pal);
             self.render_ai_display_and_remind_controls(ui, pal, settings, flags);
 
             card_divider(ui, pal);
-            self.render_ai_sessions_settings_block(ui, pal, settings, flags);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                ui.label(
+                    egui::RichText::new(l_loc(
+                        loc,
+                        "想让 Codex 等 AI 客户端通过 MCP 控制小兜？",
+                        "Want Codex or MCP clients to control Pawkit?",
+                    ))
+                    .font(sfont(TypeRole::Footnote))
+                    .color(pal.muted),
+                );
+                if themed_chip_button(
+                    ui,
+                    l_loc(loc, "AI 控制（MCP）›", "AI Control (MCP) ›"),
+                    false,
+                    pal,
+                )
+                .clicked()
+                {
+                    *jump_to = Some(SettingGroup::McpControl);
+                }
+            });
         });
 
         self.render_ai_composer_modal(ui, pal, settings);
     }
 
-    fn run_ai_local_discovery(&mut self, settings: &mut Settings, flags: &mut SettingsSyncFlags) {
+    fn run_ai_local_discovery(
+        &mut self,
+        loc: AppLocale,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
         let discovered = discover_local_accounts(&settings.ai_quota.accounts);
         if discovered.is_empty() {
             self.ai_quota_draft.feedback = Some((
                 false,
-                "未发现新的本机 AI 客户端（支持 Codex / Claude / Kimi Code / Kiro / OpenCode / WorkBuddy / Antigravity CLI），可在下方手动添加账号"
-                    .into(),
+                l_loc(
+                    loc,
+                    "未发现新的本机 AI 客户端（支持 Codex / Claude / Kimi Code / Kiro / OpenCode / WorkBuddy / Antigravity CLI），可在下方手动添加账号",
+                    "No new local AI clients found (supports Codex / Claude / Kimi Code / Kiro / OpenCode / WorkBuddy / Antigravity CLI). You can add accounts manually.",
+                )
+                .into(),
             ));
         } else {
             let names: Vec<String> = discovered.iter().map(|a| a.alias.clone()).collect();
@@ -282,8 +420,14 @@ impl SettingsBookUi {
             settings.ai_quota.accounts.extend(discovered);
             flags.settings_changed = true;
             flags.ai_quota_changed = true;
-            self.ai_quota_draft.feedback =
-                Some((true, format!("已自动识别并连接：{}", names.join("、"))));
+            self.ai_quota_draft.feedback = Some((
+                true,
+                if loc.is_english() {
+                    format!("Detected and connected: {}", names.join(", "))
+                } else {
+                    format!("已自动识别并连接：{}", names.join("、"))
+                },
+            ));
         }
     }
 
@@ -294,15 +438,16 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         setting_control_row(
             ui,
-            "用量显示方式",
-            "切换剩余百分比或已用百分比",
+            l_loc(loc, "用量显示方式", "Usage Display"),
+            l_loc(loc, "切换剩余百分比或已用百分比", "Switch between remaining % and used %"),
             pal,
             |ui| {
                 let opts = [
-                    (AiDisplayMode::Remaining, "显示剩余 %"),
-                    (AiDisplayMode::Used, "显示已用 %"),
+                    (AiDisplayMode::Remaining, l_loc(loc, "显示剩余 %", "Remaining %")),
+                    (AiDisplayMode::Used, l_loc(loc, "显示已用 %", "Used %")),
                 ];
                 if segmented_control(
                     ui,
@@ -321,8 +466,12 @@ impl SettingsBookUi {
         if setting_switch_row(
             ui,
             "ai_low_quota_remind_sw",
-            "用量快用完时提醒",
-            "每个额度周期剩余 15% 和 3% 时各提醒一次；仅显示余额的账号在用完时提醒",
+            l_loc(loc, "用量快用完时提醒", "Low-quota alerts"),
+            l_loc(
+                loc,
+                "每个额度周期剩余 15% 和 3% 时各提醒一次；仅显示余额的账号在用完时提醒",
+                "Alerts at 15% and 3% remaining each cycle; balance-only accounts alert when depleted",
+            ),
             &mut settings.ai_quota.low_quota_remind,
             pal,
         ) {
@@ -331,93 +480,257 @@ impl SettingsBookUi {
 
         if settings.ai_quota.low_quota_remind {
             let mut thresh = settings.ai_quota.low_quota_threshold_pct as i32;
-            setting_control_row(ui, "胶囊红点出现时", "只调整胶囊上的红点。弹窗固定在 15% 和 3%。", pal, |ui| {
-                if number_stepper(
-                    ui,
-                    "ai_low_thresh",
-                    &mut thresh,
-                    5..=50,
-                    5.0,
-                    "%",
-                    72.0,
-                    pal,
-                ) {
-                    settings.ai_quota.low_quota_threshold_pct = thresh as u8;
+            setting_control_row(
+                ui,
+                l_loc(loc, "胶囊红点出现时", "Capsule Warning Dot"),
+                l_loc(
+                    loc,
+                    "只调整胶囊上的红点。弹窗固定在 15% 和 3%。",
+                    "Adjusts capsule dot only; popup alerts stay at 15% and 3%.",
+                ),
+                pal,
+                |ui| {
+                    if number_stepper(
+                        ui,
+                        "ai_low_thresh",
+                        &mut thresh,
+                        5..=50,
+                        5.0,
+                        "%",
+                        72.0,
+                        pal,
+                    ) {
+                        settings.ai_quota.low_quota_threshold_pct = thresh as u8;
+                        flags.settings_changed = true;
+                    }
+                },
+            );
+        }
+
+        if setting_switch_row(
+            ui,
+            "ai_multi_ring_sw",
+            l_loc(loc, "胶囊同心多环显示（最多 3 环）", "Multi-ring capsule view (up to 3)"),
+            l_loc(
+                loc,
+                "同时在顶部胶囊里以同心圆环预览 5 小时 / 周 / 月等多个额度窗口",
+                "Previews 5h, weekly, and monthly quota windows as concentric rings in the top capsule",
+            ),
+            &mut settings.ai_quota.capsule_multi_ring,
+            pal,
+        ) {
+            flags.settings_changed = true;
+        }
+        if setting_switch_row(
+            ui,
+            "ai_wsl_sync_sw",
+            l_loc(
+                loc,
+                "同步读取 WSL 发行版中的 Claude / Codex 日志（只读）",
+                "Read Claude / Codex logs from WSL (read-only)",
+            ),
+            l_loc(
+                loc,
+                "在后台只读扫描非 Docker 的 WSL 用户目录 .claude / .codex 汇总本地 Token 与费用",
+                "Scans non-Docker WSL .claude / .codex folders in read-only mode for local token stats",
+            ),
+            &mut settings.ai_quota.sync_wsl_usage,
+            pal,
+        ) {
+            flags.settings_changed = true;
+            flags.ai_quota_changed = true;
+        }
+        if setting_switch_row(
+            ui,
+            "ai_offpeak_sw",
+            l_loc(loc, "谷电 / 错峰时段柔绿高亮", "Off-peak soft-green highlight"),
+            l_loc(
+                loc,
+                "在配置的优惠时段内（如 DeepSeek 00:30–08:30），胶囊额度环自动切换为错峰柔绿标识",
+                "Highlights the capsule quota ring in soft green during discount hours (e.g., DeepSeek 00:30–08:30)",
+            ),
+            &mut settings.ai_quota.offpeak_enabled,
+            pal,
+        ) {
+            flags.settings_changed = true;
+        }
+        if settings.ai_quota.offpeak_enabled {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(l_loc(loc, "错峰时段", "Off-peak window"))
+                        .font(sfont(TypeRole::Footnote))
+                        .color(pal.muted),
+                );
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut settings.ai_quota.offpeak_start)
+                            .desired_width(58.0),
+                    )
+                    .changed()
+                {
+                    flags.settings_changed = true;
+                }
+                ui.label(egui::RichText::new(l_loc(loc, "至", "to")).color(pal.muted));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut settings.ai_quota.offpeak_end)
+                            .desired_width(58.0),
+                    )
+                    .changed()
+                {
                     flags.settings_changed = true;
                 }
             });
         }
     }
 
-    fn render_ai_sessions_settings_block(
+    pub(super) fn body_ai_sessions(
         &self,
         ui: &mut egui::Ui,
         pal: &SettingsPalette,
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let active =
             crate::app::plugins::plugin_enabled_in_settings(settings, "ai-sessions");
         let (badge_txt, badge_fg, badge_bg) = if !active {
-            ("已关闭".to_owned(), pal.muted, pal.subtle_bg)
+            (l_loc(loc, "已关闭", "Off").to_owned(), pal.muted, pal.subtle_bg)
         } else if self.ai_sessions_snap.blocked_count > 0 {
             (
-                format!("待操作 {}", self.ai_sessions_snap.blocked_count),
+                if loc.is_english() {
+                    format!("Needs action {}", self.ai_sessions_snap.blocked_count)
+                } else {
+                    format!("待操作 {}", self.ai_sessions_snap.blocked_count)
+                },
                 pal.coral,
                 pal.coral_soft,
             )
         } else if self.ai_sessions_snap.active_count > 0 {
             (
-                format!("进行中 {}", self.ai_sessions_snap.active_count),
+                if loc.is_english() {
+                    format!("Active {}", self.ai_sessions_snap.active_count)
+                } else {
+                    format!("进行中 {}", self.ai_sessions_snap.active_count)
+                },
                 pal.sage,
                 pal.sage_soft,
             )
         } else {
-            ("监听中".to_owned(), pal.sage, pal.sage_soft)
+            (l_loc(loc, "监听中", "Watching").to_owned(), pal.sage, pal.sage_soft)
         };
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-            ui.label(
-                egui::RichText::new("AI 任务与会话提醒（多平台主流 AI Agent）")
-                    .font(sfont_w(TypeRole::Callout, Weight::Medium))
-                    .color(pal.text),
-            );
-            status_pill(ui, &badge_txt, badge_fg, badge_bg);
-            if themed_chip_button(ui, "发送测试提醒", false, pal).clicked() {
-                flags.extra_commands.push(StageCommand::SendTestAiReminder);
-            }
-        });
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                status_pill(ui, &badge_txt, badge_fg, badge_bg);
+                ui.label(
+                    egui::RichText::new(l_loc(
+                        loc,
+                        "工具完成任务或等你操作时，小兜会在桌面提醒。",
+                        "Alerts you on the desktop when an AI tool finishes or needs input.",
+                    ))
+                    .font(sfont(TypeRole::Footnote))
+                    .color(pal.muted),
+                );
+                if themed_chip_button(ui, l_loc(loc, "显示示例", "Test Alert"), false, pal).clicked()
+                {
+                    flags.extra_commands.push(StageCommand::SendTestAiReminder);
+                }
+            });
 
-        let mut sessions_enabled = active;
-        if setting_switch_row(
-            ui,
-            "ai_sessions_enable_sw",
-            "启用 AI 会话追踪与完成提醒",
-            "只读自动监听 Codex / Antigravity / Claude Code / WorkBuddy / Kiro / Cursor / OpenCode / Cline 等本机状态，支持 Windows 通知兜底与可选 Hook 实时同步",
-            &mut sessions_enabled,
-            pal,
-        ) {
-            crate::app::plugins::set_plugin_enabled_in_settings(
-                settings,
-                "ai-sessions",
-                sessions_enabled,
-            );
-            if sessions_enabled && !settings.paw_enabled_tabs.contains(&PawTab::AiQuota) {
-                settings.paw_enabled_tabs.push(PawTab::AiQuota);
-                settings.sanitize();
+            card_divider(ui, pal);
+            if setting_switch_row(
+                ui,
+                "ai_sessions_preview_text",
+                l_loc(loc, "在收起时显示结果和问题原文", "Preview results & questions when collapsed"),
+                l_loc(
+                    loc,
+                    "结果和问题会显示在桌面顶部。你可以只为选定的工具显示原文。",
+                    "Shows snippets at the top of your screen. Can be toggled per tool below.",
+                ),
+                &mut settings.ai_sessions.preview_text,
+                pal,
+            ) {
+                flags.ai_sessions_changed = true;
+                flags.settings_changed = true;
             }
-            flags.ai_sessions_changed = true;
-            flags.plugins_changed = true;
-            flags.settings_changed = true;
-        }
-
-        if sessions_enabled {
+            if setting_switch_row(
+                ui,
+                "ai_sessions_extract_conclusion_sw",
+                l_loc(loc, "提取末尾「小兜：」结论行", "Extract trailing 'Pawkit:' summary line"),
+                l_loc(
+                    loc,
+                    "关闭原文预览时也能展示回复末行的小兜结论（零额外模型调用；锁屏/全屏仍自动隐藏）",
+                    "Shows a final 'Pawkit:' / '小兜：' summary line even with preview off (zero extra model calls; hidden when locked)",
+                ),
+                &mut settings.ai_sessions.extract_conclusion_line,
+                pal,
+            ) {
+                flags.ai_sessions_changed = true;
+                flags.settings_changed = true;
+            }
+            if settings.ai_sessions.extract_conclusion_line {
+                let snippet = l_loc(
+                    loc,
+                    "仅当我要求通过小兜汇报，或任务结束需要给我一句话总结时，在最终回复最后一行单独写：小兜：<不超过 40 字的一句结论>",
+                    "Only when asked to report via Pawkit or when a one-line final summary is needed, end your final reply with a single line: Pawkit: <one concise sentence>",
+                );
+                egui::Frame::NONE
+                    .fill(pal.subtle_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                            ui.label(
+                                egui::RichText::new(l_loc(
+                                    loc,
+                                    "AGENTS.md 结论行约定",
+                                    "AGENTS.md Summary Snippet",
+                                ))
+                                .font(sfont_w(TypeRole::Caption, Weight::Medium))
+                                .color(pal.text),
+                            );
+                            if themed_chip_button(
+                                ui,
+                                l_loc(loc, "复制提示词", "Copy Snippet"),
+                                false,
+                                pal,
+                            )
+                            .clicked()
+                            {
+                                ui.ctx().copy_text(snippet.to_owned());
+                                flags.extra_commands.push(StageCommand::NotifyCopied(l_loc(
+                                    loc,
+                                    "已复制小兜结论行提示词片段",
+                                    "Copied Pawkit summary prompt snippet",
+                                )));
+                            }
+                        });
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(snippet)
+                                    .font(sfont(TypeRole::Footnote))
+                                    .color(pal.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(2.0);
+            }
             if setting_switch_row(
                 ui,
                 "ai_sessions_notify_complete_sw",
-                "任务完成时弹出提醒横幅",
-                "本轮任务完成时在顶部胶囊与桌宠弹出提醒",
+                l_loc(loc, "任务完成时弹出提醒横幅", "Banner when task completes"),
+                l_loc(
+                    loc,
+                    "本轮任务完成时在顶部胶囊与桌宠弹出提醒",
+                    "Shows a reminder banner on the capsule and pet when a turn finishes",
+                ),
                 &mut settings.ai_sessions.notify_on_complete,
                 pal,
             ) {
@@ -427,8 +740,12 @@ impl SettingsBookUi {
             if setting_switch_row(
                 ui,
                 "ai_sessions_notify_blocked_sw",
-                "等待审批或提问时高优提醒",
-                "遇到命令审批、权限确认或向你提问时立即提示",
+                l_loc(loc, "等待审批或提问时高优提醒", "Priority alert for approvals & questions"),
+                l_loc(
+                    loc,
+                    "遇到命令审批、权限确认或向你提问时立即提示",
+                    "Alerts immediately on command approvals, permissions, or questions",
+                ),
                 &mut settings.ai_sessions.notify_on_blocked,
                 pal,
             ) {
@@ -438,8 +755,12 @@ impl SettingsBookUi {
             if setting_switch_row(
                 ui,
                 "ai_sessions_suppress_fg_sw",
-                "目标客户端在前台时自动静默",
-                "勾选后，当你正在对应 AI 工具窗口前查看回复时不再弹窗（测试提醒时建议关闭）",
+                l_loc(loc, "目标客户端在前台时自动静默", "Mute when target app is focused"),
+                l_loc(
+                    loc,
+                    "勾选后，当你正在对应 AI 工具窗口前查看回复时不再弹窗（测试提醒时建议关闭）",
+                    "Suppresses popups while viewing the active AI app (disable when testing alerts)",
+                ),
                 &mut settings.ai_sessions.suppress_when_foreground,
                 pal,
             ) {
@@ -449,7 +770,7 @@ impl SettingsBookUi {
             if setting_switch_row(
                 ui,
                 "ai_sessions_capsule_sw",
-                "顶部胶囊与刘海显示状态指示",
+                l_loc(loc, "顶部胶囊与刘海显示状态指示", "Show status dot on top capsule"),
                 "",
                 &mut settings.ai_sessions.show_capsule_indicator,
                 pal,
@@ -460,8 +781,12 @@ impl SettingsBookUi {
             if setting_switch_row(
                 ui,
                 "ai_sessions_non_desktop_sw",
-                "同时显示 CLI / IDE 会话",
-                "包含命令行 CLI、VS Code / Cursor / Windsurf / Trae 等 IDE 扩展及桌面端会话",
+                l_loc(loc, "同时显示 CLI / IDE 会话", "Include CLI & IDE sessions"),
+                l_loc(
+                    loc,
+                    "包含命令行 CLI、VS Code / Cursor / Windsurf / Trae 等 IDE 扩展及桌面端会话",
+                    "Includes CLI tools, VS Code / Cursor / Windsurf / Trae extensions, and desktop apps",
+                ),
                 &mut settings.ai_sessions.show_non_desktop_sessions,
                 pal,
             ) {
@@ -469,8 +794,241 @@ impl SettingsBookUi {
                 flags.settings_changed = true;
             }
 
+            self.render_ai_notice_sources(ui, pal, settings, flags);
             self.render_ai_hook_installer_card(ui, pal);
-        }
+        });
+    }
+
+    fn render_ai_notice_sources(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &SettingsPalette,
+        settings: &mut Settings,
+        flags: &mut SettingsSyncFlags,
+    ) {
+        use crate::assist::ai_sessions::{AgentProvider as Provider, PhaseSource};
+        let loc = active_locale(ui.ctx());
+        let hooks = load_or_init_hook_installer_cache(ui.ctx(), &pawkit_current_exe_for_hooks());
+        let snapshot = &self.ai_sessions_snap;
+        let cfg = &mut settings.ai_sessions;
+        ui.add_space(6.0);
+        egui::Frame::NONE
+            .fill(pal.subtle_bg)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                egui::CollapsingHeader::new(
+                    egui::RichText::new(l_loc(loc, "选择提醒的 AI 工具", "Choose AI Tools to Monitor"))
+                        .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                        .color(pal.text),
+                )
+                .id_salt("ai_notice_sources_collapsing")
+                .show(ui, |ui| {
+                    if snapshot.windows_notifications_allowed == Some(false) {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(l_loc(
+                                    loc,
+                                    "Windows 通知读取不可用。只依赖系统通知的工具暂时收不到提醒。",
+                                    "Windows notification listener unavailable. Tools relying only on system toasts won't trigger alerts.",
+                                ))
+                                .font(sfont(TypeRole::Footnote))
+                                .color(pal.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if !cfg.notice_preferences.is_empty()
+                        && themed_chip_button(
+                            ui,
+                            l_loc(loc, "恢复全部工具", "Reset All Tools"),
+                            false,
+                            pal,
+                        )
+                        .clicked()
+                    {
+                        cfg.notice_preferences.clear();
+                        flags.ai_sessions_changed = true;
+                        flags.settings_changed = true;
+                    }
+                    for &provider in Provider::ALL {
+                        let hook = hooks
+                            .statuses
+                            .iter()
+                            .find(|entry| entry.target.provider() == provider);
+                        let hook_seen = snapshot.hook_event_providers.contains(&provider);
+                        let native = snapshot.sessions.iter().any(|session| {
+                            session.key.provider == provider
+                                && !session.key.thread_id.starts_with("wpn-")
+                                && session.phase_source == PhaseSource::Rollout
+                        });
+                        let windows = snapshot.windows_notifications_allowed == Some(true)
+                            && (provider == Provider::Trae
+                                || snapshot.system_notice_providers.contains(&provider));
+                        let (channel, ch_fg, ch_bg) = if hook_seen {
+                            (
+                                l_loc(loc, "已接入 · 已收到连接事件", "Connected · Events received"),
+                                pal.sage,
+                                pal.sage_soft,
+                            )
+                        } else if native {
+                            (
+                                l_loc(loc, "已接入 · 可读本机会话", "Connected · Local sessions"),
+                                pal.sage,
+                                pal.sage_soft,
+                            )
+                        } else if hook.is_some_and(|h| h.installed && h.health_note.is_none()) {
+                            (
+                                l_loc(loc, "已配置连接 · 等待事件", "Hook configured · Waiting"),
+                                pal.sapphire,
+                                pal.sapphire_soft,
+                            )
+                        } else if windows {
+                            (
+                                l_loc(loc, "仅系统通知", "System toast only"),
+                                pal.caramel,
+                                pal.caramel_soft,
+                            )
+                        } else {
+                            (l_loc(loc, "需接入", "Setup needed"), pal.muted, pal.card_bg)
+                        };
+                        let (result, question, destination) = if loc.is_english() {
+                            match provider {
+                                Provider::Codex => ("Result text", "Question text", "Jump to session"),
+                                Provider::ClaudeCode => ("Result text", "Question text", "Open app"),
+                                Provider::GeminiCli => ("Hook for result", "Wait status", "Session list"),
+                                Provider::Cline => ("Ext result text", "Ext question text", "Open editor"),
+                                Provider::Kiro | Provider::WorkBuddy | Provider::Windsurf => {
+                                    ("Task done", "Question text if ID", "Open app")
+                                }
+                                Provider::Antigravity
+                                | Provider::OpenCode
+                                | Provider::CursorAgent => ("Task done", "Wait status", "Open app"),
+                                Provider::Trae => ("System toast", "Wait status", "Open app"),
+                                Provider::QwenCode | Provider::KimiCli | Provider::Custom => {
+                                    ("Task done", "Wait status", "Session list")
+                                }
+                            }
+                        } else {
+                            match provider {
+                                Provider::Codex => ("结果原文", "问题原文", "桌面会话定位"),
+                                Provider::ClaudeCode => ("结果原文", "问题原文", "打开应用"),
+                                Provider::GeminiCli => ("结果原文需连接", "等待状态", "会话列表"),
+                                Provider::Cline => ("扩展结果原文", "扩展问题原文", "打开编辑器"),
+                                Provider::Kiro | Provider::WorkBuddy | Provider::Windsurf => {
+                                    ("任务结束", "有问题编号时显示题文", "打开应用")
+                                }
+                                Provider::Antigravity
+                                | Provider::OpenCode
+                                | Provider::CursorAgent => ("任务结束", "等待状态", "打开应用"),
+                                Provider::Trae => ("系统通知", "等待状态", "打开应用"),
+                                Provider::QwenCode | Provider::KimiCli | Provider::Custom => {
+                                    ("任务结束", "等待状态", "会话列表")
+                                }
+                            }
+                        };
+                        ui.push_id(("ai_notice_source", provider.id_str()), |ui| {
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                let label = match provider {
+                                    Provider::Codex => {
+                                        l_loc(loc, "Codex 桌面版 / CLI", "Codex Desktop / CLI")
+                                    }
+                                    Provider::Cline => "Cline / Roo Code",
+                                    Provider::WorkBuddy => "WorkBuddy / CodeBuddy",
+                                    _ => provider.label(),
+                                };
+                                ui.label(
+                                    egui::RichText::new(label)
+                                        .font(sfont_w(TypeRole::Body, Weight::Medium))
+                                        .color(pal.text),
+                                );
+                                status_pill(ui, channel, ch_fg, ch_bg);
+                                if themed_chip_button(
+                                    ui,
+                                    l_loc(loc, "只提醒此工具", "Only This"),
+                                    false,
+                                    pal,
+                                )
+                                .clicked()
+                                {
+                                    for other in Provider::ALL {
+                                        let mut preference = cfg.notice_preference(*other);
+                                        preference.complete = provider == *other;
+                                        preference.attention = provider == *other;
+                                        cfg.notice_preferences
+                                            .insert(other.id_str().to_owned(), preference);
+                                    }
+                                    flags.ai_sessions_changed = true;
+                                    flags.settings_changed = true;
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "{result} · {question} · {destination}"
+                                    ))
+                                    .font(sfont(TypeRole::Footnote))
+                                    .color(pal.muted),
+                                )
+                                .wrap(),
+                            );
+                            let mut preference = cfg.notice_preference(provider);
+                            let changed = ui
+                                .horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    let mut dirty = false;
+                                    if themed_chip_button(
+                                        ui,
+                                        l_loc(loc, "任务结束", "Completed"),
+                                        preference.complete,
+                                        pal,
+                                    )
+                                    .clicked()
+                                    {
+                                        preference.complete = !preference.complete;
+                                        dirty = true;
+                                    }
+                                    if themed_chip_button(
+                                        ui,
+                                        l_loc(loc, "等待操作", "Needs Input"),
+                                        preference.attention,
+                                        pal,
+                                    )
+                                    .clicked()
+                                    {
+                                        preference.attention = !preference.attention;
+                                        dirty = true;
+                                    }
+                                    ui.add_enabled_ui(cfg.preview_text, |ui| {
+                                        if themed_chip_button(
+                                            ui,
+                                            l_loc(loc, "显示原文", "Preview Text"),
+                                            cfg.preview_text && preference.preview,
+                                            pal,
+                                        )
+                                        .clicked()
+                                        {
+                                            preference.preview = !preference.preview;
+                                            dirty = true;
+                                        }
+                                    });
+                                    dirty
+                                })
+                                .inner;
+                            if changed {
+                                cfg.notice_preferences
+                                    .insert(provider.id_str().to_owned(), preference);
+                                flags.ai_sessions_changed = true;
+                                flags.settings_changed = true;
+                            }
+                        });
+                    }
+                });
+            });
     }
 
     fn render_ai_hook_installer_card(&self, ui: &mut egui::Ui, pal: &SettingsPalette) {
@@ -478,6 +1036,7 @@ impl SettingsBookUi {
             inspect_all_hook_targets, install_hook_target, uninstall_hook_target, HookTarget,
         };
 
+        let loc = active_locale(ui.ctx());
         let exe = pawkit_current_exe_for_hooks();
         let mut cache = load_or_init_hook_installer_cache(ui.ctx(), &exe);
         let mut cache_dirty = false;
@@ -494,18 +1053,26 @@ impl SettingsBookUi {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                     ui.label(
-                        egui::RichText::new("一键接入 Hook（可选 · 实时零延迟）")
+                        egui::RichText::new(l_loc(loc, "连接工具", "Hook Integrations"))
                             .font(sfont_w(TypeRole::Callout, Weight::Medium))
                             .color(pal.text),
                     );
                     let installed_cnt = cache.statuses.iter().filter(|s| s.installed).count();
                     let (pill_txt, pill_fg, pill_bg) = if installed_cnt > 0 {
-                        (format!("已接入 {installed_cnt} 项"), pal.sage, pal.sage_soft)
+                        (
+                            if loc.is_english() {
+                                format!("{installed_cnt} connected")
+                            } else {
+                                format!("已接入 {installed_cnt} 项")
+                            },
+                            pal.sage,
+                            pal.sage_soft,
+                        )
                     } else {
-                        ("未安装".to_owned(), pal.muted, pal.card_bg)
+                        (l_loc(loc, "未安装", "Not installed").to_owned(), pal.muted, pal.card_bg)
                     };
                     status_pill(ui, &pill_txt, pill_fg, pill_bg);
-                    if themed_chip_button(ui, "刷新", false, pal).clicked() {
+                    if themed_chip_button(ui, l_loc(loc, "刷新", "Refresh"), false, pal).clicked() {
                         cache.statuses = inspect_all_hook_targets(&exe);
                         cache.feedback = None;
                         cache.refreshed_at = Some(std::time::Instant::now());
@@ -515,9 +1082,11 @@ impl SettingsBookUi {
 
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(
-                            "不装 Hook 也能自动监听；接入后可在审批/提问/完成瞬间零延迟提醒。修改前自动备份原配置，完整保留你的自定义 Hook。",
-                        )
+                        egui::RichText::new(l_loc(
+                            loc,
+                            "有些工具可以直接读取本机会话。有些需要连接后才会向小兜发送结果或问题。连接时会备份原有配置。",
+                            "Some tools are read directly from local logs; others need a hook to send results and questions. Existing configs are backed up first.",
+                        ))
                         .font(sfont(TypeRole::Footnote))
                         .color(pal.muted),
                     )
@@ -570,11 +1139,11 @@ impl SettingsBookUi {
                     let state_text = if let Some(note) = &st.health_note {
                         note.as_str()
                     } else if st.installed {
-                        "已接入"
+                        l_loc(loc, "已接入", "Connected")
                     } else if st.tool_detected {
-                        "检测到本机"
+                        l_loc(loc, "检测到本机", "Detected")
                     } else {
-                        "未检测到"
+                        l_loc(loc, "未检测到", "Not found")
                     };
                     let state_col = if st.health_note.is_some() {
                         pal.coral
@@ -592,17 +1161,17 @@ impl SettingsBookUi {
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 if st.installed {
-                                    if themed_chip_button(ui, "移除", false, pal).clicked() {
+                                    if themed_chip_button(ui, l_loc(loc, "移除", "Remove"), false, pal).clicked() {
                                         pending_action = Some((st.target, false));
                                     }
                                     if st.health_note.is_some()
-                                        && themed_chip_button(ui, "重装", true, pal).clicked()
+                                        && themed_chip_button(ui, l_loc(loc, "重装", "Reinstall"), true, pal).clicked()
                                     {
                                         pending_action = Some((st.target, true));
                                     }
                                 } else if themed_chip_button(
                                     ui,
-                                    "接入",
+                                    l_loc(loc, "接入", "Connect"),
                                     st.tool_detected,
                                     pal,
                                 )
@@ -658,19 +1227,36 @@ impl SettingsBookUi {
                 if let Some((target, do_install)) = pending_action {
                     let result = if do_install {
                         install_hook_target(target, &exe).map(|path| {
-                            format!(
-                                "已接入 {} Hook（已自动备份原配置并保留自定义 Hook：{}）",
-                                target.label(),
-                                path.display()
-                            )
+                            if loc.is_english() {
+                                format!(
+                                    "Connected {} hook (existing config backed up, custom hooks preserved: {})",
+                                    target.label(),
+                                    path.display()
+                                )
+                            } else {
+                                format!(
+                                    "已接入 {} Hook（已自动备份原配置并保留自定义 Hook：{}）",
+                                    target.label(),
+                                    path.display()
+                                )
+                            }
                         })
                     } else {
                         uninstall_hook_target(target).map(|removed| {
                             if removed {
-                                format!(
-                                    "已移除 {} Hook（已自动备份原配置，保留你的自定义 Hook）",
-                                    target.label()
-                                )
+                                if loc.is_english() {
+                                    format!(
+                                        "Removed {} hook (existing config backed up, your custom hooks preserved)",
+                                        target.label()
+                                    )
+                                } else {
+                                    format!(
+                                        "已移除 {} Hook（已自动备份原配置，保留你的自定义 Hook）",
+                                        target.label()
+                                    )
+                                }
+                            } else if loc.is_english() {
+                                format!("No Pawkit-managed hook found for {}", target.label())
                             } else {
                                 format!("{} 当前无 Pawkit 托管 Hook", target.label())
                             }
@@ -678,7 +1264,14 @@ impl SettingsBookUi {
                     };
                     cache.feedback = Some(match result {
                         Ok(msg) => (true, msg),
-                        Err(err) => (false, format!("操作 {} Hook 失败：{err}", target.label())),
+                        Err(err) => (
+                            false,
+                            if loc.is_english() {
+                                format!("Failed to update {} hook: {err}", target.label())
+                            } else {
+                                format!("操作 {} Hook 失败：{err}", target.label())
+                            },
+                        ),
                     });
                     cache.statuses = inspect_all_hook_targets(&exe);
                     cache.refreshed_at = Some(std::time::Instant::now());
@@ -702,16 +1295,17 @@ impl SettingsBookUi {
                 self.ai_quota_draft.close_composer();
                 return;
             }
+            let loc = active_locale(ui.ctx());
             let ctx = ui.ctx().clone();
             let dialog = egui::Modal::new(egui::Id::new("ai_connection_modal")).show(&ctx, |ui| {
-                ui.set_style(super::settings_scoped_style(&ui.style(), pal));
+                ui.set_style(super::settings_scoped_style(ui.style(), pal));
                 ui.set_width((ctx.screen_rect().width() - 48.0).clamp(240.0, 570.0));
                 egui::ScrollArea::vertical()
                     .max_height((ctx.screen_rect().height() - 115.0).max(190.0))
                     .show(ui, |ui| {
                         self.render_ai_account_composer_card(ui, pal, settings);
                     });
-                themed_chip_button(ui, "取消并返回", false, pal).clicked()
+                themed_chip_button(ui, l_loc(loc, "取消并返回", "Cancel & Back"), false, pal).clicked()
             });
             if dialog.should_close() || dialog.inner {
                 self.ai_quota_draft.close_composer();
@@ -727,16 +1321,19 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let quota_active =
             crate::app::plugins::plugin_enabled_in_settings(settings, "ai-quota");
         let enabled_cnt = settings.ai_quota.enabled_accounts().len();
         let total_cnt = settings.ai_quota.accounts.len();
         let badge_txt = if !quota_active {
-            "已关闭".to_string()
+            l_loc(loc, "已关闭", "Off").to_string()
         } else if self.ai_quota_snap.refreshing {
-            "后台同步中…".to_string()
+            l_loc(loc, "后台同步中…", "Syncing…").to_string()
         } else if total_cnt == 0 {
-            "待连接账号".to_string()
+            l_loc(loc, "待连接账号", "No accounts").to_string()
+        } else if loc.is_english() {
+            format!("{enabled_cnt}/{total_cnt} active")
         } else {
             format!("{enabled_cnt}/{total_cnt} 监控中")
         };
@@ -749,24 +1346,42 @@ impl SettingsBookUi {
         settings_card(
             ui,
             pal,
-            "AI 账号与用量",
+            l_loc(loc, "AI 账号与用量", "AI Accounts & Quota"),
             Some((&badge_txt, badge_fg, badge_bg)),
             |ui| {
                 let mut trigger_discover = false;
                 ui.horizontal_wrapped(|ui| {
-                    if settings_primary_button(ui, "+ 添加账号", None, pal).clicked() {
+                    if settings_primary_button(
+                        ui,
+                        l_loc(loc, "+ 添加账号", "+ Add Account"),
+                        None,
+                        pal,
+                    )
+                    .clicked()
+                    {
                         self.ai_quota_draft.open_fresh_add();
                     }
-                    if themed_chip_button(ui, "识别本机账号", false, pal).clicked() {
+                    if themed_chip_button(
+                        ui,
+                        l_loc(loc, "识别本机账号", "Detect Local"),
+                        false,
+                        pal,
+                    )
+                    .clicked()
+                    {
                         trigger_discover = true;
                     }
                 });
                 if total_cnt == 0 {
-                    ui.label("还未连接账号。可以添加已在用的服务，也可以识别本机工具。");
+                    ui.label(l_loc(
+                        loc,
+                        "还未连接账号。可以添加已在用的服务，也可以识别本机工具。",
+                        "No accounts connected yet. Add a service or detect local AI tools.",
+                    ));
                 }
 
                 if trigger_discover {
-                    self.run_ai_local_discovery(settings, flags);
+                    self.run_ai_local_discovery(loc, settings, flags);
                 }
 
                 if let Some((ok, msg)) = &self.ai_quota_draft.feedback {
@@ -790,8 +1405,12 @@ impl SettingsBookUi {
                 if setting_switch_row(
                     ui,
                     "ai_quota_enable_sw",
-                    "自动更新用量",
-                    "每 3 分钟更新一次。密钥安全保存在此电脑上",
+                    l_loc(loc, "自动更新用量", "Auto-Refresh Quota"),
+                    l_loc(
+                        loc,
+                        "每 3 分钟更新一次。密钥安全保存在此电脑上",
+                        "Refreshes every 3 minutes. Credentials are stored safely on this PC.",
+                    ),
                     &mut quota_enabled,
                     pal,
                 ) {
@@ -813,9 +1432,15 @@ impl SettingsBookUi {
         }
 
         ui.add_space(12.0);
-        settings_card(ui, pal, "显示与提醒偏好", None, |ui| {
-            self.render_ai_display_and_remind_controls(ui, pal, settings, flags);
-        });
+        settings_card(
+            ui,
+            pal,
+            l_loc(loc, "显示与提醒偏好", "Display & Alerts"),
+            None,
+            |ui| {
+                self.render_ai_display_and_remind_controls(ui, pal, settings, flags);
+            },
+        );
         self.render_ai_composer_modal(ui, pal, settings);
     }
 
@@ -824,6 +1449,7 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = settings.locale;
         let outcome = self
             .ai_quota_draft
             .verify_rx
@@ -850,7 +1476,7 @@ impl SettingsBookUi {
                         return;
                     }
                 }
-                let summary = summarize_snapshot_inline(&snap);
+                let summary = summarize_snapshot_inline(loc, &snap);
                 let name = acc.display_name().to_string();
                 commit_account_to_settings(settings, acc.clone(), is_edit);
                 flags
@@ -862,20 +1488,38 @@ impl SettingsBookUi {
                 self.ai_quota_draft.composer_open = false;
                 self.ai_quota_draft.feedback = Some((
                     true,
-                    format!(
-                        "已{}「{name}」 · {summary}",
-                        if is_edit { "更新" } else { "连接" }
-                    ),
+                    if loc.is_english() {
+                        format!(
+                            "{} \"{name}\" · {summary}",
+                            if is_edit { "Updated" } else { "Connected" }
+                        )
+                    } else {
+                        format!(
+                            "已{}「{name}」 · {summary}",
+                            if is_edit { "更新" } else { "连接" }
+                        )
+                    },
                 ));
                 flags.settings_changed = true;
                 flags.ai_quota_changed = true;
                 flags.save_now = true;
             }
             (Some(Err(err)), _) => {
-                self.ai_quota_draft.feedback = Some((false, format!("验证未通过：{err}")));
+                self.ai_quota_draft.feedback = Some((
+                    false,
+                    if loc.is_english() {
+                        format!("Verification failed: {err}")
+                    } else {
+                        format!("验证未通过：{err}")
+                    },
+                ));
             }
             (None, Some(_)) => {
-                self.ai_quota_draft.feedback = Some((false, "验证中断，请重试。".into()));
+                self.ai_quota_draft.feedback = Some((
+                    false,
+                    l_loc(loc, "验证中断，请重试。", "Verification interrupted. Please retry.")
+                        .into(),
+                ));
             }
             _ => {}
         }
@@ -887,21 +1531,22 @@ impl SettingsBookUi {
         pal: &SettingsPalette,
         settings: &mut Settings,
     ) {
+        let loc = active_locale(ui.ctx());
         let verifying = self.ai_quota_draft.verify_rx.is_some();
         let is_editing = self.ai_quota_draft.editing_account_id.is_some();
         let card_title = if is_editing {
-            "编辑 AI 账号配置"
+            l_loc(loc, "编辑 AI 账号配置", "Edit AI Account")
         } else {
-            "添加 AI 账号或中转站"
+            l_loc(loc, "添加 AI 账号或中转站", "Add AI Account or Relay")
         };
 
         settings_card(ui, pal, card_title, None, |ui| {
             let provider_opts: Vec<(AiProvider, &str)> = AiProvider::ALL
                 .iter()
-                .map(|&p| (p, p.picker_label()))
+                .map(|&p| (p, ai_provider_picker_label(loc, p)))
                 .collect();
             let mut chosen_provider = self.ai_quota_draft.provider;
-            setting_control_row(ui, "服务渠道", "", pal, |ui| {
+            setting_control_row(ui, l_loc(loc, "服务渠道", "Provider"), "", pal, |ui| {
                 ui.add_enabled_ui(!verifying && !is_editing, |ui| {
                     if settings_dropdown(
                         ui,
@@ -920,7 +1565,7 @@ impl SettingsBookUi {
 
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(self.ai_quota_draft.provider.setup_hint())
+                    egui::RichText::new(ai_provider_setup_hint(loc, self.ai_quota_draft.provider))
                         .font(sfont(TypeRole::Footnote))
                         .color(pal.muted),
                 )
@@ -930,21 +1575,31 @@ impl SettingsBookUi {
             card_divider(ui, pal);
 
             let p = self.ai_quota_draft.provider;
-            setting_control_row(ui, "显示备注名", "留空默认使用渠道名", pal, |ui| {
-                ui.add_enabled_ui(!verifying, |ui| {
-                    ui.add_sized(
-                        [200.0, 28.0],
-                        egui::TextEdit::singleline(&mut self.ai_quota_draft.alias)
-                            .margin(egui::Margin::symmetric(8, 5))
-                            .hint_text(p.label()),
-                    );
-                });
-            });
+            setting_control_row(
+                ui,
+                l_loc(loc, "显示备注名", "Display Name"),
+                l_loc(loc, "留空默认使用渠道名", "Leave blank to use provider name"),
+                pal,
+                |ui| {
+                    ui.add_enabled_ui(!verifying, |ui| {
+                        ui.add_sized(
+                            [200.0, 28.0],
+                            egui::TextEdit::singleline(&mut self.ai_quota_draft.alias)
+                                .margin(egui::Margin::symmetric(8, 5))
+                                .hint_text(ai_provider_label(loc, p)),
+                        );
+                    });
+                },
+            );
 
             setting_control_row(
                 ui,
-                "进度颜色",
-                "默认使用工具的颜色，也可以自己选",
+                l_loc(loc, "进度颜色", "Accent Color"),
+                l_loc(
+                    loc,
+                    "默认使用工具的颜色，也可以自己选",
+                    "Uses provider brand color by default, or pick a custom one",
+                ),
                 pal,
                 |ui| {
                     ui.add_enabled_ui(!verifying, |ui| {
@@ -959,9 +1614,12 @@ impl SettingsBookUi {
             );
 
             if p.supports_region() {
-                setting_control_row(ui, "站点区域", "", pal, |ui| {
+                setting_control_row(ui, l_loc(loc, "站点区域", "Region"), "", pal, |ui| {
                     ui.add_enabled_ui(!verifying, |ui| {
-                        let reg_opts = [(AiRegion::Cn, "国内站"), (AiRegion::Global, "国际站")];
+                        let reg_opts = [
+                            (AiRegion::Cn, l_loc(loc, "国内站", "China")),
+                            (AiRegion::Global, l_loc(loc, "国际站", "Global")),
+                        ];
                         segmented_control(
                             ui,
                             &mut self.ai_quota_draft.region,
@@ -976,8 +1634,8 @@ impl SettingsBookUi {
             if p.is_relay() {
                 setting_control_row(
                     ui,
-                    "中转站地址",
-                    "填服务的主网址即可",
+                    l_loc(loc, "中转站地址", "Relay Base URL"),
+                    l_loc(loc, "填服务的主网址即可", "Enter the service's main base URL"),
                     pal,
                     |ui| {
                         ui.add_enabled_ui(!verifying, |ui| {
@@ -993,41 +1651,51 @@ impl SettingsBookUi {
                 let adv_summary = if self.ai_quota_draft.relay_flavor == RelayFlavor::Auto
                     && !self.ai_quota_draft.allow_http
                 {
-                    "自动识别接口 · HTTPS"
+                    l_loc(loc, "自动识别接口 · HTTPS", "Auto-detect · HTTPS")
                 } else {
-                    "已自定义"
+                    l_loc(loc, "已自定义", "Customized")
                 };
                 collapsible_drawer_header(
                     ui,
-                    "高级接口选项",
+                    l_loc(loc, "高级接口选项", "Advanced Options"),
                     adv_summary,
                     &mut self.ai_quota_draft.relay_advanced_open,
                     pal,
                 );
                 if self.ai_quota_draft.relay_advanced_open {
-                    setting_control_row(ui, "中转站接口类型", "", pal, |ui| {
-                        ui.add_enabled_ui(!verifying, |ui| {
-                            let flv_opts = [
-                                (RelayFlavor::Auto, "自动识别"),
-                                (RelayFlavor::NewApi, "New API"),
-                                (RelayFlavor::Sub2Api, "Sub2API"),
-                                (RelayFlavor::OneApi, "One API"),
-                            ];
-                            segmented_control(
-                                ui,
-                                &mut self.ai_quota_draft.relay_flavor,
-                                &flv_opts,
-                                66.0,
-                                pal,
-                            );
-                        });
-                    });
+                    setting_control_row(
+                        ui,
+                        l_loc(loc, "中转站接口类型", "Relay API Type"),
+                        "",
+                        pal,
+                        |ui| {
+                            ui.add_enabled_ui(!verifying, |ui| {
+                                let flv_opts = [
+                                    (RelayFlavor::Auto, l_loc(loc, "自动识别", "Auto")),
+                                    (RelayFlavor::NewApi, "New API"),
+                                    (RelayFlavor::Sub2Api, "Sub2API"),
+                                    (RelayFlavor::OneApi, "One API"),
+                                ];
+                                segmented_control(
+                                    ui,
+                                    &mut self.ai_quota_draft.relay_flavor,
+                                    &flv_opts,
+                                    66.0,
+                                    pal,
+                                );
+                            });
+                        },
+                    );
                     ui.add_enabled_ui(!verifying, |ui| {
                         setting_switch_row(
                             ui,
                             "ai_relay_allow_http",
-                            "允许连接局域网的 HTTP 服务",
-                            "只在连接自己的局域网服务时开启，公网请使用 HTTPS",
+                            l_loc(loc, "允许连接局域网的 HTTP 服务", "Allow LAN HTTP Connections"),
+                            l_loc(
+                                loc,
+                                "只在连接自己的局域网服务时开启，公网请使用 HTTPS",
+                                "Enable only for local/LAN relays; use HTTPS over public networks",
+                            ),
                             &mut self.ai_quota_draft.allow_http,
                             pal,
                         );
@@ -1038,8 +1706,12 @@ impl SettingsBookUi {
             if p == AiProvider::GeminiWeb {
                 setting_control_row(
                     ui,
-                    "Google 邮箱（可选）",
-                    "多账号登录时用于指定 authuser，留空默认主账号",
+                    l_loc(loc, "Google 邮箱（可选）", "Google Email (Optional)"),
+                    l_loc(
+                        loc,
+                        "多账号登录时用于指定 authuser，留空默认主账号",
+                        "Selects authuser when signed into multiple accounts; blank uses primary",
+                    ),
                     pal,
                     |ui| {
                         ui.add_enabled_ui(!verifying, |ui| {
@@ -1056,17 +1728,29 @@ impl SettingsBookUi {
 
             if p.accepts_secret() {
                 let key_sub = if is_editing {
-                    "留空继续使用原凭据，填入新内容即可替换"
+                    l_loc(
+                        loc,
+                        "留空继续使用原凭据，填入新内容即可替换",
+                        "Leave blank to keep current credential, or enter a new one",
+                    )
                 } else if p.secret_optional() {
-                    "留空自动识别本机客户端，手动填写则安全保存于此电脑"
+                    l_loc(
+                        loc,
+                        "留空自动识别本机客户端，手动填写则安全保存于此电脑",
+                        "Leave blank to detect local client; manual input is stored safely locally",
+                    )
                 } else {
-                    "凭据安全保存于这台电脑"
+                    l_loc(
+                        loc,
+                        "凭据安全保存于这台电脑",
+                        "Credentials are stored securely on this PC",
+                    )
                 };
-                setting_control_row(ui, p.secret_field_label(), key_sub, pal, |ui| {
+                setting_control_row(ui, ai_provider_secret_label(loc, p), key_sub, pal, |ui| {
                     let toggle_lbl = if self.ai_quota_draft.show_api_key {
-                        "隐藏"
+                        l_loc(loc, "隐藏", "Hide")
                     } else {
-                        "显示"
+                        l_loc(loc, "显示", "Show")
                     };
                     if themed_chip_button(ui, toggle_lbl, self.ai_quota_draft.show_api_key, pal)
                         .clicked()
@@ -1080,9 +1764,9 @@ impl SettingsBookUi {
                                 .margin(egui::Margin::symmetric(8, 5))
                                 .password(!self.ai_quota_draft.show_api_key)
                                 .hint_text(if is_editing {
-                                    "留空保持原凭据"
+                                    l_loc(loc, "留空保持原凭据", "Leave blank to keep")
                                 } else {
-                                    p.secret_field_hint()
+                                    ai_provider_secret_hint(loc, p)
                                 }),
                         );
                     });
@@ -1092,8 +1776,12 @@ impl SettingsBookUi {
             if p.uses_target_balance() {
                 setting_control_row(
                     ui,
-                    "进度满格对应的金额",
-                    "用这个金额和当前余额比较，显示剩余比例",
+                    l_loc(loc, "进度满格对应的金额", "Full-Bar Balance"),
+                    l_loc(
+                        loc,
+                        "用这个金额和当前余额比较，显示剩余比例",
+                        "Reference balance used to compute the remaining bar percentage",
+                    ),
                     pal,
                     |ui| {
                         ui.add_enabled_ui(!verifying, |ui| {
@@ -1115,16 +1803,16 @@ impl SettingsBookUi {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let btn_txt = if verifying {
-                    "正在检查连接…"
+                    l_loc(loc, "正在检查连接…", "Verifying…")
                 } else if is_editing {
-                    "验证并更新"
+                    l_loc(loc, "验证并更新", "Verify & Update")
                 } else {
-                    "验证并连接"
+                    l_loc(loc, "验证并连接", "Verify & Connect")
                 };
                 if !verifying
                     && settings_primary_button(ui, btn_txt, None, pal).clicked()
                 {
-                    match self.build_draft_account(settings) {
+                    match self.build_draft_account(loc, settings) {
                         Ok((acc, secret_opt, is_edit)) => {
                             let cancel = Arc::new(AtomicBool::new(false));
                             let ctx_clone = ui.ctx().clone();
@@ -1145,10 +1833,18 @@ impl SettingsBookUi {
                         }
                     }
                 } else if verifying {
-                    status_pill(ui, "正在检查连接…", pal.caramel, pal.caramel_soft);
-                    if themed_chip_button(ui, "取消验证", false, pal).clicked() {
+                    status_pill(
+                        ui,
+                        l_loc(loc, "正在检查连接…", "Verifying…"),
+                        pal.caramel,
+                        pal.caramel_soft,
+                    );
+                    if themed_chip_button(ui, l_loc(loc, "取消验证", "Cancel"), false, pal).clicked() {
                         self.ai_quota_draft.cancel_in_flight_verify();
-                        self.ai_quota_draft.feedback = Some((false, "已取消验证".into()));
+                        self.ai_quota_draft.feedback = Some((
+                            false,
+                            l_loc(loc, "已取消验证", "Verification canceled").into(),
+                        ));
                     }
                 }
 
@@ -1159,6 +1855,7 @@ impl SettingsBookUi {
 
     fn build_draft_account(
         &self,
+        loc: AppLocale,
         settings: &Settings,
     ) -> Result<(AiAccount, Option<String>, bool), String> {
         let d = &self.ai_quota_draft;
@@ -1173,18 +1870,27 @@ impl SettingsBookUi {
             && p.is_local()
             && settings.ai_quota.accounts.iter().any(|a| a.provider == p)
         {
-            return Err(format!("「{}」已在连接列表中，无需重复添加", p.label()));
+            return Err(if loc.is_english() {
+                format!("\"{}\" is already connected", ai_provider_label(loc, p))
+            } else {
+                format!("「{}」已在连接列表中，无需重复添加", p.label())
+            });
         }
 
         let alias = if d.alias.trim().is_empty() {
-            p.label().to_string()
+            ai_provider_label(loc, p).to_string()
         } else {
             d.alias.trim().to_string()
         };
         let site_url = if p.is_relay() {
             let norm = normalize_relay_site_url(&d.site_url);
             if norm.is_empty() {
-                return Err("请填写中转站地址（如 https://api.example.com）".into());
+                return Err(l_loc(
+                    loc,
+                    "请填写中转站地址（如 https://api.example.com）",
+                    "Please enter a relay URL (e.g., https://api.example.com)",
+                )
+                .into());
             }
             norm
         } else if p == AiProvider::GeminiWeb {
@@ -1206,7 +1912,7 @@ impl SettingsBookUi {
             } else if p.secret_optional() {
                 (String::new(), None)
             } else {
-                return Err(p.missing_secret_message().into());
+                return Err(ai_provider_missing_secret(loc, p).into());
             }
         } else {
             (String::new(), None)
@@ -1221,7 +1927,7 @@ impl SettingsBookUi {
                     generate_unique_id("ai")
                 }
             });
-        let enabled = editing_existing.map_or(true, |a| a.enabled);
+        let enabled = editing_existing.is_none_or(|a| a.enabled);
 
         Ok((
             AiAccount {
@@ -1252,15 +1958,16 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let ref_lbl = if self.ai_quota_snap.refreshing {
-            "同步中…"
+            l_loc(loc, "同步中…", "Syncing…")
         } else {
-            "刷新用量"
+            l_loc(loc, "刷新用量", "Refresh")
         };
         let mut refresh_clicked = false;
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("已连接账号列表")
+                egui::RichText::new(l_loc(loc, "已连接账号列表", "Connected Accounts"))
                     .font(sfont_w(TypeRole::Callout, Weight::Medium))
                     .color(pal.muted),
             );
@@ -1289,6 +1996,7 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let total = settings.ai_quota.accounts.len();
         let verifying = self.ai_quota_draft.verify_rx.is_some();
         let snap_map = self.ai_quota_snap.clone();
@@ -1360,14 +2068,14 @@ impl SettingsBookUi {
                             )
                             .truncate(),
                         );
-                        status_pill(ui, acc.provider.label(), pal.muted, pal.control_bg);
+                        status_pill(ui, ai_provider_label(loc, acc.provider), pal.muted, pal.control_bg);
                         if is_selected {
-                            status_pill(ui, "当前显示", pal.sage, pal.sage_soft);
+                            status_pill(ui, l_loc(loc, "当前显示", "Active"), pal.sage, pal.sage_soft);
                         }
                     });
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(format_account_row_status(acc, st))
+                            egui::RichText::new(format_account_row_status(loc, acc, st))
                                 .font(sfont(TypeRole::Footnote))
                                 .color(pal.muted),
                         )
@@ -1389,14 +2097,27 @@ impl SettingsBookUi {
                             }
                             if acc.enabled
                                 && !is_selected
-                                && themed_chip_button(ui, "设为当前", false, pal).clicked()
+                                && themed_chip_button(
+                                    ui,
+                                    l_loc(loc, "设为当前", "Set Active"),
+                                    false,
+                                    pal,
+                                )
+                                .clicked()
                             {
                                 select_id = Some(acc.id.clone());
                             }
-                            if themed_chip_button(ui, "编辑", false, pal).clicked() {
+                            if themed_chip_button(ui, l_loc(loc, "编辑", "Edit"), false, pal).clicked() {
                                 edit_acc = Some(acc.clone());
                             }
-                            if themed_chip_button(ui, "换色", accent_open, pal).clicked() {
+                            if themed_chip_button(
+                                ui,
+                                l_loc(loc, "换色", "Color"),
+                                accent_open,
+                                pal,
+                            )
+                            .clicked()
+                            {
                                 self.ai_quota_draft.accent_expanded_id = if accent_open {
                                     None
                                 } else {
@@ -1411,7 +2132,13 @@ impl SettingsBookUi {
                                 move_op = Some((idx, idx + 1));
                             }
                             let rm_key = format!("ai-rm-{}", acc.id);
-                            if self.confirm_danger_chip(ui, &rm_key, "移除", "确认移除？", pal) {
+                            if self.confirm_danger_chip(
+                                ui,
+                                &rm_key,
+                                l_loc(loc, "移除", "Remove"),
+                                l_loc(loc, "确认移除？", "Confirm?"),
+                                pal,
+                            ) {
                                 remove_idx = Some(idx);
                             }
                         });
@@ -1422,7 +2149,7 @@ impl SettingsBookUi {
                         ui.horizontal(|ui| {
                             ui.add_space(6.0);
                             ui.label(
-                                egui::RichText::new("进度颜色")
+                                egui::RichText::new(l_loc(loc, "进度颜色", "Accent Color"))
                                     .font(sfont(TypeRole::Footnote))
                                     .color(pal.muted),
                             );
@@ -1476,16 +2203,17 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let ref_lbl = if self.ai_quota_snap.refreshing {
-            "同步中…"
+            l_loc(loc, "同步中…", "Syncing…")
         } else {
-            "刷新用量"
+            l_loc(loc, "刷新用量", "Refresh")
         };
         let mut refresh_clicked = false;
         settings_card_with_action(
             ui,
             pal,
-            "已连接账号列表",
+            l_loc(loc, "已连接账号列表", "Connected Accounts"),
             None,
             Some((ref_lbl, &mut refresh_clicked)),
             |ui| {
@@ -1519,29 +2247,53 @@ fn commit_account_to_settings(settings: &mut Settings, mut acc: AiAccount, is_ed
     }
 }
 
-fn summarize_snapshot_inline(snap: &AiAccountSnapshot) -> String {
+fn summarize_snapshot_inline(loc: AppLocale, snap: &AiAccountSnapshot) -> String {
     if let Some(w) = snap.windows.first() {
-        return format!("{}剩余 {:.0}%", w.label, w.remaining_pct);
+        return if loc.is_english() {
+            format!("{} {:.0}% left", w.label, w.remaining_pct)
+        } else {
+            format!("{}剩余 {:.0}%", w.label, w.remaining_pct)
+        };
     }
     if let Some(wal) = &snap.wallet {
         if wal.unlimited {
-            return "无限额度".into();
+            return l_loc(loc, "无限额度", "Unlimited").into();
         }
-        return format!("余额 {}", format_money(&wal.currency_symbol, wal.remaining));
+        return if loc.is_english() {
+            format!("Balance {}", format_money(&wal.currency_symbol, wal.remaining))
+        } else {
+            format!("余额 {}", format_money(&wal.currency_symbol, wal.remaining))
+        };
     }
     if let Some(tok) = &snap.local_tokens {
-        return format!("今日 {} Tokens", format_compact_tokens(tok.today_tokens));
+        return if loc.is_english() {
+            format!("Today {} Tokens", format_compact_tokens(tok.today_tokens))
+        } else {
+            format!("今日 {} Tokens", format_compact_tokens(tok.today_tokens))
+        };
     }
     snap.plan.clone()
 }
 
-fn format_account_row_status(acc: &AiAccount, st: Option<&AiAccountStatus>) -> String {
+fn format_account_row_status(
+    loc: AppLocale,
+    acc: &AiAccount,
+    st: Option<&AiAccountStatus>,
+) -> String {
     if !acc.enabled {
-        return "已暂停监控".into();
+        return l_loc(loc, "已暂停监控", "Paused").into();
     }
     match st {
-        None | Some(AiAccountStatus::Loading) => "正在同步额度…".into(),
-        Some(AiAccountStatus::Error(err)) => format!("同步失败：{err}"),
+        None | Some(AiAccountStatus::Loading) => {
+            l_loc(loc, "正在同步额度…", "Syncing quota…").into()
+        }
+        Some(AiAccountStatus::Error(err)) => {
+            if loc.is_english() {
+                format!("Sync failed: {err}")
+            } else {
+                format!("同步失败：{err}")
+            }
+        }
         Some(AiAccountStatus::Live(snap)) | Some(AiAccountStatus::Stale { snapshot: snap, .. }) => {
             let mut parts = Vec::new();
             if !snap.plan.is_empty() {
@@ -1552,7 +2304,12 @@ fn format_account_row_status(acc: &AiAccount, st: Option<&AiAccountStatus>) -> S
             }
             if let Some(wal) = &snap.wallet {
                 if wal.unlimited {
-                    parts.push("无限额度".into());
+                    parts.push(l_loc(loc, "无限额度", "Unlimited").into());
+                } else if loc.is_english() {
+                    parts.push(format!(
+                        "Avail. {}",
+                        format_money(&wal.currency_symbol, wal.remaining)
+                    ));
                 } else {
                     parts.push(format!(
                         "可用 {}",
@@ -1561,11 +2318,19 @@ fn format_account_row_status(acc: &AiAccount, st: Option<&AiAccountStatus>) -> S
                 }
             }
             if let Some(tok) = &snap.local_tokens {
-                parts.push(format!(
-                    "今日 {} / 七日 {} Tokens",
-                    format_compact_tokens(tok.today_tokens),
-                    format_compact_tokens(tok.week_tokens)
-                ));
+                if loc.is_english() {
+                    parts.push(format!(
+                        "Today {} / 7d {} Tokens",
+                        format_compact_tokens(tok.today_tokens),
+                        format_compact_tokens(tok.week_tokens)
+                    ));
+                } else {
+                    parts.push(format!(
+                        "今日 {} / 七日 {} Tokens",
+                        format_compact_tokens(tok.today_tokens),
+                        format_compact_tokens(tok.week_tokens)
+                    ));
+                }
             }
             if let Some(AiAccountStatus::Stale { reason, .. }) = st {
                 parts.push(format!("({reason})"));
@@ -1582,6 +2347,7 @@ fn render_ai_accent_dots(
     value: &mut AiAccent,
     pal: &SettingsPalette,
 ) -> bool {
+    let loc = active_locale(ui.ctx());
     let mut changed = false;
     let mut hovered_accent: Option<AiAccent> = None;
 
@@ -1597,7 +2363,7 @@ fn render_ai_accent_dots(
                     egui::WidgetType::RadioButton,
                     ui.is_enabled(),
                     selected,
-                    accent.label(),
+                    ai_accent_label(loc, accent),
                 )
             });
             if resp.hovered() {
@@ -1643,7 +2409,7 @@ fn render_ai_accent_dots(
             }
         }
         ui.add_space(3.0);
-        let active_label = hovered_accent.unwrap_or(*value).label();
+        let active_label = ai_accent_label(loc, hovered_accent.unwrap_or(*value));
         ui.label(
             egui::RichText::new(active_label)
                 .font(sfont(TypeRole::Footnote))

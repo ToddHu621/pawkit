@@ -129,7 +129,7 @@ impl CroppedProp {
     pub fn from_rgba(img: image::RgbaImage) -> Self {
         let (width, height) = img.dimensions();
         let mut rgba_premul = img.into_raw();
-        for rgba in rgba_premul.chunks_exact_mut(4) {
+        for rgba in rgba_premul.as_chunks_mut::<4>().0 {
             let alpha = u16::from(rgba[3]);
             for channel in &mut rgba[..3] {
                 *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;

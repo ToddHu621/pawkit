@@ -1082,6 +1082,7 @@ pub fn compute_card_25d_tilt(
 }
 
 /// 绘制带四角透视微畸变、反向悬浮落影与镜面光泽追随的 2.5D 拍立得纪念卡底座。
+#[allow(clippy::too_many_arguments)]
 pub fn paint_25d_tilted_card_bg(
     painter: &Painter,
     rect: Rect,

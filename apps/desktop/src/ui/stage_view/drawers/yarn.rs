@@ -9,6 +9,7 @@ use crate::assist::safe_clipboard::{
 };
 use crate::assist::{drag_file_out, open_file_or_reveal};
 use crate::config::{DailyState, Settings, TodoEdit};
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::settings_view::SettingsSection;
 use crate::ui::theme::{
     active_desktop_skin, active_drawer_scale, chip_button, ensure_contrast_over,
@@ -33,17 +34,27 @@ pub(super) fn render_yarn_drawer(
     commands: &mut Vec<StageCommand>,
     close_drawer: &mut bool,
 ) -> bool {
+    let loc = active_locale(ui.ctx());
     let s = active_drawer_scale(ui.ctx());
     let skin = active_desktop_skin(ui.ctx());
     let (settings_section, settings_label) = match *yarn_subtab {
-        1 => (SettingsSection::Clipboard, "剪贴板设置"),
-        2 => (SettingsSection::Mail, "验证码设置"),
-        _ => (SettingsSection::Shelf, "置物架设置"),
+        1 => (
+            SettingsSection::Clipboard,
+            l_loc(loc, "剪贴板设置", "Clipboard Settings"),
+        ),
+        2 => (
+            SettingsSection::Mail,
+            l_loc(loc, "验证码设置", "Mail OTP Settings"),
+        ),
+        _ => (
+            SettingsSection::Shelf,
+            l_loc(loc, "置物架设置", "Shelf Settings"),
+        ),
     };
     let paw_style = PawCushionStyle::from_preset(settings.paw_preset, settings.paw_custom_color);
     drawer_header(
         ui,
-        "收纳 · 暂存 · 剪贴板 · 验证码",
+        l_loc(loc, "收纳 · 暂存 · 剪贴板 · 验证码", "Shelf · Clipboard · OTP"),
         &paw_style,
         false,
         settings.paw_reduce_motion,
@@ -59,9 +70,26 @@ pub(super) fn render_yarn_drawer(
         ui.spacing_mut().item_spacing = Vec2::new(5.0 * s, 4.0 * s);
         let clip_cnt = clip_svc.lock().items.len();
         let tabs = [
-            (0u8, format!("文件与待办 ({})", daily.shelf_files.len())),
-            (1u8, format!("安全剪贴板 ({clip_cnt})")),
-            (2u8, format!("验证码 ({})", mail_snap.recent_otps.len())),
+            (
+                0u8,
+                format!(
+                    "{} ({})",
+                    l_loc(loc, "文件与待办", "Files & Todo"),
+                    daily.shelf_files.len()
+                ),
+            ),
+            (
+                1u8,
+                format!("{} ({clip_cnt})", l_loc(loc, "安全剪贴板", "Clipboard")),
+            ),
+            (
+                2u8,
+                format!(
+                    "{} ({})",
+                    l_loc(loc, "验证码", "OTP"),
+                    mail_snap.recent_otps.len()
+                ),
+            ),
         ];
         for (idx, lbl) in tabs {
             if chip_button(ui, &lbl, *yarn_subtab == idx).clicked() {
@@ -139,14 +167,19 @@ fn render_yarn_clipboard_tab(
     commands: &mut Vec<StageCommand>,
     close_drawer: &mut bool,
 ) -> bool {
+    let loc = active_locale(ui.ctx());
     let mut editing = false;
     let mut h = clip_svc.lock();
     let f_note = tfont(Surface::Stage, TypeRole::Callout, s);
     if !settings.safe_clipboard_enabled {
         ui.label(
-            egui::RichText::new("安全剪贴板记录已关闭，可在「助手设置」中开启。")
-                .font(f_note)
-                .color(skin.text_secondary),
+            egui::RichText::new(l_loc(
+                loc,
+                "安全剪贴板记录已关闭，可在「助手设置」中开启。",
+                "Safe Clipboard is off. Enable it in Settings.",
+            ))
+            .font(f_note)
+            .color(skin.text_secondary),
         );
     } else if h.items.is_empty() {
         egui::Frame::NONE
@@ -158,9 +191,11 @@ fn render_yarn_clipboard_tab(
             ))
             .show(ui, |ui| {
                 ui.label(
-                    egui::RichText::new(
+                    egui::RichText::new(l_loc(
+                        loc,
                         "复制文字或图片后会自动收纳在这里（自动过滤 1Password / Bitwarden 等密码管理器敏感项）~",
-                    )
+                        "Copied text & images appear here (password managers auto-skipped).",
+                    ))
                     .font(f_note)
                     .color(skin.text_secondary),
                 );
@@ -175,16 +210,27 @@ fn render_yarn_clipboard_tab(
                 let sw = ui.available_width().max(80.0 * s);
                 let search_resp = ui.add_sized(
                     [sw, 24.0 * s],
-                    egui::TextEdit::singleline(clip_search).hint_text("搜索剪贴板关键词…"),
+                    egui::TextEdit::singleline(clip_search)
+                        .hint_text(l_loc(loc, "搜索剪贴板关键词…", "Search clipboard…")),
                 );
                 editing |= search_resp.has_focus()
                     || ui.ctx().viewport(|v| v.ime_owns_keys || v.ime_composing);
             },
             |ui| {
-                if drawer_micro_btn(ui, "清空未置顶", false, skin, s).clicked() {
+                if drawer_micro_btn(
+                    ui,
+                    l_loc(loc, "清空未置顶", "Clear Unpinned"),
+                    false,
+                    skin,
+                    s,
+                )
+                .clicked()
+                {
                     h.clear_recent();
                 }
-                if has_clip_query && drawer_micro_btn(ui, "清除", false, skin, s).clicked() {
+                if has_clip_query
+                    && drawer_micro_btn(ui, l_loc(loc, "清除", "Clear"), false, skin, s).clicked()
+                {
                     clear_clip_query = true;
                 }
             },
@@ -216,7 +262,14 @@ fn render_yarn_clipboard_tab(
                     let lines = clip_line_count(&entry.text);
                     let preview = entry.image.map_or_else(
                         || preview_single_line(&entry.text, 24),
-                        |image| format!("图片 {}×{}", image.width, image.height),
+                        |image| {
+                            format!(
+                                "{} {}×{}",
+                                l_loc(loc, "图片", "Image"),
+                                image.width,
+                                image.height
+                            )
+                        },
                     );
                     let row_scope = ui.scope(|ui| {
                         egui::Frame::NONE
@@ -241,9 +294,13 @@ fn render_yarn_clipboard_tab(
                                                 "★"
                                             } else {
                                                 match kind {
-                                                    ClipKind::Color(_, _, _) => "色",
-                                                    ClipKind::Url { .. } => "链",
-                                                    ClipKind::Code => "码",
+                                                    ClipKind::Color(_, _, _) => {
+                                                        l_loc(loc, "色", "C")
+                                                    }
+                                                    ClipKind::Url { .. } => {
+                                                        l_loc(loc, "链", "L")
+                                                    }
+                                                    ClipKind::Code => l_loc(loc, "码", "</>"),
                                                     ClipKind::Text => "·",
                                                 }
                                             };
@@ -275,7 +332,11 @@ fn render_yarn_clipboard_tab(
                                                 );
                                             }
                                             let label_txt = if lines > 1 {
-                                                format!("{preview} +{lines}行")
+                                                if loc.is_english() {
+                                                    format!("{preview} +{lines}L")
+                                                } else {
+                                                    format!("{preview} +{lines}行")
+                                                }
                                             } else {
                                                 preview.clone()
                                             };
@@ -301,14 +362,24 @@ fn render_yarn_clipboard_tab(
                                     },
                                     |ui| {
                                         if row_hovered {
-                                            if drawer_micro_btn(ui, "贴回", false, skin, s)
-                                                .clicked()
+                                            if drawer_micro_btn(
+                                                ui,
+                                                l_loc(loc, "贴回", "Paste"),
+                                                false,
+                                                skin,
+                                                s,
+                                            )
+                                            .clicked()
                                             {
                                                 paste_txt = Some(entry.clone());
                                             }
                                             if drawer_micro_btn(
                                                 ui,
-                                                if entry.pinned { "取消" } else { "置顶" },
+                                                if entry.pinned {
+                                                    l_loc(loc, "取消", "Unpin")
+                                                } else {
+                                                    l_loc(loc, "置顶", "Pin")
+                                                },
                                                 false,
                                                 skin,
                                                 s,
@@ -348,9 +419,17 @@ fn render_yarn_clipboard_tab(
             } else if paste {
                 commands.push(StageCommand::PasteBackClipboard(entry.text));
             } else if copy_from_history(&entry.text) {
-                commands.push(StageCommand::NotifyCopied("已复制剪贴板内容"));
+                commands.push(StageCommand::NotifyCopied(l_loc(
+                    loc,
+                    "已复制剪贴板内容",
+                    "Copied to clipboard",
+                )));
             } else {
-                commands.push(StageCommand::NotifyCopied("复制失败，请重试"));
+                commands.push(StageCommand::NotifyCopied(l_loc(
+                    loc,
+                    "复制失败，请重试",
+                    "Copy failed, try again",
+                )));
             }
             *close_drawer = true;
         }
@@ -375,6 +454,7 @@ fn render_yarn_mail_otp_tab(
     commands: &mut Vec<StageCommand>,
     close_drawer: &mut bool,
 ) {
+    let loc = active_locale(ui.ctx());
     let f_otp_note = tfont(Surface::Stage, TypeRole::Callout, s);
     let f_title = tfont(Surface::Stage, TypeRole::Headline, s);
     let f_code = tfont(Surface::Stage, TypeRole::Title2, s);
@@ -388,11 +468,19 @@ fn render_yarn_mail_otp_tab(
         }
         let diff = now.timestamp() - received_unix;
         if diff < 60 {
-            "刚刚".into()
+            l_loc(loc, "刚刚", "Now").into()
         } else if diff < 3600 {
-            format!("{}分钟前", diff / 60)
+            if loc.is_english() {
+                format!("{}m ago", diff / 60)
+            } else {
+                format!("{}分钟前", diff / 60)
+            }
         } else if diff < 86_400 {
-            format!("{}小时前", diff / 3600)
+            if loc.is_english() {
+                format!("{}h ago", diff / 3600)
+            } else {
+                format!("{}小时前", diff / 3600)
+            }
         } else if let Some(dt) = DateTime::from_timestamp(received_unix, 0) {
             let local = dt.with_timezone(&Local);
             if local.date_naive() == now.date_naive() {
@@ -413,9 +501,24 @@ fn render_yarn_mail_otp_tab(
         )
     {
         let note = if !settings.mail_otp.enabled {
-            "开启邮箱验证码守护后，收到登录/校验邮件时进宝会自动叼来验证码，复制或满 60 秒后自动打码防窥~"
+            l_loc(
+                loc,
+                "开启邮箱验证码守护后，收到登录/校验邮件时进宝会自动叼来验证码，复制或满 60 秒后自动打码防窥~",
+                "Enable Mail OTP to auto-extract login codes and mask them after copy or 60s.",
+            )
         } else if email.is_empty() {
-            "还没填好收信邮箱，请先在设置中填写邮箱地址和客户端授权码~"
+            l_loc(
+                loc,
+                "还没填好收信邮箱，请先在设置中填写邮箱地址和客户端授权码~",
+                "Set your email address and app password in Settings first.",
+            )
+        } else if loc.is_english() {
+            let detail = mail_snap.resolved_detail().trim();
+            if !detail.is_empty() && detail.is_ascii() {
+                detail
+            } else {
+                "Finish email auth & test connection in Settings."
+            }
         } else {
             let detail = mail_snap.resolved_detail().trim();
             if !detail.is_empty() && detail != "未启用邮箱验证码监听" {
@@ -442,20 +545,40 @@ fn render_yarn_mail_otp_tab(
                     .wrap(),
                 );
                 ui.add_space(6.0 * s);
-                if pill_action_button(ui, "去设置邮箱…", skin.caramel, on_caramel).clicked() {
+                if pill_action_button(
+                    ui,
+                    l_loc(loc, "去设置邮箱…", "Mail Settings…"),
+                    skin.caramel,
+                    on_caramel,
+                )
+                .clicked()
+                {
                     commands.push(StageCommand::OpenSettingsSection(SettingsSection::Mail));
                     *close_drawer = true;
                 }
             });
     } else if mail_snap.phase == MailConnectionPhase::Error {
         let err_col = ensure_contrast_over(skin.coral, skin.stage_card, 4.5);
-        let heading = if mail_snap.badge_text.trim().is_empty() {
+        let heading = if loc.is_english() {
+            let b = mail_snap.badge_text.trim();
+            if !b.is_empty() && b.is_ascii() {
+                b
+            } else {
+                "Mail Connection Error"
+            }
+        } else if mail_snap.badge_text.trim().is_empty() {
             "邮箱连接异常"
         } else {
             mail_snap.badge_text.trim()
         };
         let detail = mail_snap.resolved_detail().trim();
-        let detail = if detail.is_empty() {
+        let detail = if loc.is_english() {
+            if !detail.is_empty() && detail.is_ascii() {
+                detail
+            } else {
+                "Failed to connect. Check network or app password."
+            }
+        } else if detail.is_empty() {
             "连接邮箱失败，请检查网络连接或客户端授权码设置。"
         } else {
             detail
@@ -483,10 +606,17 @@ fn render_yarn_mail_otp_tab(
                 ui.add_space(6.0 * s);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0 * s;
-                    if pill_action_button(ui, "立即查信", skin.caramel, on_caramel).clicked() {
+                    if pill_action_button(
+                        ui,
+                        l_loc(loc, "立即查信", "Check Now"),
+                        skin.caramel,
+                        on_caramel,
+                    )
+                    .clicked()
+                    {
                         commands.push(StageCommand::PollMailNow);
                     }
-                    if chip_button(ui, "检查设置", false).clicked() {
+                    if chip_button(ui, l_loc(loc, "检查设置", "Settings"), false).clicked() {
                         commands.push(StageCommand::OpenSettingsSection(SettingsSection::Mail));
                         *close_drawer = true;
                     }
@@ -504,15 +634,20 @@ fn render_yarn_mail_otp_tab(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    egui::RichText::new("正在连接邮箱…")
+                    egui::RichText::new(l_loc(loc, "正在连接邮箱…", "Connecting…"))
                         .font(f_title)
                         .color(skin.caramel),
                 );
-                if !detail.is_empty() {
+                let shown_detail = if loc.is_english() && !detail.is_ascii() {
+                    "Connecting securely to sync your inbox."
+                } else {
+                    detail
+                };
+                if !shown_detail.is_empty() {
                     ui.add_space(3.0 * s);
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(detail)
+                            egui::RichText::new(shown_detail)
                                 .font(f_otp_note)
                                 .color(skin.text_secondary),
                         )
@@ -520,15 +655,21 @@ fn render_yarn_mail_otp_tab(
                     );
                 }
                 ui.add_space(6.0 * s);
-                if chip_button(ui, "去设置", false).clicked() {
+                if chip_button(ui, l_loc(loc, "去设置", "Settings"), false).clicked() {
                     commands.push(StageCommand::OpenSettingsSection(SettingsSection::Mail));
                     *close_drawer = true;
                 }
             });
     } else {
         let status_txt = match mail_snap.inbox_total {
-            Some(total) => format!("{email} · 收件箱 {total} 封"),
-            None => format!("{email} · 已连接"),
+            Some(total) => {
+                if loc.is_english() {
+                    format!("{email} · {total} msgs")
+                } else {
+                    format!("{email} · 收件箱 {total} 封")
+                }
+            }
+            None => format!("{email} · {}", l_loc(loc, "已连接", "Connected")),
         };
         split_row_right_first(
             ui,
@@ -544,7 +685,7 @@ fn render_yarn_mail_otp_tab(
                 );
             },
             |ui| {
-                if chip_button(ui, "立即查信", false).clicked() {
+                if chip_button(ui, l_loc(loc, "立即查信", "Check Now"), false).clicked() {
                     commands.push(StageCommand::PollMailNow);
                 }
             },
@@ -563,9 +704,11 @@ fn render_yarn_mail_otp_tab(
                     ui.set_width(ui.available_width());
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(
+                            egui::RichText::new(l_loc(
+                                loc,
                                 "已连接 · 正在后台只读守望新验证码邮件，点右上角「立即查信」可马上同步~",
-                            )
+                                "Connected · Watching for OTPs. Click Check Now to sync.",
+                            ))
                             .font(f_otp_note)
                             .color(skin.text_secondary),
                         )
@@ -608,7 +751,13 @@ fn render_yarn_mail_otp_tab(
                                         );
                                     },
                                     |ui| {
-                                        if chip_button(ui, "复制", !otp.copied).clicked() {
+                                        if chip_button(
+                                            ui,
+                                            l_loc(loc, "复制", "Copy"),
+                                            !otp.copied,
+                                        )
+                                        .clicked()
+                                        {
                                             commands
                                                 .push(StageCommand::CopyOtp(otp.code.clone()));
                                             *close_drawer = true;
@@ -622,7 +771,7 @@ fn render_yarn_mail_otp_tab(
                     if !mail_snap.recent_mails.is_empty() {
                         if !mail_snap.recent_otps.is_empty() {
                             ui.label(
-                                egui::RichText::new("最近邮件")
+                                egui::RichText::new(l_loc(loc, "最近邮件", "Recent Mail"))
                                     .font(f_meta.clone())
                                     .color(skin.text_muted),
                             );
@@ -630,12 +779,12 @@ fn render_yarn_mail_otp_tab(
                         }
                         for item in mail_snap.recent_mails.iter().take(10) {
                             let sender = if item.sender.trim().is_empty() {
-                                "未知发件人"
+                                l_loc(loc, "未知发件人", "Unknown sender")
                             } else {
                                 item.sender.trim()
                             };
                             let raw_subject = if item.subject.trim().is_empty() {
-                                "(无主题)"
+                                l_loc(loc, "(无主题)", "(No subject)")
                             } else {
                                 item.subject.trim()
                             };
@@ -672,7 +821,12 @@ fn render_yarn_mail_otp_tab(
                                         },
                                         |ui| {
                                             if let Some(code) = item.otp_code.as_deref() {
-                                                if chip_button(ui, "复制验证码", true).clicked()
+                                                if chip_button(
+                                                    ui,
+                                                    l_loc(loc, "复制验证码", "Copy Code"),
+                                                    true,
+                                                )
+                                                .clicked()
                                                 {
                                                     commands.push(StageCommand::CopyOtp(
                                                         code.to_owned(),
@@ -714,26 +868,29 @@ fn render_yarn_shelf_section(
     commands: &mut Vec<StageCommand>,
     close_drawer: &mut bool,
 ) {
+    let loc = active_locale(ui.ctx());
     // 1. 毛线球文件暂存篮（拖入暂存，按住拖出复制，绝不误删原文件）
     let f_sec = tfont_w(Surface::Stage, TypeRole::Callout, Weight::Medium, s);
     split_row_right_first(
         ui,
         22.5 * s,
         |ui| {
+            let hdr_txt = if loc.is_english() {
+                format!("Shelf ({}) · Drag out to share", daily.shelf_files.len())
+            } else {
+                format!("暂存文件（{}）· 可拖出到微信/桌面", daily.shelf_files.len())
+            };
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(format!(
-                        "暂存文件（{}）· 可拖出到微信/桌面",
-                        daily.shelf_files.len()
-                    ))
-                    .font(f_sec)
-                    .color(skin.text_secondary),
+                    egui::RichText::new(hdr_txt)
+                        .font(f_sec)
+                        .color(skin.text_secondary),
                 )
                 .truncate(),
             );
         },
         |ui| {
-            if chip_button(ui, "+ 选文件", false).clicked() {
+            if chip_button(ui, l_loc(loc, "+ 选文件", "+ Files"), false).clicked() {
                 commands.push(StageCommand::PickShelfFiles);
             }
         },
@@ -750,9 +907,13 @@ fn render_yarn_shelf_section(
             ))
             .show(ui, |ui| {
                 ui.label(
-                    egui::RichText::new("把桌面上的常用文档拖到进宝或收纳面板，进宝帮你收着~")
-                        .font(f_empty)
-                        .color(skin.sage),
+                    egui::RichText::new(l_loc(
+                        loc,
+                        "把桌面上的常用文档拖到进宝或收纳面板，进宝帮你收着~",
+                        "Drop files onto your pet or here to keep them handy.",
+                    ))
+                    .font(f_empty)
+                    .color(skin.sage),
                 );
             });
     } else {
@@ -766,7 +927,7 @@ fn render_yarn_shelf_section(
                     let name = path
                         .file_name()
                         .and_then(|s| s.to_str())
-                        .unwrap_or("文件");
+                        .unwrap_or(l_loc(loc, "文件", "File"));
                     let mut open_clicked = false;
                     let mut reveal_clicked = false;
                     split_row_right_first(
@@ -796,7 +957,9 @@ fn render_yarn_shelf_section(
                             if drawer_micro_btn(ui, "×", true, skin, s).clicked() {
                                 remove_idx = Some(i);
                             }
-                            if drawer_micro_btn(ui, "目录", false, skin, s).clicked() {
+                            if drawer_micro_btn(ui, l_loc(loc, "目录", "Folder"), false, skin, s)
+                                .clicked()
+                            {
                                 reveal_clicked = true;
                             }
                         },
@@ -817,6 +980,27 @@ fn render_yarn_shelf_section(
     }
 }
 
+fn yarn_todo_schedule_label(item: &crate::config::TodoItem, loc: AppLocale) -> String {
+    if !loc.is_english() {
+        return item.schedule_label();
+    }
+    let m = item.repeat_mask & 0b0111_1111;
+    match m {
+        0 => "Once".into(),
+        0b0111_1111 => "Daily".into(),
+        0b0001_1111 => "Wkdays".into(),
+        0b0110_0000 => "Wkends".into(),
+        _ => {
+            const NAMES: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+            let parts: Vec<&str> = (0..7)
+                .filter(|b| (m & (1 << b)) != 0)
+                .map(|b| NAMES[b])
+                .collect();
+            parts.join("·")
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_yarn_daily_todo_section(
     ui: &mut egui::Ui,
@@ -830,6 +1014,7 @@ fn render_yarn_daily_todo_section(
     commands: &mut Vec<StageCommand>,
     close_drawer: &mut bool,
 ) -> bool {
+    let loc = active_locale(ui.ctx());
     let mut editing = false;
     // 2. 轻量每日待办（支持每日自动循环恢复，如“晚上回家铲屎换水”）
     let today_date = now.date_naive();
@@ -845,7 +1030,8 @@ fn render_yarn_daily_todo_section(
             let ew = ui.available_width().max(72.0 * s);
             let edit = ui.add_sized(
                 [ew, 25.0 * s],
-                egui::TextEdit::singleline(todo_draft).hint_text("记一条待办（回车添加）…"),
+                egui::TextEdit::singleline(todo_draft)
+                    .hint_text(l_loc(loc, "记一条待办（回车添加）…", "Add a task (Enter)…")),
             );
             editing |= edit.has_focus()
                 || ui.ctx().viewport(|v| v.ime_owns_keys || v.ime_composing);
@@ -854,8 +1040,14 @@ fn render_yarn_daily_todo_section(
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
         },
         |ui| {
-            btn_submit = pill_action_button(ui, "添加", skin.caramel, on_caramel).clicked();
-            let mode_lbl = if *todo_repeat_daily { "每天" } else { "单次" };
+            btn_submit =
+                pill_action_button(ui, l_loc(loc, "添加", "Add"), skin.caramel, on_caramel)
+                    .clicked();
+            let mode_lbl = if *todo_repeat_daily {
+                l_loc(loc, "每天", "Daily")
+            } else {
+                l_loc(loc, "单次", "Once")
+            };
             if chip_button(ui, mode_lbl, *todo_repeat_daily).clicked() {
                 *todo_repeat_daily = !*todo_repeat_daily;
             }
@@ -912,7 +1104,11 @@ fn render_yarn_daily_todo_section(
                         }
                         if let Some(rt) = remind_time.as_deref() {
                             let badge = if item.nag_until_done {
-                                format!("{rt}·催")
+                                if loc.is_english() {
+                                    format!("{rt}·Nag")
+                                } else {
+                                    format!("{rt}·催")
+                                }
                             } else {
                                 rt.to_owned()
                             };
@@ -931,7 +1127,7 @@ fn render_yarn_daily_todo_section(
                         }
                         if repeating {
                             ui.label(
-                                egui::RichText::new(item.schedule_label())
+                                egui::RichText::new(yarn_todo_schedule_label(item, loc))
                                     .font(f_loop.clone())
                                     .color(skin.sage),
                             );
@@ -954,24 +1150,24 @@ fn render_yarn_daily_todo_section(
         26.0 * s,
         |ui| {
             let mode_lbl = if settings.compact_mode {
-                "完整小窝"
+                l_loc(loc, "完整小窝", "Full Nest")
             } else {
-                "单猫模式"
+                l_loc(loc, "单猫模式", "Pet Only")
             };
             if chip_button(ui, mode_lbl, false).clicked() {
                 toggle_compact = true;
             }
             let peek_lbl = if settings.edge_dock.is_some() {
-                "唤回桌面"
+                l_loc(loc, "唤回桌面", "Undock")
             } else {
-                "贴边探头"
+                l_loc(loc, "贴边探头", "Edge Peek")
             };
             if chip_button(ui, peek_lbl, settings.edge_dock.is_some()).clicked() {
                 toggle_peek = true;
             }
         },
         |ui| {
-            if chip_button(ui, "打开小本本…", true).clicked() {
+            if chip_button(ui, l_loc(loc, "打开小本本…", "Settings…"), true).clicked() {
                 open_settings_clicked = true;
             }
         },

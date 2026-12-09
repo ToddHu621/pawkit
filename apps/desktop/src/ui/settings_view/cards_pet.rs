@@ -12,7 +12,8 @@ use crate::app::petpacks::{
 use crate::assist::open_file_or_reveal;
 use crate::config::{Activity, EdgeDock, Personality, PetDisplayMode, Settings, SittingAction};
 use crate::pet::petpack::{export_manifest_template, user_petpacks_dir};
-use crate::ui::settings_studio::collapsible_drawer_header;
+use super::widgets::collapsible_drawer_header;
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::stage_view::StageCommand;
 use crate::ui::theme::{
     number_stepper, segmented_control, settings_dropdown, sfont, sfont_w, status_pill,
@@ -59,6 +60,119 @@ pub(super) fn current_petpack_breed(settings: &Settings) -> &str {
     pawkit_pet::petpack::petpack_breed_label(id, &settings.profile)
 }
 
+fn pet_age_summary(
+    loc: AppLocale,
+    profile: &pawkit_core::pet_types::PetProfile,
+    today: NaiveDate,
+) -> Option<String> {
+    if !loc.is_english() {
+        return profile.age_summary(today);
+    }
+    let b = NaiveDate::parse_from_str(profile.birthday.trim(), "%Y-%m-%d").ok()?;
+    if b > today {
+        return None;
+    }
+    let total_days = (today - b).num_days();
+    let months = (total_days / 30).max(0);
+    let years = months / 12;
+    let rem_months = months % 12;
+    if years > 0 && rem_months > 0 {
+        Some(format!("{years}y {rem_months}m"))
+    } else if years > 0 {
+        Some(format!("{years} yr"))
+    } else if months > 0 {
+        Some(format!("{months} mo"))
+    } else {
+        Some(format!("{} d", total_days.max(1)))
+    }
+}
+
+fn personality_label(loc: AppLocale, p: Personality) -> &'static str {
+    if !loc.is_english() {
+        return p.label();
+    }
+    match p {
+        Personality::Gentle => "Gentle",
+        Personality::Clingy => "Clingy",
+        Personality::Aloof => "Aloof",
+        Personality::Playful => "Playful",
+    }
+}
+
+fn personality_trait_summary(loc: AppLocale, p: Personality) -> &'static str {
+    if !loc.is_english() {
+        return p.trait_summary();
+    }
+    match p {
+        Personality::Gentle => "Mostly sits calmly and naps softly without distracting",
+        Personality::Clingy => "Loves nuzzling and wagging toward you with lively responses",
+        Personality::Aloof => "Prefers lounging alone with occasional slow blinks",
+        Personality::Playful => "More active strolling, batting yarn, and rolling over",
+    }
+}
+
+fn sitting_action_label(loc: AppLocale, sa: SittingAction) -> &'static str {
+    if !loc.is_english() {
+        return sa.short_label();
+    }
+    match sa {
+        SittingAction::PetHead => "Nuzzle",
+        SittingAction::Blink => "Slow Blink",
+        SittingAction::HeadTilt => "Head Tilt",
+        SittingAction::RaisePaw => "Wave Paw",
+    }
+}
+
+fn activity_label(loc: AppLocale, act: Activity) -> &'static str {
+    if !loc.is_english() {
+        return act.short_label();
+    }
+    match act {
+        Activity::BedSleep => "Bed Nap",
+        Activity::Eat => "Eat",
+        Activity::Play => "Play Yarn",
+        Activity::Roll => "Roll Over",
+        Activity::Crouch => "Loaf",
+        Activity::GroundSleep => "Floor Nap",
+        Activity::FrontSit => "Sit",
+        Activity::Stroll => "Stroll",
+        Activity::Drink => "Drink",
+    }
+}
+
+fn edge_dock_label(loc: AppLocale, edge: EdgeDock) -> &'static str {
+    if !loc.is_english() {
+        return edge.label();
+    }
+    match edge {
+        EdgeDock::Left => "Left Edge",
+        EdgeDock::Right => "Right Edge",
+        EdgeDock::Bottom => "Taskbar",
+    }
+}
+
+fn official_petpack_display(
+    loc: AppLocale,
+    entry: &RemotePetPackEntry,
+) -> (&'static str, &'static str, &'static str) {
+    if !loc.is_english() {
+        return (entry.name, entry.breed, entry.description);
+    }
+    match entry.id {
+        "siamese-seal-point" => (
+            "Siamese",
+            "Cream Seal-Point Shorthair",
+            "Cream coat, seal points, blue-gray eyes; includes daily, office & edge assets",
+        ),
+        "shiba-light-tan" => (
+            "Shiba Inu",
+            "Light Tan Shiba",
+            "Light tan Shiba with daily moves, custom office desk & edge peek",
+        ),
+        _ => (entry.name, entry.breed, entry.description),
+    }
+}
+
 fn render_official_petpack_info(
     ui: &mut egui::Ui,
     pal: &SettingsPalette,
@@ -66,16 +180,18 @@ fn render_official_petpack_info(
     show_size_tag: bool,
     size_tag: &str,
 ) {
+    let loc = active_locale(ui.ctx());
+    let (name, breed, description) = official_petpack_display(loc, entry);
     ui.spacing_mut().item_spacing.y = 3.0;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
         ui.label(
-            egui::RichText::new(entry.name)
+            egui::RichText::new(name)
                 .font(sfont_w(TypeRole::Body, Weight::Medium))
                 .color(pal.text),
         );
         ui.label(
-            egui::RichText::new(format!("· {}", entry.breed))
+            egui::RichText::new(format!("· {breed}"))
                 .font(sfont(TypeRole::Footnote))
                 .color(pal.muted),
         );
@@ -85,7 +201,7 @@ fn render_official_petpack_info(
     });
     ui.add(
         egui::Label::new(
-            egui::RichText::new(entry.description)
+            egui::RichText::new(description)
                 .font(sfont(TypeRole::Footnote))
                 .color(pal.muted),
         )
@@ -102,13 +218,17 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            let age_part = settings.profile.age_summary(today);
-            let days_part = settings
-                .profile
-                .days_at_home(today)
-                .map(|d| format!("已陪伴 {d} 天"));
+            let age_part = pet_age_summary(loc, &settings.profile, today);
+            let days_part = settings.profile.days_at_home(today).map(|d| {
+                if loc.is_english() {
+                    format!("{d} days together")
+                } else {
+                    format!("已陪伴 {d} 天")
+                }
+            });
             let summary_note = match (age_part, days_part) {
                 (Some(a), Some(d)) => Some(format!("{a} · {d}")),
                 (Some(a), None) => Some(a),
@@ -118,7 +238,7 @@ impl SettingsBookUi {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                 ui.label(
-                    egui::RichText::new("基本资料")
+                    egui::RichText::new(l_loc(loc, "基本资料", "Basic Info"))
                         .font(sfont_w(TypeRole::Callout, Weight::Medium))
                         .color(pal.muted),
                 );
@@ -137,10 +257,11 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         responsive_two_cols(ui, 480.0, |ui, is_left| {
             if is_left {
                 ui.horizontal(|ui| {
-                    fixed_field_label(ui, "昵称", 60.0, pal);
+                    fixed_field_label(ui, l_loc(loc, "昵称", "Name"), 60.0, pal);
                     if ui
                         .add_sized(
                             [ui.available_width().max(0.0), 26.0],
@@ -153,7 +274,7 @@ impl SettingsBookUi {
                 });
             } else {
                 ui.horizontal(|ui| {
-                    fixed_field_label(ui, "品种与毛色", 80.0, pal);
+                    fixed_field_label(ui, l_loc(loc, "品种与毛色", "Breed"), 80.0, pal);
                     if ui
                         .add_sized(
                             [ui.available_width().max(0.0), 26.0],
@@ -172,7 +293,7 @@ impl SettingsBookUi {
             if is_left {
                 flags.settings_changed |= date_field_with_validation(
                     ui,
-                    "出生日期",
+                    l_loc(loc, "出生日期", "Birthday"),
                     66.0,
                     &mut settings.profile.birthday,
                     None,
@@ -181,7 +302,7 @@ impl SettingsBookUi {
             } else {
                 flags.settings_changed |= date_field_with_validation(
                     ui,
-                    "到家日期",
+                    l_loc(loc, "到家日期", "Adopted"),
                     66.0,
                     &mut settings.profile.home_date,
                     None,
@@ -191,7 +312,7 @@ impl SettingsBookUi {
         });
 
         card_divider(ui, pal);
-        setting_control_row(ui, "当前体重", "", pal, |ui| {
+        setting_control_row(ui, l_loc(loc, "当前体重", "Weight"), "", pal, |ui| {
             if number_stepper(
                 ui,
                 "pet_weight_step",
@@ -216,12 +337,16 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
-        let title = "基本资料";
-        let age_part = settings.profile.age_summary(today);
-        let days_part = settings
-            .profile
-            .days_at_home(today)
-            .map(|d| format!("已陪伴 {d} 天"));
+        let loc = active_locale(ui.ctx());
+        let title = l_loc(loc, "基本资料", "Basic Info");
+        let age_part = pet_age_summary(loc, &settings.profile, today);
+        let days_part = settings.profile.days_at_home(today).map(|d| {
+            if loc.is_english() {
+                format!("{d} days together")
+            } else {
+                format!("已陪伴 {d} 天")
+            }
+        });
         let summary_note = match (age_part, days_part) {
             (Some(a), Some(d)) => Some(format!("{a} · {d}")),
             (Some(a), None) => Some(a),
@@ -247,12 +372,14 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
-        settings_card(ui, pal, "陪伴性格", None, |ui| {
-            let options = Personality::ALL.map(|personality| (personality, personality.label()));
+        let loc = active_locale(ui.ctx());
+        settings_card(ui, pal, l_loc(loc, "陪伴性格", "Personality"), None, |ui| {
+            let options =
+                Personality::ALL.map(|personality| (personality, personality_label(loc, personality)));
             setting_control_row(
                 ui,
-                "陪伴性格",
-                settings.profile.personality.trait_summary(),
+                l_loc(loc, "陪伴性格", "Personality"),
+                personality_trait_summary(loc, settings.profile.personality),
                 pal,
                 |ui| {
                     flags.settings_changed |= segmented_control(
@@ -274,6 +401,7 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let sleep_act = if settings.show_bed_when_sleeping {
             Activity::BedSleep
         } else {
@@ -283,13 +411,23 @@ impl SettingsBookUi {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("点击立即触发桌宠动作")
-                        .font(sfont(TypeRole::Footnote))
-                        .color(pal.muted),
+                    egui::RichText::new(l_loc(
+                        loc,
+                        "点击立即触发桌宠动作",
+                        "Click to trigger a pet action",
+                    ))
+                    .font(sfont(TypeRole::Footnote))
+                    .color(pal.muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !settings.auto_schedule
-                        && themed_chip_button(ui, "让桌宠自己活动", false, pal).clicked()
+                        && themed_chip_button(
+                            ui,
+                            l_loc(loc, "让桌宠自己活动", "Auto-Roam"),
+                            false,
+                            pal,
+                        )
+                        .clicked()
                     {
                         settings.auto_schedule = true;
                         flags.schedule_changed = true;
@@ -298,14 +436,14 @@ impl SettingsBookUi {
                 });
             });
             ui.label(
-                egui::RichText::new("坐着时的动作")
+                egui::RichText::new(l_loc(loc, "坐着时的动作", "Sitting Actions"))
                     .font(sfont_w(TypeRole::Callout, Weight::Medium))
                     .color(pal.text),
             );
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 for sa in SittingAction::ALL {
-                    if themed_chip_button(ui, sa.short_label(), false, pal).clicked() {
+                    if themed_chip_button(ui, sitting_action_label(loc, sa), false, pal).clicked() {
                         flags
                             .extra_commands
                             .push(StageCommand::RequestSittingAction(sa));
@@ -316,7 +454,7 @@ impl SettingsBookUi {
             card_divider(ui, pal);
 
             ui.label(
-                egui::RichText::new("日常动作")
+                egui::RichText::new(l_loc(loc, "日常动作", "Daily Actions"))
                     .font(sfont_w(TypeRole::Callout, Weight::Medium))
                     .color(pal.text),
             );
@@ -332,17 +470,19 @@ impl SettingsBookUi {
                     Activity::Roll,
                     sleep_act,
                 ] {
-                    if themed_chip_button(ui, act.short_label(), false, pal).clicked() {
+                    if themed_chip_button(ui, activity_label(loc, act), false, pal).clicked() {
                         flags.extra_commands.push(StageCommand::RequestActivity(act));
                     }
                 }
-                if themed_chip_button(ui, "伸懒腰", false, pal).clicked() {
+                if themed_chip_button(ui, l_loc(loc, "伸懒腰", "Stretch"), false, pal).clicked() {
                     flags.extra_commands.push(StageCommand::RequestStretch);
                 }
-                if themed_chip_button(ui, "舔爪洗脸", false, pal).clicked() {
+                if themed_chip_button(ui, l_loc(loc, "舔爪洗脸", "Groom"), false, pal).clicked() {
                     flags.extra_commands.push(StageCommand::RequestGroom);
                 }
-                if themed_chip_button(ui, "睡醒后散步", false, pal).clicked() {
+                if themed_chip_button(ui, l_loc(loc, "睡醒后散步", "Wake & Stroll"), false, pal)
+                    .clicked()
+                {
                     flags
                         .extra_commands
                         .push(StageCommand::RequestWakeStrollShowcase);
@@ -359,10 +499,11 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         collapsible_drawer_header(
             ui,
-            "互动动作",
-            "点播 14 种桌宠动作",
+            l_loc(loc, "互动动作", "Actions"),
+            l_loc(loc, "点播 14 种桌宠动作", "Trigger 14 pet animations"),
             &mut self.actions_drawer_open,
             pal,
         );
@@ -399,16 +540,24 @@ impl SettingsBookUi {
         flags: &mut SettingsSyncFlags,
         show_installed_badge: bool,
     ) {
+        let loc = active_locale(ui.ctx());
         if let Some(outcome) = self.petpack_downloader.poll(ui.ctx()) {
             match outcome {
                 PetPackDownloadOutcome::Ok { name, .. } => {
                     self.petpacks = InstalledPetPackList::default();
                     let _ = self.petpacks.refresh_when_visible(ui.ctx());
-                    self.petpack_notice =
-                        format!("已下载并安装「{name}」，可在上方切换使用~");
+                    self.petpack_notice = if loc.is_english() {
+                        format!("Installed \"{name}\". Switch to it above.")
+                    } else {
+                        format!("已下载并安装「{name}」，可在上方切换使用~")
+                    };
                 }
                 PetPackDownloadOutcome::Err { name, error, .. } => {
-                    self.petpack_notice = format!("下载「{name}」失败：{error}");
+                    self.petpack_notice = if loc.is_english() {
+                        format!("Failed to download \"{name}\": {error}")
+                    } else {
+                        format!("下载「{name}」失败：{error}")
+                    };
                 }
             }
         }
@@ -488,7 +637,7 @@ impl SettingsBookUi {
                 }
             }
 
-            setting_control_row(ui, "当前角色", "", pal, |ui| {
+            setting_control_row(ui, l_loc(loc, "当前角色", "Active Pet"), "", pal, |ui| {
                 let dropdown_w = ui.available_width().clamp(140.0, 240.0);
                 if settings_dropdown(
                     ui,
@@ -509,23 +658,41 @@ impl SettingsBookUi {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 if show_installed_badge {
-                    let pack_badge = format!("已安装 {pack_count} 款");
+                    let pack_badge = if loc.is_english() {
+                        format!("{pack_count} installed")
+                    } else {
+                        format!("已安装 {pack_count} 款")
+                    };
                     status_pill(ui, &pack_badge, pal.caramel, pal.caramel_soft);
                 }
-                if themed_chip_button(ui, "打开角色目录", false, pal).clicked() {
+                if themed_chip_button(ui, l_loc(loc, "打开角色目录", "Open Folder"), false, pal)
+                    .clicked()
+                {
                     let d = user_petpacks_dir();
                     let _ = std::fs::create_dir_all(&d);
                     open_file_or_reveal(&d, false);
                 }
-                if themed_chip_button(ui, "重新扫描", false, pal).clicked() {
+                if themed_chip_button(ui, l_loc(loc, "重新扫描", "Rescan"), false, pal).clicked() {
                     self.petpacks = InstalledPetPackList::default();
                     let _ = self.petpacks.refresh_when_visible(ui.ctx());
-                    self.petpack_notice = "正在重新扫描角色目录…".into();
+                    self.petpack_notice =
+                        l_loc(loc, "正在重新扫描角色目录…", "Rescanning pet packs…").into();
                 }
-                if themed_chip_button(ui, "导出角色制作模板", false, pal).clicked() {
+                if themed_chip_button(
+                    ui,
+                    l_loc(loc, "导出角色制作模板", "Export Template"),
+                    false,
+                    pal,
+                )
+                .clicked()
+                {
                     match export_manifest_template(settings) {
                         Ok(p) => {
-                            self.petpack_notice = format!("已导出角色包模板：{}", p.display());
+                            self.petpack_notice = if loc.is_english() {
+                                format!("Template exported: {}", p.display())
+                            } else {
+                                format!("已导出角色包模板：{}", p.display())
+                            };
                         }
                         Err(e) => {
                             self.petpack_notice = e;
@@ -534,7 +701,9 @@ impl SettingsBookUi {
                 }
             });
             if !self.petpack_notice.is_empty() {
-                let notice_color = if self.petpack_notice.contains("失败") {
+                let notice_color = if self.petpack_notice.contains("失败")
+                    || self.petpack_notice.contains("Failed")
+                {
                     pal.coral
                 } else {
                     pal.sage
@@ -551,9 +720,13 @@ impl SettingsBookUi {
 
             card_divider(ui, pal);
             ui.label(
-                egui::RichText::new("官方扩展角色（按需下载）")
-                    .font(sfont_w(TypeRole::Callout, Weight::Medium))
-                    .color(pal.text),
+                egui::RichText::new(l_loc(
+                    loc,
+                    "官方扩展角色（按需下载）",
+                    "Official Pet Packs (On-Demand)",
+                ))
+                .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                .color(pal.text),
             );
             for (entry, installed) in OFFICIAL_DOWNLOADABLE_PETPACKS
                 .iter()
@@ -658,10 +831,12 @@ impl SettingsBookUi {
         current_dir: &str,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
+        let (display_name, _, _) = official_petpack_display(loc, entry);
         ui.spacing_mut().item_spacing.x = 6.0;
         if let Some(inst) = installed {
             let is_active = is_active_petpack_dir(current_dir, &inst.pack_dir);
-            if inst.removable && themed_chip_button(ui, "删除", false, pal).clicked() {
+            if inst.removable && themed_chip_button(ui, l_loc(loc, "删除", "Remove"), false, pal).clicked() {
                 if is_active {
                     flags
                         .extra_commands
@@ -671,16 +846,24 @@ impl SettingsBookUi {
                     Ok(()) => {
                         self.petpacks = InstalledPetPackList::default();
                         let _ = self.petpacks.refresh_when_visible(ui.ctx());
-                        self.petpack_notice = format!("已删除扩展角色「{}」", entry.name);
+                        self.petpack_notice = if loc.is_english() {
+                            format!("Removed \"{display_name}\"")
+                        } else {
+                            format!("已删除扩展角色「{}」", entry.name)
+                        };
                     }
                     Err(err) => {
-                        self.petpack_notice = format!("删除「{}」失败：{err}", entry.name);
+                        self.petpack_notice = if loc.is_english() {
+                            format!("Failed to remove \"{display_name}\": {err}")
+                        } else {
+                            format!("删除「{}」失败：{err}", entry.name)
+                        };
                     }
                 }
             }
             if is_active {
-                status_pill(ui, "使用中", pal.sage, pal.sage_soft);
-            } else if themed_chip_button(ui, "切换", false, pal).clicked() {
+                status_pill(ui, l_loc(loc, "使用中", "Active"), pal.sage, pal.sage_soft);
+            } else if themed_chip_button(ui, l_loc(loc, "切换", "Use"), false, pal).clicked() {
                 flags
                     .extra_commands
                     .push(StageCommand::SwitchPetPack(inst.dir_str.clone()));
@@ -688,30 +871,48 @@ impl SettingsBookUi {
         } else if let Some(progress) = self.petpack_downloader.progress_for(entry.id) {
             match progress {
                 PetPackDownloadProgress::Downloading { received, total } => {
-                    let pct = if total > 0 {
-                        (received.saturating_mul(100) / total).min(100)
+                    let pct = received
+                        .saturating_mul(100)
+                        .checked_div(total)
+                        .unwrap_or(0)
+                        .min(100);
+                    let label = if loc.is_english() {
+                        format!("Downloading {pct}%")
                     } else {
-                        0
+                        format!("下载中 {pct}%")
                     };
-                    let label = format!("下载中 {pct}%");
                     status_pill(ui, &label, pal.caramel, pal.caramel_soft);
                 }
                 PetPackDownloadProgress::VerifyingAndExtracting => {
-                    status_pill(ui, "校验解压中…", pal.sapphire, pal.sapphire_soft);
+                    status_pill(
+                        ui,
+                        l_loc(loc, "校验解压中…", "Verifying…"),
+                        pal.sapphire,
+                        pal.sapphire_soft,
+                    );
                 }
             }
         } else {
             let busy = self.petpack_downloader.is_busy();
             let resp = ui
-                .add_enabled_ui(!busy, |ui| themed_chip_button(ui, "下载", !busy, pal))
+                .add_enabled_ui(!busy, |ui| {
+                    themed_chip_button(ui, l_loc(loc, "下载", "Download"), !busy, pal)
+                })
                 .inner;
             if !busy && resp.clicked() {
                 self.petpack_downloader.start_download(entry, ui.ctx());
-                self.petpack_notice = format!(
-                    "正在下载「{}」（约 {:.1} MB）…",
-                    entry.name,
-                    entry.size_bytes as f64 / 1_048_576.0
-                );
+                self.petpack_notice = if loc.is_english() {
+                    format!(
+                        "Downloading \"{display_name}\" (~{:.1} MB)…",
+                        entry.size_bytes as f64 / 1_048_576.0
+                    )
+                } else {
+                    format!(
+                        "正在下载「{}」（约 {:.1} MB）…",
+                        entry.name,
+                        entry.size_bytes as f64 / 1_048_576.0
+                    )
+                };
             }
         }
     }
@@ -724,12 +925,17 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let pack_count = self.petpacks.refresh_when_visible(ui.ctx()).len().max(1);
-        let pack_badge = format!("已安装 {pack_count} 款");
+        let pack_badge = if loc.is_english() {
+            format!("{pack_count} installed")
+        } else {
+            format!("已安装 {pack_count} 款")
+        };
         settings_card(
             ui,
             pal,
-            "桌宠角色",
+            l_loc(loc, "桌宠角色", "Pet Characters"),
             Some((&pack_badge, pal.caramel, pal.caramel_soft)),
             |ui| {
                 self.render_petpacks_inner(ui, pal, settings, flags, false);
@@ -744,10 +950,11 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.label(
-                egui::RichText::new("大小与位置")
+                egui::RichText::new(l_loc(loc, "大小与位置", "Size & Position"))
                     .font(sfont_w(TypeRole::Callout, Weight::Medium))
                     .color(pal.muted),
             );
@@ -762,6 +969,7 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
+        let loc = active_locale(ui.ctx());
         let mode = settings.pet_display_mode();
         let current = match mode {
             PetDisplayMode::Office => 2,
@@ -769,12 +977,12 @@ impl SettingsBookUi {
             _ => usize::from(settings.compact_mode),
         };
         let mut selected = current;
-        setting_control_row(ui, "陪伴方式", "", pal, |ui| {
+        setting_control_row(ui, l_loc(loc, "陪伴方式", "Mode"), "", pal, |ui| {
             let modes = [
-                (0, "自由活动"),
-                (1, "原地陪伴"),
-                (2, "办公模式"),
-                (3, "贴在屏幕边缘"),
+                (0, l_loc(loc, "自由活动", "Free Roam")),
+                (1, l_loc(loc, "原地陪伴", "Stay Put")),
+                (2, l_loc(loc, "办公模式", "Office")),
+                (3, l_loc(loc, "贴在屏幕边缘", "Edge Dock")),
             ];
             segmented_control(ui, &mut selected, &modes, 66.0, pal);
         });
@@ -795,28 +1003,56 @@ impl SettingsBookUi {
 
         if current <= 1 {
             flags.settings_changed |= setting_switch_row(
-                ui, "window_perch_enabled", "允许上窗沿", "日常模式下，小猫可跳上或爬上窗口顶部停留，并随窗口移动。",
-                &mut settings.window_perch_enabled, pal,
+                ui,
+                "window_perch_enabled",
+                l_loc(loc, "允许上窗沿", "Window Perching"),
+                l_loc(
+                    loc,
+                    "日常模式下，小猫可跳上或爬上窗口顶部停留，并随窗口移动。",
+                    "In Daily mode, your pet can hop onto window tops and ride along.",
+                ),
+                &mut settings.window_perch_enabled,
+                pal,
             );
             if settings.window_perch_enabled {
                 ui.indent("window_perch_options", |ui| {
                     flags.settings_changed |= setting_switch_row(
-                        ui, "window_perch_on_open", "打开窗口时自动上窗沿", "",
-                        &mut settings.window_perch_on_open, pal,
+                        ui,
+                        "window_perch_on_open",
+                        l_loc(loc, "打开窗口时自动上窗沿", "Perch on new windows"),
+                        "",
+                        &mut settings.window_perch_on_open,
+                        pal,
                     );
                     flags.settings_changed |= setting_switch_row(
-                        ui, "window_perch_auto", "窗口移近时自动上窗沿", "",
-                        &mut settings.window_perch_auto, pal,
+                        ui,
+                        "window_perch_auto",
+                        l_loc(loc, "窗口移近时自动上窗沿", "Perch on nearby windows"),
+                        "",
+                        &mut settings.window_perch_auto,
+                        pal,
                     );
                     flags.settings_changed |= setting_switch_row(
-                        ui, "window_ledge_garden", "窗沿草地花园", "",
-                        &mut settings.window_ledge_garden, pal,
+                        ui,
+                        "window_ledge_garden",
+                        l_loc(loc, "窗沿草地花园", "Window ledge garden"),
+                        "",
+                        &mut settings.window_ledge_garden,
+                        pal,
                     );
                 });
             }
             flags.settings_changed |= setting_switch_row(
-                ui, "cat_pawprints", "猫爪脚印", "小猫走过时留下脚印，沿原路折返时逐步收起，停步 8 秒后消失。",
-                &mut settings.cat_pawprints, pal,
+                ui,
+                "cat_pawprints",
+                l_loc(loc, "猫爪脚印", "Pawprints"),
+                l_loc(
+                    loc,
+                    "小猫走过时留下脚印，沿原路折返时逐步收起，停步 8 秒后消失。",
+                    "Leaves pawprints while walking; fades after stopping for 8s.",
+                ),
+                &mut settings.cat_pawprints,
+                pal,
             );
         }
         // 按当前陪伴方式条件展示相关子选项，避免无效开关误导用户
@@ -825,8 +1061,12 @@ impl SettingsBookUi {
                 if setting_switch_row(
                     ui,
                     "auto_schedule_sw",
-                    "让桌宠自己活动",
-                    "日常陪伴时，桌宠会自己选择散步、休息等动作",
+                    l_loc(loc, "让桌宠自己活动", "Auto-Roam"),
+                    l_loc(
+                        loc,
+                        "日常陪伴时，桌宠会自己选择散步、休息等动作",
+                        "Pet autonomously chooses strolling, napping, and other activities",
+                    ),
                     &mut settings.auto_schedule,
                     pal,
                 ) {
@@ -836,7 +1076,7 @@ impl SettingsBookUi {
                 flags.settings_changed |= setting_switch_row(
                     ui,
                     "show_bed_sleep_sw",
-                    "睡觉时显示猫窝",
+                    l_loc(loc, "睡觉时显示猫窝", "Show bed when sleeping"),
                     "",
                     &mut settings.show_bed_when_sleeping,
                     pal,
@@ -845,16 +1085,20 @@ impl SettingsBookUi {
             1 => {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new("原地陪伴模式下桌宠会乖乖待在固定位置，不自动四处散步。")
-                            .font(sfont(TypeRole::Footnote))
-                            .color(pal.muted),
+                        egui::RichText::new(l_loc(
+                            loc,
+                            "原地陪伴模式下桌宠会乖乖待在固定位置，不自动四处散步。",
+                            "In Stay Put mode, your pet stays in place without roaming.",
+                        ))
+                        .font(sfont(TypeRole::Footnote))
+                        .color(pal.muted),
                     )
                     .wrap(),
                 );
                 flags.settings_changed |= setting_switch_row(
                     ui,
                     "show_bed_sleep_sw",
-                    "睡觉时显示猫窝",
+                    l_loc(loc, "睡觉时显示猫窝", "Show bed when sleeping"),
                     "",
                     &mut settings.show_bed_when_sleeping,
                     pal,
@@ -863,35 +1107,50 @@ impl SettingsBookUi {
             2 => {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new("办公模式下桌宠会跟随你的键鼠打字一起工作，不自动散步或贴边。")
-                            .font(sfont(TypeRole::Footnote))
-                            .color(pal.muted),
+                        egui::RichText::new(l_loc(
+                            loc,
+                            "办公模式下桌宠会跟随你的键鼠打字一起工作，不自动散步或贴边。",
+                            "In Office mode, your pet types and clicks along with you.",
+                        ))
+                        .font(sfont(TypeRole::Footnote))
+                        .color(pal.muted),
                     )
                     .wrap(),
                 );
             }
             _ => {
-                setting_control_row(ui, "贴边方向", "向内拖或双击桌宠可唤回", pal, |ui| {
-                    if settings.edge_dock.is_some()
-                        && themed_chip_button(ui, "离开边缘", false, pal).clicked()
-                    {
-                        flags.extra_commands.push(StageCommand::SetEdgeDock(None));
-                    }
-                    for edge in EdgeDock::ALL.into_iter().rev() {
-                        if themed_chip_button(
-                            ui,
-                            edge.label(),
-                            settings.edge_dock == Some(edge),
-                            pal,
-                        )
-                        .clicked()
+                setting_control_row(
+                    ui,
+                    l_loc(loc, "贴边方向", "Dock Edge"),
+                    l_loc(
+                        loc,
+                        "向内拖或双击桌宠可唤回",
+                        "Drag inward or double-click pet to recall",
+                    ),
+                    pal,
+                    |ui| {
+                        if settings.edge_dock.is_some()
+                            && themed_chip_button(ui, l_loc(loc, "离开边缘", "Undock"), false, pal)
+                                .clicked()
                         {
-                            flags
-                                .extra_commands
-                                .push(StageCommand::SetEdgeDock(Some(edge)));
+                            flags.extra_commands.push(StageCommand::SetEdgeDock(None));
                         }
-                    }
-                });
+                        for edge in EdgeDock::ALL.into_iter().rev() {
+                            if themed_chip_button(
+                                ui,
+                                edge_dock_label(loc, edge),
+                                settings.edge_dock == Some(edge),
+                                pal,
+                            )
+                            .clicked()
+                            {
+                                flags
+                                    .extra_commands
+                                    .push(StageCommand::SetEdgeDock(Some(edge)));
+                            }
+                        }
+                    },
+                );
             }
         }
 
@@ -902,8 +1161,12 @@ impl SettingsBookUi {
             flags.settings_changed |= setting_switch_row(
                 ui,
                 "drag_edge_dock_sw",
-                "拖到屏幕边缘时自动贴边",
-                "向内拖或双击桌宠可唤回",
+                l_loc(loc, "拖到屏幕边缘时自动贴边", "Auto-dock near screen edge"),
+                l_loc(
+                    loc,
+                    "向内拖或双击桌宠可唤回",
+                    "Drag inward or double-click pet to recall",
+                ),
                 &mut settings.auto_edge_dock_on_drag,
                 pal,
             );
@@ -917,8 +1180,12 @@ impl SettingsBookUi {
         let mut pct = self.draft_scale_pct.unwrap_or(committed_pct);
         setting_control_row(
             ui,
-            "桌宠大小",
-            "一起缩放桌宠和道具 · 也可在桌宠上用滚轮缩放",
+            l_loc(loc, "桌宠大小", "Pet Size"),
+            l_loc(
+                loc,
+                "一起缩放桌宠和道具 · 也可在桌宠上用滚轮缩放",
+                "Scales pet & props · scroll wheel on pet also zooms",
+            ),
             pal,
             |ui| {
                 let changed = number_stepper(
@@ -960,7 +1227,7 @@ impl SettingsBookUi {
         if setting_switch_row(
             ui,
             "topmost_sw",
-            "在其他应用上方显示桌宠",
+            l_loc(loc, "在其他应用上方显示桌宠", "Always on top"),
             "",
             &mut settings.topmost,
             pal,
@@ -968,8 +1235,10 @@ impl SettingsBookUi {
             flags.settings_changed = true;
         }
 
-        setting_control_row(ui, "位置", "", pal, |ui| {
-            if themed_chip_button(ui, "回到右下角", false, pal).clicked() {
+        setting_control_row(ui, l_loc(loc, "位置", "Position"), "", pal, |ui| {
+            if themed_chip_button(ui, l_loc(loc, "回到右下角", "Reset to Corner"), false, pal)
+                .clicked()
+            {
                 reset_stage_to_corner(settings, flags);
             }
         });
@@ -983,8 +1252,15 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
-        settings_card(ui, pal, "形态、大小与位置", None, |ui| {
-            self.render_stage_mode_and_scale_controls(ui, pal, settings, flags);
-        });
+        let loc = active_locale(ui.ctx());
+        settings_card(
+            ui,
+            pal,
+            l_loc(loc, "形态、大小与位置", "Mode, Size & Position"),
+            None,
+            |ui| {
+                self.render_stage_mode_and_scale_controls(ui, pal, settings, flags);
+            },
+        );
     }
 }

@@ -220,7 +220,7 @@ pub fn predict_trajectory_with_taskbar(
             &mut elapsed,
             taskbar,
         );
-        if (ticks % 2 == 0 || !matches!(ev, FlightStepEvent::InFlight)) && pts.len() < max_points {
+        if (ticks.is_multiple_of(2) || !matches!(ev, FlightStepEvent::InFlight)) && pts.len() < max_points {
             pts.push(pos);
         }
         match ev {
@@ -252,7 +252,7 @@ pub fn predict_trajectory_with_taskbar(
                         &mut elapsed,
                         taskbar,
                     );
-                    if ticks % 2 == 0 || !matches!(bev, FlightStepEvent::InFlight) {
+                    if ticks.is_multiple_of(2) || !matches!(bev, FlightStepEvent::InFlight) {
                         bank_pts.push(pos);
                     }
                     match bev {

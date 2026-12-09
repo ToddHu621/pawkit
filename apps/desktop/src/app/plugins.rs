@@ -105,6 +105,7 @@ pub(crate) fn effective_disabled_plugins(settings: &Settings) -> BTreeSet<String
         ("ai-quota", settings.ai_quota.enabled),
         ("ai-sessions", settings.ai_sessions.enabled),
         ("stock-watch", settings.stock_watch.enabled),
+        ("perf-monitor", settings.perf_monitor_enabled),
         ("messenger", settings.wechat_flash_enabled),
         ("device-hud", device_hud_enabled(settings)),
         ("offwork", settings.offwork_remind_enabled),
@@ -226,6 +227,8 @@ pub(crate) fn builtin_plugin_metas() -> Vec<PluginMeta> {
         crate::assist::stock_watch::plugin_meta(),
         // 17. ai-sessions
         crate::assist::ai_sessions::plugin_meta(),
+        // 18. perf-monitor
+        crate::assist::perf_monitor::plugin_meta(),
     ];
     // 18..=23. 百宝袋独立小工具插件（自由安装/移除，启用后在「小工具」页以 App 图标呈现）
     for tool in crate::assist::toolbox_data::ToolboxTool::ALL {
@@ -294,6 +297,7 @@ pub(crate) fn is_builtin_plugin_id(plugin_id: &str) -> bool {
             | "offwork"
             | "stock-watch"
             | "ai-sessions"
+            | "perf-monitor"
     ) || crate::assist::toolbox_data::ToolboxTool::is_toolbox_plugin_id(plugin_id)
 }
 
@@ -316,6 +320,7 @@ pub(crate) fn plugin_enabled_in_settings(settings: &Settings, plugin_id: &str) -
         "ai-quota" => settings.ai_quota.enabled,
         "ai-sessions" => settings.ai_sessions.enabled,
         "stock-watch" => settings.stock_watch.enabled,
+        "perf-monitor" => settings.perf_monitor_enabled,
         "messenger" => settings.wechat_flash_enabled,
         "device-hud" => device_hud_enabled(settings),
         "offwork" => settings.offwork_remind_enabled,
@@ -357,6 +362,25 @@ pub(crate) fn set_plugin_enabled_in_settings(
                 }
             } else if settings.paw_enabled_tabs.len() > 1 {
                 settings.paw_enabled_tabs.retain(|t| *t != PawTab::Stock);
+            }
+            settings.sanitize();
+        }
+        "perf-monitor" => {
+            settings.perf_monitor_enabled = enabled;
+            if enabled {
+                if !settings.paw_enabled_tabs.contains(&PawTab::Perf) {
+                    if let Some(tb_idx) = settings
+                        .paw_enabled_tabs
+                        .iter()
+                        .position(|t| *t == PawTab::Toolbox)
+                    {
+                        settings.paw_enabled_tabs.insert(tb_idx, PawTab::Perf);
+                    } else {
+                        settings.paw_enabled_tabs.push(PawTab::Perf);
+                    }
+                }
+            } else if settings.paw_enabled_tabs.len() > 1 {
+                settings.paw_enabled_tabs.retain(|t| *t != PawTab::Perf);
             }
             settings.sanitize();
         }
@@ -411,6 +435,7 @@ pub(super) fn builtin_plugin_paw_tab(plugin_id: &str) -> Option<PawTab> {
         "pet-care" => Some(PawTab::Care),
         "device-hud" => Some(PawTab::Wireless),
         "stock-watch" => Some(PawTab::Stock),
+        "perf-monitor" => Some(PawTab::Perf),
         id if crate::assist::toolbox_data::ToolboxTool::is_toolbox_plugin_id(id) => {
             Some(PawTab::Toolbox)
         }
@@ -574,6 +599,26 @@ impl CompanionApp {
                 let vol_installed = crate::assist::toolbox_data::ToolboxTool::Volume
                     .is_installed(&self.settings.disabled_plugins);
                 self.audio_mixer_svc.set_enabled(vol_installed);
+                let shot_installed = crate::assist::toolbox_data::ToolboxTool::Screenshot
+                    .is_installed(&self.settings.disabled_plugins);
+                if !shot_installed {
+                    crate::assist::screenshot::close_all_pins();
+                }
+                let pin_installed = crate::assist::toolbox_data::ToolboxTool::WindowPin
+                    .is_installed(&self.settings.disabled_plugins);
+                if !pin_installed {
+                    self.window_pin_svc.restore_all_managed();
+                }
+                if self.managed_by_shell {
+                    self.screenshot_svc.sync_hotkey_config(
+                        shot_installed,
+                        &self.settings.toolbox.screenshot,
+                    );
+                    self.window_pin_svc.sync_hotkey_config(
+                        pin_installed,
+                        &self.settings.toolbox.window_pin,
+                    );
+                }
                 self.renderer
                     .paw_panel
                     .toolbox_state
@@ -842,15 +887,18 @@ mod tests {
                 "offwork",
                 "stock-watch",
                 "ai-sessions",
+                "perf-monitor",
                 "toolbox-volume",
                 "toolbox-stopwatch",
                 "toolbox-notes",
                 "toolbox-anniversary",
                 "toolbox-salary",
                 "toolbox-muyu",
+                "toolbox-screenshot",
+                "toolbox-window-pin",
             ]
         );
-        assert_eq!(reg.len(), 23);
+        assert_eq!(reg.len(), 26);
         for info in &snap.plugins {
             assert_eq!(info.meta.origin, PluginOrigin::Builtin);
             assert!(is_builtin_plugin_id(&info.meta.id));
@@ -881,6 +929,8 @@ mod tests {
         assert_eq!(builtin_plugin_paw_tab("toolbox-anniversary"), Some(PawTab::Toolbox));
         assert_eq!(builtin_plugin_paw_tab("toolbox-salary"), Some(PawTab::Toolbox));
         assert_eq!(builtin_plugin_paw_tab("toolbox-muyu"), Some(PawTab::Toolbox));
+        assert_eq!(builtin_plugin_paw_tab("toolbox-screenshot"), Some(PawTab::Toolbox));
+        assert_eq!(builtin_plugin_paw_tab("toolbox-window-pin"), Some(PawTab::Toolbox));
         assert_eq!(builtin_plugin_paw_tab("offwork"), None);
         assert_eq!(builtin_plugin_paw_tab("external-demo"), None);
     }
@@ -1041,6 +1091,9 @@ mod tests {
 
     #[test]
     fn search_roots_include_user_config_subdirs_without_duplicates() {
+        let _env_guard = crate::config::TEST_DATA_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let plugin_roots = plugin_search_roots();
         assert_eq!(plugin_roots.first(), Some(&pawkit_core::plugins_dir()));
         let unique_plugins: BTreeSet<&PathBuf> = plugin_roots.iter().collect();

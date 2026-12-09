@@ -153,7 +153,8 @@ pub(crate) fn client_paths(client: MessengerClient) -> Vec<String> {
 
 fn company_name(path: &str) -> String {
     const MAX_COMPANY_NAME_CACHE: usize = 64;
-    static CACHE: Mutex<Option<(HashMap<String, (String, u64)>, u64)>> = Mutex::new(None);
+    type CompanyNameCache = (HashMap<String, (String, u64)>, u64);
+    static CACHE: Mutex<Option<CompanyNameCache>> = Mutex::new(None);
     if let Ok(mut guard) = CACHE.lock() {
         if let Some((map, seq)) = guard.as_mut() {
             if let Some((cached, last_used)) = map.get_mut(path) {
@@ -360,8 +361,7 @@ pub(crate) fn same_client_family_pids(
     let root_of = |p: u32| -> u32 {
         ancestors(p, parents)
             .into_iter()
-            .filter(|a| client_set.contains(a))
-            .last()
+            .rfind(|a| client_set.contains(a))
             .unwrap_or(p)
     };
     let target_root = root_of(pid);

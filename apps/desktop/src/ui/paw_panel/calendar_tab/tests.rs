@@ -93,23 +93,45 @@ mod calendar_layout_tests {
 
     #[test]
     fn remind_chip_mapping_covers_all_five_presets() {
+        use crate::assist::calendar::CalendarReminderChoice as C;
         assert_eq!(
             REMIND_CHIPS,
             [
-                ("不提醒", None),
-                ("准时", Some(0)),
-                ("提前5分", Some(5)),
-                ("提前15分", Some(15)),
-                ("提前30分", Some(30)),
+                ("不提醒", C::Disabled),
+                ("准时", C::OnTime),
+                ("提前5分", C::BeforeMinutes(5)),
+                ("提前15分", C::BeforeMinutes(15)),
+                ("提前30分", C::BeforeMinutes(30)),
             ]
         );
-        assert_eq!(snap_remind_chip(None), None);
-        assert_eq!(snap_remind_chip(Some(0)), Some(0));
-        assert_eq!(snap_remind_chip(Some(5)), Some(5));
-        assert_eq!(snap_remind_chip(Some(15)), Some(15));
-        assert_eq!(snap_remind_chip(Some(30)), Some(30));
-        assert_eq!(snap_remind_chip(Some(10)), Some(15));
-        assert_eq!(snap_remind_chip(Some(45)), Some(30));
+        assert_eq!(snap_new_default_remind_choice(0), C::Disabled);
+        assert_eq!(snap_new_default_remind_choice(5), C::BeforeMinutes(5));
+        assert_eq!(snap_new_default_remind_choice(10), C::BeforeMinutes(15));
+        assert_eq!(snap_new_default_remind_choice(15), C::BeforeMinutes(15));
+        assert_eq!(snap_new_default_remind_choice(30), C::BeforeMinutes(30));
+        assert_eq!(snap_new_default_remind_choice(45), C::BeforeMinutes(30));
+
+        // AI-07 回归验证：打开已有日程编辑器时保留原始提醒分钟数（10 / 60 / 120 / 继承默认），不强行吸附到预设档位
+        let fb_day = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        for mins in [Some(10), Some(60), Some(120), None] {
+            let ev = CalendarEvent {
+                uid: "keep-rem".into(),
+                title: "评审".into(),
+                start_unix: local_day_hms_ts(fb_day, 15, 0),
+                end_unix: Some(local_day_hms_ts(fb_day, 15, 30)),
+                all_day: false,
+                location: String::new(),
+                source: CalendarSource::LocalJson,
+                reminder_mins: mins,
+                remind_at_start: false,
+                meeting_provider: Default::default(),
+                origin_key: None,
+                created_by: Some("Codex / MCP".into()),
+                user_modified: false,
+            };
+            let draft = CalendarComposerDraft::for_event(&ev, fb_day);
+            assert_eq!(draft.remind_choice.into_fields(), (mins, false));
+        }
     }
 
     #[test]
@@ -133,7 +155,11 @@ mod calendar_layout_tests {
             location: String::new(),
             all_day: false,
             reminder_mins: None,
+            remind_at_start: false,
             meeting_provider: Default::default(),
+            origin_key: None,
+            created_by: None,
+            user_modified: false,
         };
         let calendar = CalendarSnapshot {
             events: vec![
@@ -367,7 +393,11 @@ mod calendar_layout_tests {
             location: String::new(),
             all_day: false,
             reminder_mins: None,
+            remind_at_start: false,
             meeting_provider: Default::default(),
+            origin_key: None,
+            created_by: None,
+            user_modified: false,
         };
         let next_ev = CalendarEvent {
             uid: "next".into(),
@@ -378,7 +408,11 @@ mod calendar_layout_tests {
             location: String::new(),
             all_day: false,
             reminder_mins: Some(15),
+            remind_at_start: false,
             meeting_provider: Default::default(),
+            origin_key: None,
+            created_by: None,
+            user_modified: false,
         };
         let cal = CalendarSnapshot {
             events: vec![ended_ev, next_ev],
@@ -390,8 +424,10 @@ mod calendar_layout_tests {
             // Compact and large pages follow the shared width rule, including before the first frame.
             let expected_desired_w = (420.0 * d_s).clamp(360.0, 540.0);
 
-            let mut panel = PawPanelState::default();
-            panel.active_tab = PawTab::Calendar;
+            let mut panel = PawPanelState {
+                active_tab: PawTab::Calendar,
+                ..Default::default()
+            };
             let settings = Settings {
                 stage_scale: scale,
                 calendar_enabled: true,
@@ -465,7 +501,7 @@ mod calendar_layout_tests {
 
             let mut render_frame = |panel: &mut PawPanelState| {
                 let mut out = PawFrameOutput::default();
-                let frame = ctx.run(
+                ctx.run(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(
                             Pos2::ZERO,
@@ -495,8 +531,7 @@ mod calendar_layout_tests {
                                 panel.render_tab_calendar(ui, &body, &mut false, &mut out);
                             });
                     },
-                );
-                frame
+                )
             };
 
             // 1. Month grid + Today agenda (with 「显示已结束」)
@@ -664,9 +699,11 @@ mod calendar_layout_tests {
             crate::ui::theme::set_desktop_skin(&ctx, skin);
             set_active_drawer_scale(&ctx, d_s);
 
-            let mut panel = PawPanelState::default();
-            panel.active_tab = PawTab::Calendar;
-            panel.calendar_selected_day = Some(initial_day);
+            let mut panel = PawPanelState {
+                active_tab: PawTab::Calendar,
+                calendar_selected_day: Some(initial_day),
+                ..Default::default()
+            };
             let mut daily = DailyState::default();
             let weather = WeatherPairSnapshot::default();
             let clip = SafeClipboardService::start(false, || {});
@@ -777,8 +814,10 @@ mod calendar_layout_tests {
             crate::ui::theme::set_desktop_skin(&ctx, skin);
             set_active_drawer_scale(&ctx, d_s);
 
-            let mut panel = PawPanelState::default();
-            panel.active_tab = PawTab::Calendar;
+            let mut panel = PawPanelState {
+                active_tab: PawTab::Calendar,
+                ..Default::default()
+            };
             let mut daily = DailyState::default();
             let weather = WeatherPairSnapshot::default();
             let clip = SafeClipboardService::start(false, || {});
@@ -914,8 +953,10 @@ mod calendar_layout_tests {
             calendar_enabled: true,
             ..Default::default()
         };
-        let mut panel = PawPanelState::default();
-        panel.active_tab = PawTab::Calendar;
+        let mut panel = PawPanelState {
+            active_tab: PawTab::Calendar,
+            ..Default::default()
+        };
         let mut daily = DailyState::default();
         let weather = WeatherPairSnapshot::default();
         let clip = SafeClipboardService::start(false, || {});

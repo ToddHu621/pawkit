@@ -353,7 +353,7 @@ impl PawPanelState {
                 None => {
                     let needs_intraday = snap_ref
                         .and_then(|sn| sn.intraday.get(id))
-                        .map_or(true, |sr| sr.points.is_empty() || sr.error.is_some());
+                        .is_none_or(|sr| sr.points.is_empty() || sr.error.is_some());
                     if needs_intraday {
                         out.commands
                             .push(StageCommand::RequestStockIntraday(id.clone()));

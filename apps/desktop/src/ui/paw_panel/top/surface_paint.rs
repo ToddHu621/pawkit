@@ -24,8 +24,112 @@ use crate::assist::ai_quota::AiProvider;
 use crate::assist::bluetooth::BtDevice;
 use crate::config::CapsuleWidget;
 use crate::ui::island_paint;
-use crate::ui::theme::{linear_premul, linear_scale_alpha, tfont_w};
+use crate::ui::theme::{ensure_contrast_over, linear_premul, linear_scale_alpha, tfont_w};
 use std::f32::consts::{FRAC_PI_2, TAU};
+
+/// 拖动顶部/任务栏胶囊靠近屏幕水平中轴时的无文字磁吸反馈动效：
+/// - 接近态（|dx| <= 24pt）：柔和淡白轮廓描边 + 胶囊外侧中轴引导线；
+/// - 吸附态（|dx| <= 8pt）：平滑转为松绿/青绿描边，沿轮廓双向高光扫掠 + 缓慢呼吸；
+/// - 减弱动态效果模式自动退化为静态绿色居中指示。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_center_snap_feedback(
+    painter: &egui::Painter,
+    rect: Rect,
+    snap: crate::shell::paw_physics::CenterSnapFeedback,
+    skin: &DesktopSkinPalette,
+    alpha: f32,
+    reduce_motion: bool,
+    opens_upward: bool,
+    s: f32,
+) -> bool {
+    if !snap.active || alpha <= 0.02 {
+        return false;
+    }
+    let rad = rect.height().min(rect.width()) * 0.5;
+    let axis_x = rect.center().x + snap.axis_offset_x_pt * s;
+    let axis_dir = if opens_upward { -1.0 } else { 1.0 };
+    let axis_start_y = if opens_upward {
+        rect.top() - 3.0 * s
+    } else {
+        rect.bottom() + 3.0 * s
+    };
+    let axis_end_y = axis_start_y + axis_dir * 9.5 * s;
+
+    if !snap.snapped {
+        let vis = (0.24 + 0.56 * snap.proximity) * alpha;
+        let rim = if skin.is_dark {
+            Color32::from_rgb(245, 248, 252)
+        } else {
+            Color32::from_rgb(255, 255, 255)
+        };
+        painter.rect_stroke(
+            rect,
+            rad,
+            Stroke::new((1.4 * s).max(1.1), linear_scale_alpha(rim, vis)),
+            StrokeKind::Outside,
+        );
+        painter.line_segment(
+            [Pos2::new(axis_x, axis_start_y), Pos2::new(axis_x, axis_end_y)],
+            Stroke::new((1.35 * s).max(1.0), linear_scale_alpha(rim, vis * 0.92)),
+        );
+        painter.circle_filled(
+            Pos2::new(axis_x, axis_start_y),
+            1.6 * s,
+            linear_scale_alpha(rim, vis),
+        );
+        return false;
+    }
+
+    let green = if skin.is_dark {
+        Color32::from_rgb(52, 211, 153)
+    } else {
+        Color32::from_rgb(22, 163, 74)
+    };
+    let breath = if reduce_motion {
+        0.88
+    } else {
+        0.74 + 0.22 * (0.5 + 0.5 * (snap.snapped_elapsed * 2.6).cos())
+    };
+    let stroke_alpha = breath * alpha;
+    painter.rect_stroke(
+        rect,
+        rad,
+        Stroke::new((1.8 * s).max(1.3), linear_scale_alpha(green, stroke_alpha)),
+        StrokeKind::Outside,
+    );
+    painter.line_segment(
+        [Pos2::new(axis_x, axis_start_y), Pos2::new(axis_x, axis_end_y)],
+        Stroke::new((1.6 * s).max(1.2), linear_scale_alpha(green, stroke_alpha)),
+    );
+    painter.circle_filled(
+        Pos2::new(axis_x, axis_start_y),
+        2.0 * s,
+        linear_scale_alpha(green, stroke_alpha),
+    );
+
+    // 吸附瞬间双向高光扫掠（从胶囊中心向左右两端滑出，0.42 秒内完成）
+    if !reduce_motion && snap.snapped_elapsed < 0.42 {
+        let p = (snap.snapped_elapsed / 0.42).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - p).powi(3);
+        let fade = (1.0 - p) * alpha;
+        let half_w = (rect.width() * 0.5 - rad * 0.45).max(4.0 * s);
+        let seg_len = (rect.width() * 0.16).clamp(10.0 * s, 26.0 * s);
+        let cx = rect.center().x;
+        let sweep_col = linear_scale_alpha(Color32::from_rgb(167, 243, 208), fade * 0.92);
+        for sign in [-1.0_f32, 1.0_f32] {
+            let head = cx + sign * (half_w * ease);
+            let tail = cx + sign * (half_w * ease - seg_len).max(0.0);
+            for y in [rect.top(), rect.bottom()] {
+                painter.line_segment(
+                    [Pos2::new(tail, y), Pos2::new(head, y)],
+                    Stroke::new((2.0 * s).max(1.4), sweep_col),
+                );
+            }
+        }
+    }
+
+    !reduce_motion
+}
 
 /// 顶边停靠收起态的三态分层灵动胶囊：
 /// 1. 到达态（0~7s 原地变形横幅）：`[语义图标] [双层标题 + 跑马灯详情] [稍后] [一键主操作胶囊] [×]`
@@ -85,6 +189,8 @@ pub(super) fn paint_top_island_capsule(
         interact_pos,
         life_time,
         pure_capsule_mode,
+        None,
+        0,
         s,
     )
 }
@@ -108,6 +214,10 @@ fn paint_slim_avoid_hairline(
     s: f32,
 ) {
     let slim_vis = ((slim_t - 0.45) / 0.55).clamp(0.0, 1.0) * alpha;
+    let has_pending = !bag.items.is_empty();
+    if settings.paw_avoid_full_hide && slim_t > 0.85 && !has_pending {
+        return;
+    }
     if notch.is_some() {
         // 刘海避让细条：零外翻凹肩、贴顶齐平、底部圆角
         let ppp = surface_painter.ctx().pixels_per_point().max(0.5);
@@ -141,7 +251,6 @@ fn paint_slim_avoid_hairline(
         );
     }
     let cy = rect.center().y;
-    let has_pending = !bag.items.is_empty();
     let is_music = media.is_some_and(|m| {
         m.playing && settings.paw_music_bar_mode != PawMusicBarMode::Hidden
     });
@@ -164,11 +273,30 @@ fn paint_slim_avoid_hairline(
         rect.center()
     };
     let core_r = Rect::from_center_size(core_center, Vec2::new(core_w, (2.8 * s).max(2.2)));
-    painter.rect_filled(
-        core_r,
-        core_r.height() * 0.5,
-        linear_scale_alpha(bar_col, 0.72 * slim_vis),
-    );
+    let music_prog = is_music
+        .then(|| media.and_then(|m| m.progress_fraction()))
+        .flatten();
+    if let Some(prog) = music_prog {
+        // 播放音乐时细指示条化为极简音乐进度线（底轨 + 高亮进度）
+        painter.rect_filled(
+            core_r,
+            core_r.height() * 0.5,
+            linear_scale_alpha(bar_col, 0.24 * slim_vis),
+        );
+        let fill_w = (core_r.width() * prog.clamp(0.04, 1.0)).max(core_r.height());
+        let fill_r = Rect::from_min_size(core_r.min, Vec2::new(fill_w, core_r.height()));
+        painter.rect_filled(
+            fill_r,
+            core_r.height() * 0.5,
+            linear_scale_alpha(bar_col, 0.88 * slim_vis),
+        );
+    } else {
+        painter.rect_filled(
+            core_r,
+            core_r.height() * 0.5,
+            linear_scale_alpha(bar_col, 0.72 * slim_vis),
+        );
+    }
     if has_pending {
         let dot_r = (2.6 * s).max(2.2);
         let dot_x = (core_r.right() + 6.0 * s).min(rect.right() - dot_r - 4.0 * s);
@@ -771,6 +899,7 @@ fn paint_right_utility_cluster(
     bag: &PawBagSummary,
     show_right_notices: bool,
     has_left_widgets: bool,
+    show_input_lamp: bool,
     plugin_cap: Option<(&str, &pawkit_core::CapsuleSummary)>,
     ai_session_strip: Option<&super::ai_widgets::AiSessionCapsuleStrip>,
     toolbox_pills: &[super::super::toolbox_tab::capsule::CapsuleToolboxPill],
@@ -824,6 +953,48 @@ fn paint_right_utility_cluster(
                 );
             }
             right_limit = dots_rect.min.x - 5.0 * s;
+        }
+    }
+    if show_input_lamp {
+        let lamp = super::super::active_input_lamp(painter.ctx());
+        let is_zh = lamp.ime == Some(crate::shell::system_status::ImeMode::Chinese);
+        let pill_w = if lamp.caps_lock { 34.0 * s } else { 21.0 * s };
+        let pill_h = (rect.height() - 10.5 * s).clamp(18.0 * s, 20.5 * s);
+        if right_limit - pill_w >= content_start + 14.0 * s {
+            let pill_r = Rect::from_min_size(
+                Pos2::new(right_limit - pill_w, cy - pill_h * 0.5),
+                Vec2::new(pill_w, pill_h),
+            );
+            let (bg_base, fg_base) = if lamp.caps_lock {
+                (skin.caramel_soft, skin.caramel)
+            } else if is_zh {
+                (skin.sapphire_soft, skin.sapphire)
+            } else {
+                (skin.neutral_chip, skin.text_secondary)
+            };
+            painter.rect_filled(
+                pill_r,
+                pill_h * 0.5,
+                linear_scale_alpha(bg_base, detail_alpha),
+            );
+            let label = match (is_zh, lamp.caps_lock) {
+                (true, true) => "中 A",
+                (false, true) => "英 A",
+                (true, false) => "中",
+                (false, false) => "英",
+            };
+            let g = painter.layout_no_wrap(
+                label.to_owned(),
+                tfont_w(Surface::Capsule, TypeRole::Caption, Weight::Semibold, s),
+                linear_scale_alpha(fg_base, detail_alpha),
+            );
+            paint_crisp_galley(
+                painter,
+                pill_r.center() - g.mesh_bounds.center().to_vec2(),
+                g,
+                linear_scale_alpha(fg_base, detail_alpha),
+            );
+            right_limit = pill_r.min.x - 5.5 * s;
         }
     }
     if show_right_notices {
@@ -1143,11 +1314,12 @@ fn paint_modular_widget_ai_quota(
                 ),
             );
         }
+        let has_extra = !ring.extra_rings.is_empty();
         island_paint::paint_progress_ring(
             painter,
             ring_c,
             10.2 * s,
-            1.65 * s,
+            if has_extra { 1.35 * s } else { 1.65 * s },
             -FRAC_PI_2,
             TAU,
             draw_frac,
@@ -1156,7 +1328,34 @@ fn paint_modular_widget_ai_quota(
             linear_scale_alpha(ring.arc_col, detail_alpha),
             0.0,
         );
-        let logo_sz = 12.2 * s;
+        for (ei, &efrac) in ring.extra_rings.iter().take(2).enumerate() {
+            let inner_r = if ei == 0 { 7.8 * s } else { 5.6 * s };
+            let inner_col = if ei == 0 {
+                linear_scale_alpha(ring.arc_col.gamma_multiply(0.82), detail_alpha)
+            } else {
+                linear_scale_alpha(skin.sapphire, detail_alpha)
+            };
+            island_paint::paint_progress_ring(
+                painter,
+                ring_c,
+                inner_r,
+                1.15 * s,
+                -FRAC_PI_2,
+                TAU,
+                efrac,
+                linear_scale_alpha(track_col, detail_alpha * 0.75),
+                inner_col,
+                inner_col,
+                0.0,
+            );
+        }
+        let logo_sz = if ring.extra_rings.len() >= 2 {
+            7.6 * s
+        } else if has_extra {
+            9.2 * s
+        } else {
+            12.2 * s
+        };
         if !super::super::ai_quota_tab::paint_pixel_snapped_logo_tinted(
             painter,
             painter.ctx(),
@@ -1635,6 +1834,15 @@ fn paint_modular_widgets_row(
         name_w.max(pct_w) + 8.0 * s
     });
 
+    let perf_metrics = super::super::perf_tab::active_capsule_perf_metrics(settings);
+    let perf_snap =
+        (!perf_metrics.is_empty()).then(|| super::super::active_perf_snapshot(painter.ctx()));
+    let perf_slot_w = perf_snap.as_ref().map(|snap| {
+        painter.ctx().fonts(|fonts| {
+            super::super::perf_tab::measure_capsule_perf_width(fonts, perf_metrics, snap, s)
+        })
+    });
+
     let measure_fixed = |w: CapsuleWidget| -> f32 {
         match w {
             CapsuleWidget::Battery => {
@@ -1700,6 +1908,7 @@ fn paint_modular_widgets_row(
                 19.0 * s + g.size().x + 9.0 * s
             }
             CapsuleWidget::Stock => stock_stacked_w.unwrap_or(0.0),
+            CapsuleWidget::Perf => perf_slot_w.unwrap_or(0.0),
             CapsuleWidget::Music => 0.0,
         }
     };
@@ -1917,6 +2126,24 @@ fn paint_modular_widgets_row(
                     );
                 }
             }
+            CapsuleWidget::Perf => {
+                if let Some(snap) = perf_snap.as_ref() {
+                    super::super::perf_tab::paint_capsule_perf_widget(
+                        painter,
+                        rect,
+                        x,
+                        cy,
+                        slot_w,
+                        perf_metrics,
+                        snap,
+                        skin,
+                        interact_pos,
+                        detail_alpha,
+                        s,
+                        zones,
+                    );
+                }
+            }
         }
 
         x += slot_w;
@@ -1950,6 +2177,8 @@ pub(super) fn paint_top_island_capsule_with_surface(
     interact_pos: Option<Pos2>,
     life_time: f32,
     pure_capsule_mode: bool,
+    ai_notice: Option<&super::super::ai_notices::AiNoticeCard>,
+    ai_notice_count: usize,
     s: f32,
 ) -> TopCapsuleZones {
     let live_notice = if pure_capsule_mode { None } else { live_notice };
@@ -1967,7 +2196,7 @@ pub(super) fn paint_top_island_capsule_with_surface(
     }
     let rad = rect.height() * 0.5;
 
-    if slim_t > 0.45 && inline_notice.is_none() {
+    if slim_t > 0.45 && inline_notice.is_none() && ai_notice.is_none() {
         paint_slim_avoid_hairline(
             painter,
             surface_painter,
@@ -1984,6 +2213,9 @@ pub(super) fn paint_top_island_capsule_with_surface(
             life_time,
             s,
         );
+        if ai_notice_count > 0 && rect.width() >= 44.0 * s {
+            painter.circle_filled(Pos2::new(rect.right() - 19.0 * s, rect.center().y), 2.1 * s, skin.sapphire);
+        }
         return zones;
     }
 
@@ -2045,6 +2277,66 @@ pub(super) fn paint_top_island_capsule_with_surface(
             s,
             &mut zones,
         );
+        return zones;
+    }
+
+    if let Some(card) = ai_notice {
+        let right_edge = rect.right() - 8.0 * s;
+        let right_after_dismiss = paint_ai_notice_dismiss(
+            painter,
+            rect,
+            right_edge,
+            skin,
+            interact_pos,
+            alpha,
+            s,
+            &mut zones,
+        );
+        let right = if ai_notice_count > 0 {
+            paint_ai_notice_count(
+                painter,
+                rect,
+                right_after_dismiss,
+                skin,
+                ai_notice_count,
+                s,
+                &mut zones,
+            )
+        } else {
+            right_after_dismiss
+        };
+        let text = Rect::from_min_max(
+            Pos2::new(rect.left() + 12.0 * s, rect.top()),
+            Pos2::new(right, rect.bottom()),
+        );
+        if text.width() > 12.0 {
+            let font = tfont_w(Surface::Capsule, TypeRole::Callout, Weight::Medium, s);
+            let mut job = egui::text::LayoutJob::simple(
+                card.summary(),
+                font,
+                linear_scale_alpha(skin.text_primary, alpha),
+                text.width(),
+            );
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            let galley = painter.layout_job(job);
+            painter.galley(
+                Pos2::new(text.left(), text.center().y - galley.size().y / 2.0),
+                galley,
+                linear_scale_alpha(skin.text_primary, alpha),
+            );
+            let summary_right = if ai_notice_count > 0 {
+                right
+            } else {
+                zones
+                    .ai_notice_dismiss
+                    .map_or(right, |dismiss_r| dismiss_r.min.x)
+            };
+            zones.ai_notice_summary = Some(Rect::from_min_max(
+                rect.min,
+                Pos2::new(summary_right.max(rect.min.x), rect.bottom()),
+            ));
+        }
         return zones;
     }
 
@@ -2114,11 +2406,17 @@ pub(super) fn paint_top_island_capsule_with_surface(
         now,
         pure_capsule_mode,
     );
+    let perf_metrics = if pure_capsule_mode {
+        &[]
+    } else {
+        super::super::perf_tab::active_capsule_perf_metrics(settings)
+    };
     let has_extra_widgets = sys_bat.is_some()
         || weather_city.is_some()
         || !ai_rings.is_empty()
         || !wireless_devs.is_empty()
         || stock_pill.is_some()
+        || !perf_metrics.is_empty()
         || plugin_cap.is_some()
         || ai_session_strip.is_some()
         || !toolbox_pills.is_empty();
@@ -2126,6 +2424,9 @@ pub(super) fn paint_top_island_capsule_with_surface(
     let edge_inset = CAPSULE_EDGE_INSET * s;
     let leading_left = rect.left() + edge_inset;
     let mut right_limit = rect.right() - edge_inset;
+    if ai_notice_count > 0 {
+        right_limit = paint_ai_notice_count(painter, rect, right_limit, skin, ai_notice_count, s, &mut zones);
+    }
 
     // 百宝袋猫爪球始终常驻胶囊最左侧，即使正在播放音乐并同时展示多个模块化组件也绝不丢失
     let show_leading_orb = true;
@@ -2176,7 +2477,8 @@ pub(super) fn paint_top_island_capsule_with_surface(
             || weather_city.is_some()
             || !ai_rings.is_empty()
             || !wireless_devs.is_empty()
-            || stock_pill.is_some();
+            || stock_pill.is_some()
+            || !perf_metrics.is_empty();
         right_limit = paint_right_utility_cluster(
             painter,
             rect,
@@ -2187,6 +2489,7 @@ pub(super) fn paint_top_island_capsule_with_surface(
             bag,
             show_right_notices,
             has_left_widgets,
+            !pure_capsule_mode && settings.capsule_show_input_lamp,
             plugin_cap,
             ai_session_strip,
             &toolbox_pills,
@@ -2213,6 +2516,7 @@ pub(super) fn paint_top_island_capsule_with_surface(
                 CapsuleWidget::Music => playing_media.is_some(),
                 CapsuleWidget::Focus => focusing,
                 CapsuleWidget::Stock => stock_pill.is_some(),
+                CapsuleWidget::Perf => !perf_metrics.is_empty(),
             })
             .collect()
     };
@@ -2264,4 +2568,110 @@ pub(super) fn paint_top_island_capsule_with_surface(
     );
 
     zones
+}
+
+pub(super) fn ai_notice_count_width(s: f32) -> f32 {
+    35.0 * s
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_ai_notice_dismiss(
+    painter: &egui::Painter,
+    capsule: Rect,
+    right: f32,
+    skin: &DesktopSkinPalette,
+    interact_pos: Option<Pos2>,
+    alpha: f32,
+    s: f32,
+    zones: &mut TopCapsuleZones,
+) -> f32 {
+    if right - capsule.left() < 36.0 * s {
+        return right;
+    }
+    let close_sz = 20.0 * s;
+    let close_r = Rect::from_center_size(
+        Pos2::new(right - close_sz * 0.5, capsule.center().y),
+        Vec2::splat(close_sz),
+    );
+    let hit_r = close_r.expand(3.0 * s).intersect(capsule);
+    let close_hov = interact_pos.is_some_and(|p| hit_r.contains(p));
+    let bg = if close_hov {
+        if skin.is_dark {
+            skin.hover_fill
+        } else {
+            skin.coral_soft
+        }
+    } else {
+        skin.neutral_chip
+    };
+    painter.circle_filled(
+        close_r.center(),
+        close_sz * 0.5,
+        linear_scale_alpha(bg, alpha),
+    );
+    painter.circle_stroke(
+        close_r.center(),
+        close_sz * 0.5,
+        Stroke::new(
+            0.85 * s,
+            linear_scale_alpha(
+                if close_hov {
+                    skin.workbench_accent(skin.coral)
+                } else {
+                    skin.hairline
+                },
+                alpha,
+            ),
+        ),
+    );
+    let x_base = if close_hov {
+        skin.workbench_accent(skin.coral)
+    } else {
+        ensure_contrast_over(skin.text_primary, bg, 4.5)
+    };
+    let x_col = linear_scale_alpha(x_base, alpha);
+    let d = 3.1 * s;
+    let x_st = Stroke::new(1.45 * s, x_col);
+    painter.line_segment(
+        [close_r.center() - Vec2::splat(d), close_r.center() + Vec2::splat(d)],
+        x_st,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(close_r.center().x - d, close_r.center().y + d),
+            Pos2::new(close_r.center().x + d, close_r.center().y - d),
+        ],
+        x_st,
+    );
+    zones.ai_notice_dismiss = Some(hit_r);
+    close_r.min.x - 6.0 * s
+}
+
+fn paint_ai_notice_count(
+    painter: &egui::Painter,
+    capsule: Rect,
+    right: f32,
+    skin: &DesktopSkinPalette,
+    count: usize,
+    s: f32,
+    zones: &mut TopCapsuleZones,
+) -> f32 {
+    if right - capsule.left() < 50.0 * s {
+        return right;
+    }
+    let rect = Rect::from_center_size(
+        Pos2::new(right - 14.0 * s, capsule.center().y),
+        Vec2::new(28.0 * s, 21.0 * s),
+    );
+    painter.rect_filled(rect, 9.0 * s, skin.sapphire_soft);
+    let label = if count > 99 { "99+".into() } else { count.to_string() };
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        tfont_w(Surface::Capsule, TypeRole::Caption, Weight::Semibold, s),
+        skin.text_primary,
+    );
+    zones.ai_notice_count = Some(rect.expand(2.0 * s).intersect(capsule));
+    right - ai_notice_count_width(s)
 }

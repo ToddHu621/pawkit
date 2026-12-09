@@ -68,6 +68,7 @@ impl CompanionApp {
                 thread_id: thread_id.clone(),
             }),
             NotifyAction::OpenAiQuota => Some(BubbleAction::OpenAiQuota),
+            NotifyAction::ContextAction(action) => Some(BubbleAction::ContextAction(action.clone())),
         }
     }
 
@@ -112,23 +113,27 @@ impl CompanionApp {
                 thread_id,
             },
             Some(BubbleAction::OpenAiQuota) => NotifyAction::OpenAiQuota,
+            Some(BubbleAction::ContextAction(action)) => NotifyAction::ContextAction(action),
         }
     }
 
     pub(super) fn sync_bubble_from_queue(&mut self) {
         if let Some(active) = self.notify_queue.active() {
             let item = &active.item;
-            self.projected_queue_key = Some(item.dedup_key.clone());
+            let dedup_key = item.dedup_key.clone();
+            let category = item.category;
+            let dispatched_at = active.dispatched_at;
+            self.projected_queue_key = Some(dedup_key.clone());
             self.renderer.bubble_can_snooze =
                 item.can_snooze && item.category != NotifyCategory::MailOtp;
             if matches!(
-                item.category,
+                category,
                 NotifyCategory::Hydration
                     | NotifyCategory::Sedentary
                     | NotifyCategory::Care
                     | NotifyCategory::Todo
             ) {
-                let _ = mark_reminder_presented(&mut self.daily, &item.dedup_key);
+                let _ = mark_reminder_presented(&mut self.daily, &dedup_key);
             }
             self.bubble = Some(SpeechBubble {
                 title: item.title.clone(),
@@ -138,6 +143,28 @@ impl CompanionApp {
                 remaining_secs: active.remaining_secs,
                 is_messenger_alert: item.is_messenger_alert,
             });
+            let locked = crate::shell::env_sense::screen_locked()
+                || crate::shell::env_sense::display_powered_off();
+            let fullscreen_hidden = if self.desktop_paw_attached() {
+                self.main_fullscreen_hidden
+            } else {
+                self.top_paw_stage.is_fullscreen_hidden()
+            };
+            let (pet, bag) = self.reminder_surfaces(locked);
+            let surface_active = category.reminder_group().is_none_or(|group| {
+                let (pet_target, bag_target) = self.settings.reminder_targets(group, pet, bag);
+                pet_target || bag_target
+            });
+            let _ = self.island_sound.observe_active(
+                &dedup_key,
+                dispatched_at,
+                category,
+                &self.settings.island_sound,
+                surface_active,
+                locked,
+                fullscreen_hidden,
+                std::time::Instant::now(),
+            );
         } else if self.projected_queue_key.take().is_some() {
             self.renderer.bubble_can_snooze = false;
             self.bubble = None;
@@ -459,6 +486,12 @@ impl CompanionApp {
                     valid_secs,
                 ) {
                     return;
+                }
+                if self
+                    .daily
+                    .record_fired_todo_slot(&todo_id, &now.date_naive().to_string(), &remind_time)
+                {
+                    self.daily.save();
                 }
                 if self.pet_reminder_enabled(crate::config::ReminderGroup::Calendar) {
                     self.nudge_sit_up_alert(60);

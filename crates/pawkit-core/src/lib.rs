@@ -14,9 +14,12 @@ pub mod media;
 pub mod net;
 pub mod pet_types;
 pub mod plugin;
+pub mod probe_guard;
 pub mod runtime;
 pub mod theme_pack;
 pub mod widget;
+
+pub use serde_json;
 
 pub use media::{MediaPlaybackState, MediaSnapshot, MediaThumbnail, MediaTransport};
 pub use pet_types::{
@@ -28,5 +31,6 @@ pub use plugin::{
     PluginOrigin, PluginPanelSnapshot, PluginRegistry, PluginRegistrySnapshot, PluginRunState,
     PluginTickOutput,
 };
+pub use fs_util::sounds_dir;
 pub use theme_pack::{parse_hex_rgba, plugins_dir, themes_dir, PawThemePack, ThemeMode};
 pub use widget::{CapsuleSummary, WidgetNode, WidgetTone, WidgetTree};

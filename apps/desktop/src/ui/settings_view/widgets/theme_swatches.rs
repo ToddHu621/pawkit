@@ -10,7 +10,7 @@ use crate::ui::theme::{
 };
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
-/// 四角平滑圆角遮罩：用外部底色覆盖矩形四角外沿，使内部矢量山脉/网格/贴边桌宠与圆角边框无缝贴合。
+/// 四角平滑圆角遮罩：用外部底色覆盖矩形四角外沿，并附 1 物理像素内侧透明 AA 羽化裙边，消除无 MSAA 圆角锯齿。
 pub(super) fn paint_rounded_corner_mask(
     painter: &egui::Painter,
     rect: Rect,
@@ -24,7 +24,10 @@ pub(super) fn paint_rounded_corner_mask(
     if r <= 0.5 {
         return;
     }
-    const SEGS: usize = 8;
+    const SEGS: usize = 16;
+    let px = 1.0 / painter.ctx().pixels_per_point().max(0.5);
+    let aa = (0.95 * px).min(r * 0.35);
+    let r_inner = (r - aa).max(0.2);
     let mut mesh = egui::Mesh::default();
     let pad = 0.75_f32;
     let corners = [
@@ -62,10 +65,18 @@ pub(super) fn paint_rounded_corner_mask(
         mesh.colored_vertex(corner, outer_bg);
         for i in 0..=SEGS {
             let a = a0 + (a1 - a0) * (i as f32 / SEGS as f32);
-            mesh.colored_vertex(arc_center + Vec2::new(a.cos(), a.sin()) * r, outer_bg);
+            let dir = Vec2::new(a.cos(), a.sin());
+            mesh.colored_vertex(arc_center + dir * r, outer_bg);
+            mesh.colored_vertex(arc_center + dir * r_inner, Color32::TRANSPARENT);
         }
         for i in 0..SEGS as u32 {
-            mesh.add_triangle(base, base + 1 + i, base + 2 + i);
+            let o0 = base + 1 + i * 2;
+            let f0 = o0 + 1;
+            let o1 = o0 + 2;
+            let f1 = o0 + 3;
+            mesh.add_triangle(base, o0, o1);
+            mesh.add_triangle(o0, f0, f1);
+            mesh.add_triangle(o0, f1, o1);
         }
     }
     painter.add(egui::Shape::mesh(mesh));

@@ -11,12 +11,19 @@ pawkit-core = { path = "../../crates/pawkit-core" }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
     "Devices_Bluetooth_GenericAttributeProfile",
     "Devices_Enumeration",
     "Foundation",
     "Foundation_Collections",
     "Storage_Streams",
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_Devices_Properties",
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Threading",
 ] }

@@ -380,6 +380,19 @@ pub fn wcag_contrast(fg: Color32, bg: Color32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// 返回两色之间的 WCAG 2.0 相对亮度对比度（`1.0..=21.0`）。
+pub fn wcag_contrast_ratio(a: Color32, b: Color32) -> f32 {
+    wcag_contrast(a, b)
+}
+
+/// 在目标底色上校对前景可读性并返回 `(校正后颜色, 原始对比度, 是否进行了自动校正)`。
+pub fn audit_color_contrast(fg: Color32, bg: Color32, min_ratio: f32) -> (Color32, f32, bool) {
+    let raw_ratio = wcag_contrast(Color32::from_rgb(fg.r(), fg.g(), fg.b()), bg);
+    let fixed = ensure_contrast_over(fg, bg, min_ratio);
+    let adjusted = fixed.r() != fg.r() || fixed.g() != fg.g() || fixed.b() != fg.b();
+    (fixed, raw_ratio, adjusted)
+}
+
 /// 若前景色在目标底面上不足 `min_ratio`，沿暗色或亮色方向柔和微调直到达标（首方向无法达标时自动切换另一极确保可读性）。
 pub fn ensure_contrast_over(fg: Color32, bg: Color32, min_ratio: f32) -> Color32 {
     let opaque_fg = Color32::from_rgb(fg.r(), fg.g(), fg.b());

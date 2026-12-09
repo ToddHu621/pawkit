@@ -377,17 +377,17 @@ impl TouchRenderer {
     }
 
     /// 推进顺毛与眼神/歪头跟随的连续阻尼动力学（供每帧状态签名比对与零拷贝脏帧跳过）。
-    pub fn step_dynamics(
-        &mut self,
-        active: bool,
-        head: bool,
-        energy: f64,
-        local_hand: [f64; 2],
-        gaze_target: Option<[f64; 2]>,
-        face_x_hint: f64,
-        dt: f64,
-        sleeping: bool,
-    ) {
+    pub fn step_dynamics(&mut self, input: TouchDynamicsInput) {
+        let TouchDynamicsInput {
+            active,
+            head,
+            energy,
+            local_hand,
+            gaze_target,
+            face_x_hint,
+            dt,
+            sleeping,
+        } = input;
         let dt = dt.max(0.0);
         let target = if active { 1.0 } else { 0.0 };
         let tau = if active { 0.45 } else { 0.38 };
@@ -617,16 +617,28 @@ impl TouchRenderer {
     ) -> &'a [u8; FRAME_BYTES] {
         let _ = time;
         let face_x = frame.landmark.face[0] as f64;
-        self.step_dynamics(
+        self.step_dynamics(TouchDynamicsInput {
             active,
             head,
             energy,
             local_hand,
-            None,
-            face_x,
+            gaze_target: None,
+            face_x_hint: face_x,
             dt,
             sleeping,
-        );
+        });
         self.render_deformed(frame, sleeping)
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TouchDynamicsInput {
+    pub active: bool,
+    pub head: bool,
+    pub energy: f64,
+    pub local_hand: [f64; 2],
+    pub gaze_target: Option<[f64; 2]>,
+    pub face_x_hint: f64,
+    pub dt: f64,
+    pub sleeping: bool,
 }

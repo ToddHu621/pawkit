@@ -278,6 +278,9 @@ pub fn page_domain_colors(tab: PawTab, skin: &DesktopSkinPalette) -> PageDomainC
             PawTab::Stock => {
                 build_custom_domain_colors(skin.coral, skin.caramel, skin.sage, skin)
             }
+            PawTab::Perf => {
+                build_custom_domain_colors(skin.sapphire, skin.sage, skin.coral, skin)
+            }
             PawTab::Toolbox => {
                 build_custom_domain_colors(skin.sapphire, skin.sage, skin.caramel, skin)
             }
@@ -481,6 +484,19 @@ pub fn page_domain_colors(tab: PawTab, skin: &DesktopSkinPalette) -> PageDomainC
                 dark_pill_hover: rgb(92, 38, 40),
                 dark_pill_fg: Color32::WHITE,
                 dark_ring_track: rgb(52, 22, 24),
+            },
+            skin,
+        ),
+        PawTab::Perf => build_domain_colors(
+            RawDomainSpec {
+                accent: rgb(14, 165, 233),       // #0EA5E9 澄澈性能蓝
+                bright: rgb(56, 189, 248),       // #38BDF8
+                end: rgb(2, 132, 199),           // #0284C7
+                warn: rgb(249, 115, 22),         // #F97316
+                dark_pill_bg: rgb(16, 62, 86),
+                dark_pill_hover: rgb(22, 84, 116),
+                dark_pill_fg: Color32::WHITE,
+                dark_ring_track: rgb(14, 42, 60),
             },
             skin,
         ),

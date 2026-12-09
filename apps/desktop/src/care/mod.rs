@@ -8,8 +8,9 @@ pub use notify_queue::{
     NotifyAction, NotifyCategory, NotifyItem, NotifyPriority, NotifyQueue,
 };
 pub use pawkit_plugin_weather::{
-    plugin_meta, wmo_desc, CitySearch, CityWeather, DualWeatherService, GeoPosition, SunTimes,
-    WeatherAvailability, WeatherDay, WeatherPairSnapshot,
+    plugin_meta, wmo_desc, CitySearch, CityWeather, DualWeatherService, GeoPosition,
+    HourlyForecastPoint, SunTimes, WeatherAvailability, WeatherDay, WeatherPairSnapshot,
+    WeatherSource,
 };
 pub use reminders::CalendarEventPhase;
 
@@ -622,6 +623,9 @@ impl HealthAndCareRuntime {
             if cur_min < target_min || focusing || in_lunch {
                 continue;
             }
+            if !todo.nag_until_done && daily.has_fired_todo_slot(&todo.id, &today_str, &rt) {
+                continue;
+            }
             let rem_id = reminders::todo_reminder_id(&todo.id);
             let suppressed = daily.reminders.iter().any(|r| {
                 r.id == rem_id
@@ -787,8 +791,10 @@ mod tests {
             reminders: vec![reminder.clone()],
             ..Default::default()
         };
-        let mut health = HealthAndCareRuntime::default();
-        health.sedentary_secs = 1500.0;
+        let mut health = HealthAndCareRuntime {
+            sedentary_secs: 1500.0,
+            ..Default::default()
+        };
 
         assert!(health
             .record_stand_with(&mut daily, now, |_| Ok(()))
@@ -1211,5 +1217,49 @@ mod tests {
             &next_trigs[0],
             CompanionTrigger::TodoDue { todo_id, is_renudge: false, .. } if todo_id == &muted_id
         ));
+    }
+
+    #[test]
+    fn fired_todo_slot_prevents_duplicate_reminder_after_restart_and_past_due_archives_without_firing() {
+        use crate::config::TodoItem;
+
+        let settings = Settings {
+            quiet_lunch_enabled: false,
+            ..Default::default()
+        };
+        let weather = WeatherPairSnapshot::default();
+
+        let mut dated_today = TodoItem::new_scheduled("今天 10:00 开会".into(), 0, Some("10:00".into()), false);
+        dated_today.due_date = Some("2026-12-07".into());
+        let today_id = dated_today.id.clone();
+
+        let mut dated_yesterday = TodoItem::new_scheduled("昨天未做事项".into(), 0, Some("10:00".into()), false);
+        dated_yesterday.due_date = Some("2026-12-06".into());
+
+        let mut daily = DailyState {
+            today: "2026-12-07".into(),
+            todos: vec![dated_today, dated_yesterday],
+            ..Default::default()
+        };
+
+        // 1. First runtime fires today's 10:00 todo at 10:02; yesterday's past-due todo does NOT fire stale alarm
+        let mut rt1 = HealthAndCareRuntime::default();
+        let t_1002 = Local.with_ymd_and_hms(2026, 12, 7, 10, 2, 0).unwrap();
+        let trigs = rt1.tick(1.0, t_1002, false, &settings, &mut daily, &weather);
+        assert_eq!(trigs.len(), 1);
+        assert!(matches!(&trigs[0], CompanionTrigger::TodoDue { todo_id, .. } if todo_id == &today_id));
+
+        // Simulate persisting the fired slot (as triggers_and_bubbles.rs does on firing)
+        assert!(daily.record_fired_todo_slot(&today_id, "2026-12-07", "10:00"));
+
+        // 2. Simulate app restart / wake from sleep at 10:08 with fresh runtime & cleared ephemeral reminders
+        daily.reminders.clear();
+        let mut rt2 = HealthAndCareRuntime::default();
+        let t_1008 = Local.with_ymd_and_hms(2026, 12, 7, 10, 8, 0).unwrap();
+        let after_restart = rt2.tick(1.0, t_1008, false, &settings, &mut daily, &weather);
+        assert!(
+            after_restart.is_empty(),
+            "persisted fired_todo_slot must prevent duplicate chime after restart/sleep"
+        );
     }
 }

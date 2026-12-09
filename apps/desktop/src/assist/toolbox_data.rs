@@ -55,6 +55,8 @@ pub enum ToolboxTool {
     Anniversary,
     Salary,
     Muyu,
+    Screenshot,
+    WindowPin,
 }
 
 /// 单款内置小工具的静态元数据规格表（统一收口插件 ID、短名、全名、描述、胶囊/设置能力与搜索关键词）。
@@ -70,7 +72,7 @@ pub(crate) struct ToolMetaSpec {
     pub keywords: &'static [&'static str],
 }
 
-pub(crate) const TOOL_SPECS: [ToolMetaSpec; 6] = [
+pub(crate) const TOOL_SPECS: [ToolMetaSpec; 8] = [
     ToolMetaSpec {
         tool: ToolboxTool::Volume,
         plugin_id: "toolbox-volume",
@@ -160,16 +162,68 @@ pub(crate) const TOOL_SPECS: [ToolMetaSpec; 6] = [
             "小工具",
         ],
     },
+    ToolMetaSpec {
+        tool: ToolboxTool::Screenshot,
+        plugin_id: "toolbox-screenshot",
+        label: "截图",
+        full_name: "区域截图与贴图",
+        description: "多屏零延迟区域截图、桌面置顶贴图、屏幕取色、7 类标注、离线 OCR、原位翻译与滚动长截图",
+        category: PluginCategory::Efficiency,
+        has_capsule: false,
+        has_settings: true,
+        keywords: &[
+            "screenshot",
+            "capture",
+            "snip",
+            "pin",
+            "ocr",
+            "translate",
+            "color",
+            "截图",
+            "贴图",
+            "取色",
+            "长截图",
+            "识字",
+            "翻译",
+            "小工具",
+        ],
+    },
+    ToolMetaSpec {
+        tool: ToolboxTool::WindowPin,
+        plugin_id: "toolbox-window-pin",
+        label: "窗口图钉",
+        full_name: "窗口图钉与透明",
+        description: "一键置顶任意外部窗口、实时调节透明度与鼠标穿透，支持全局快捷键与退出自动还原",
+        category: PluginCategory::Efficiency,
+        has_capsule: true,
+        has_settings: true,
+        keywords: &[
+            "pin",
+            "topmost",
+            "always-on-top",
+            "opacity",
+            "alpha",
+            "window",
+            "图钉",
+            "置顶",
+            "窗口",
+            "透明",
+            "穿透",
+            "小工具",
+        ],
+    },
 ];
 
 impl ToolboxTool {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Volume,
         Self::Stopwatch,
         Self::Notes,
         Self::Anniversary,
         Self::Salary,
         Self::Muyu,
+        Self::Screenshot,
+        Self::WindowPin,
     ];
 
     fn spec(self) -> &'static ToolMetaSpec {

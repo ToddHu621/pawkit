@@ -6,6 +6,7 @@ use super::super::widgets::{
 };
 use super::super::{SettingsBookUi, SettingsSyncFlags};
 use crate::config::{PawTab, Settings};
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::paw_panel::paint_tab_vector_icon;
 use crate::ui::stage_view::StageCommand;
 use crate::ui::theme::{
@@ -13,6 +14,14 @@ use crate::ui::theme::{
     themed_chip_button, SettingsPalette, TypeRole, Weight,
 };
 use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+
+fn paw_tab_label(loc: AppLocale, tab: PawTab) -> &'static str {
+    if loc.is_english() {
+        tab.label_for(loc)
+    } else {
+        tab.label()
+    }
+}
 
 impl SettingsBookUi {
     pub(in crate::ui::settings_view) fn body_paw_pages(
@@ -43,10 +52,12 @@ impl SettingsBookUi {
                 PawTab::Care => (pal.caramel, pal.caramel_soft),
                 PawTab::Wireless => (pal.sapphire, pal.sapphire_soft),
                 PawTab::Stock => (pal.coral, pal.coral_soft),
+                PawTab::Perf => (pal.sapphire, pal.sapphire_soft),
                 PawTab::Toolbox => (pal.sage, pal.sage_soft),
             }
         };
 
+        let loc = active_locale(ui.ctx());
         let mut visible = settings.effective_paw_enabled_tabs();
         let mut destination = None;
         let mut reordered = None;
@@ -59,24 +70,41 @@ impl SettingsBookUi {
             // 顶部说明 + 快捷预设 + 「打开时先看」紧凑整合栏
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new("选择要显示的工具（隐藏后提醒与同步仍继续运行）")
-                        .font(sfont(TypeRole::Footnote))
-                        .color(pal.muted),
+                    egui::RichText::new(l_loc(
+                        loc,
+                        "选择要显示的工具（隐藏后提醒与同步仍继续运行）",
+                        "Choose visible tools (reminders & sync keep running when hidden)",
+                    ))
+                    .font(sfont(TypeRole::Footnote))
+                    .color(pal.muted),
                 )
                 .wrap(),
             );
 
             let render_presets = |ui: &mut egui::Ui, vis: &mut Vec<PawTab>| {
-                if themed_chip_button(ui, "常用工具", vis.as_slice() == PawTab::CORE_PRESET, pal)
-                    .clicked()
+                if themed_chip_button(
+                    ui,
+                    l_loc(loc, "常用工具", "Core Tools"),
+                    vis.as_slice() == PawTab::CORE_PRESET,
+                    pal,
+                )
+                .clicked()
                 {
                     *vis = PawTab::CORE_PRESET.to_vec();
                 }
-                if themed_chip_button(ui, "全部工具", vis.len() == PawTab::ALL.len(), pal).clicked()
+                if themed_chip_button(
+                    ui,
+                    l_loc(loc, "全部工具", "All Tools"),
+                    vis.len() == PawTab::ALL.len(),
+                    pal,
+                )
+                .clicked()
                 {
                     *vis = PawTab::ALL.to_vec();
                 }
-                if themed_chip_button(ui, "恢复默认", false, pal).clicked() {
+                if themed_chip_button(ui, l_loc(loc, "恢复默认", "Reset Order"), false, pal)
+                    .clicked()
+                {
                     *vis = PawTab::ALL
                         .into_iter()
                         .filter(|tab| vis.contains(tab))
@@ -86,7 +114,11 @@ impl SettingsBookUi {
 
             let render_default_picker =
                 |ui: &mut egui::Ui, settings: &mut Settings, vis: &[PawTab], flags: &mut SettingsSyncFlags| {
-                    let defaults: Vec<_> = vis.iter().copied().map(|tab| (tab, tab.label())).collect();
+                    let defaults: Vec<_> = vis
+                        .iter()
+                        .copied()
+                        .map(|tab| (tab, paw_tab_label(loc, tab)))
+                        .collect();
                     let mut current_default = if vis.contains(&settings.paw_default_tab) {
                         settings.paw_default_tab
                     } else {
@@ -104,7 +136,7 @@ impl SettingsBookUi {
                         flags.settings_changed = true;
                     }
                     ui.label(
-                        egui::RichText::new("打开时先看")
+                        egui::RichText::new(l_loc(loc, "打开时先看", "Default Tab"))
                             .font(sfont(TypeRole::Footnote))
                             .color(pal.muted),
                     );
@@ -132,12 +164,15 @@ impl SettingsBookUi {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
-                        egui::RichText::new("打开时先看")
+                        egui::RichText::new(l_loc(loc, "打开时先看", "Default Tab"))
                             .font(sfont(TypeRole::Footnote))
                             .color(pal.muted),
                     );
-                    let defaults: Vec<_> =
-                        visible.iter().copied().map(|tab| (tab, tab.label())).collect();
+                    let defaults: Vec<_> = visible
+                        .iter()
+                        .copied()
+                        .map(|tab| (tab, paw_tab_label(loc, tab)))
+                        .collect();
                     let mut current_default = if visible.contains(&settings.paw_default_tab) {
                         settings.paw_default_tab
                     } else {
@@ -271,6 +306,7 @@ impl SettingsBookUi {
                             }
 
                             // 交互：开关
+                            let tab_lbl = paw_tab_label(loc, tab);
                             let sw_id = ui.id().with("visible_sw");
                             let mut next_shown = shown;
                             let sw_toggled = ui
@@ -281,7 +317,7 @@ impl SettingsBookUi {
                                         sw_resp,
                                         sw_rect.center(),
                                         sw_id,
-                                        tab.label(),
+                                        tab_lbl,
                                         &mut next_shown,
                                         pal.caramel,
                                         pal,
@@ -302,7 +338,11 @@ impl SettingsBookUi {
                                     egui::WidgetInfo::labeled(
                                         egui::WidgetType::Button,
                                         true,
-                                        format!("{} 设置", tab.label()),
+                                        if loc.is_english() {
+                                            format!("{tab_lbl} settings")
+                                        } else {
+                                            format!("{tab_lbl} 设置")
+                                        },
                                     )
                                 });
                                 gear_hovered = gr_resp.hovered() || gr_resp.has_focus();
@@ -311,7 +351,7 @@ impl SettingsBookUi {
                                 }
                                 let fg = if gear_hovered { pal.caramel } else { pal.muted };
                                 let g = ui.painter().layout_no_wrap(
-                                    "设置".to_owned(),
+                                    l_loc(loc, "设置", "Edit").to_owned(),
                                     sfont_w(TypeRole::Caption, Weight::Medium),
                                     fg,
                                 );
@@ -384,7 +424,11 @@ impl SettingsBookUi {
                                     "prev",
                                     idx > 0,
                                     true,
-                                    format!("前移 {}", tab.label()),
+                                    if loc.is_english() {
+                                        format!("Move {tab_lbl} earlier")
+                                    } else {
+                                        format!("前移 {tab_lbl}")
+                                    },
                                 );
                                 if p_clk {
                                     reordered = Some((tab, idx - 1));
@@ -395,7 +439,11 @@ impl SettingsBookUi {
                                     "next",
                                     idx + 1 < visible.len(),
                                     false,
-                                    format!("后移 {}", tab.label()),
+                                    if loc.is_english() {
+                                        format!("Move {tab_lbl} later")
+                                    } else {
+                                        format!("后移 {tab_lbl}")
+                                    },
                                 );
                                 if n_clk {
                                     reordered = Some((tab, idx + 1));
@@ -469,20 +517,22 @@ impl SettingsBookUi {
                             let title_avail = (cursor_r - title_left - 2.0).max(20.0);
                             let title_col = if shown { pal.text } else { pal.muted };
                             let raw_title = ui.painter().layout_no_wrap(
-                                tab.label().to_owned(),
+                                tab_lbl.to_owned(),
                                 sfont_w(
                                     TypeRole::Callout,
                                     if shown { Weight::Medium } else { Weight::Regular },
                                 ),
                                 title_col,
                             );
+                            let default_badge_w = if loc.is_english() { 34.0 } else { 26.0 };
+                            let default_badge_reserve = default_badge_w + 4.0;
                             let show_default_badge =
-                                is_default && raw_title.size().x + 30.0 <= title_avail;
+                                is_default && raw_title.size().x + default_badge_reserve <= title_avail;
                             let show_order_tag = !show_default_badge
                                 && index.is_some()
                                 && raw_title.size().x + 22.0 <= title_avail;
                             let max_title_w = if show_default_badge {
-                                (title_avail - 30.0).max(20.0)
+                                (title_avail - default_badge_reserve).max(20.0)
                             } else if show_order_tag {
                                 (title_avail - 22.0).max(20.0)
                             } else {
@@ -493,7 +543,7 @@ impl SettingsBookUi {
                             } else {
                                 layout_ellipsized_line(
                                     ui.painter(),
-                                    tab.label(),
+                                    tab_lbl,
                                     sfont_w(
                                         TypeRole::Callout,
                                         if shown { Weight::Medium } else { Weight::Regular },
@@ -515,11 +565,11 @@ impl SettingsBookUi {
                             if show_default_badge {
                                 let pill_r = Rect::from_min_size(
                                     Pos2::new(title_left + title_w + 5.0, cy - 8.5),
-                                    Vec2::new(26.0, 17.0),
+                                    Vec2::new(default_badge_w, 17.0),
                                 );
                                 cp.rect_filled(pill_r, 5.0, pal.caramel_soft);
                                 let dg = cp.layout_no_wrap(
-                                    "默认".to_owned(),
+                                    l_loc(loc, "默认", "Main").to_owned(),
                                     sfont_w(TypeRole::Axis, Weight::Medium),
                                     pal.caramel,
                                 );
@@ -551,9 +601,13 @@ impl SettingsBookUi {
 
             if visible.len() == 1 {
                 ui.label(
-                    egui::RichText::new("至少保留一个工具页。")
-                        .font(sfont(TypeRole::Footnote))
-                        .color(pal.muted),
+                    egui::RichText::new(l_loc(
+                        loc,
+                        "至少保留一个工具页。",
+                        "Keep at least one tool tab visible.",
+                    ))
+                    .font(sfont(TypeRole::Footnote))
+                    .color(pal.muted),
                 );
             }
             if let Some((tab, to)) = reordered {
@@ -592,7 +646,8 @@ impl SettingsBookUi {
         settings: &mut Settings,
         flags: &mut SettingsSyncFlags,
     ) {
-        settings_card(ui, pal, "在百宝袋显示", None, |ui| {
+        let loc = active_locale(ui.ctx());
+        settings_card(ui, pal, l_loc(loc, "在百宝袋显示", "Visible Paw Bag Tabs"), None, |ui| {
             self.body_paw_pages(ui, pal, settings, flags);
         });
     }

@@ -97,6 +97,7 @@ fn right_detail_model_covers_all_four_cases() {
         local_tokens: Some(AiLocalTokenSummary {
             today_tokens: 355_400_000,
             week_tokens: 2_600_000_000,
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -221,6 +222,7 @@ fn fig1_layout_renders_cleanly_across_all_8_skins_and_ring_toggles_mode() {
             local_tokens: Some(AiLocalTokenSummary {
                 today_tokens: 355_400_000,
                 week_tokens: 2_600_000_000,
+                ..Default::default()
             }),
         }),
     );
@@ -472,6 +474,7 @@ fn ai_quota_multi_account_stays_within_114pt_body_and_178pt_unified_panel_height
             local_tokens: Some(AiLocalTokenSummary {
                 today_tokens: 355_400_000,
                 week_tokens: 2_600_000_000,
+                ..Default::default()
             }),
         }),
     );

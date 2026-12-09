@@ -10,6 +10,7 @@ use crate::model::{
     parse_flexible_timestamp, sanitize_thread_id, truncate_chars, AgentProvider, SessionKey,
     SessionOrigin, SessionPhase,
 };
+use crate::notice::{SessionNotice, SessionNoticeKind as Kind};
 use pawkit_core::jsonl_tail::{tail_jsonl_incremental, TailCursor, TailOptions};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -34,7 +35,7 @@ impl ExtraAgentsEngine {
                 walk_jsonl_files(&proj, cutoff_ts, 4, 256, &mut files);
             }
         }
-        files.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+        files.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
         files.truncate(24);
 
         for (path, mtime_ts, _) in files.into_iter().rev() {
@@ -81,7 +82,12 @@ impl ExtraAgentsEngine {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("workbuddy");
-        let tid = sanitize_thread_id(stem, &path.to_string_lossy());
+        let local_id = if path.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".codebuddy")) {
+            format!("codebuddy-{stem}")
+        } else {
+            stem.to_owned()
+        };
+        let tid = sanitize_thread_id(&local_id, &path.to_string_lossy());
         let key = SessionKey::new(AgentProvider::WorkBuddy, tid);
 
         let mut pending = std::mem::take(&mut tracker.pending_calls);
@@ -111,6 +117,8 @@ impl ExtraAgentsEngine {
                 .to_ascii_lowercase();
 
             let mut title: Option<String> = None;
+            let turn = v.get("turn_id").and_then(Value::as_str);
+            let mut notice = None;
             let update: Option<(SessionPhase, Option<String>)> = match ev_type.as_str() {
                 "user" => {
                     pending.clear();
@@ -126,15 +134,18 @@ impl ExtraAgentsEngine {
                     Some((SessionPhase::Running, None))
                 }
                 "permission_request" | "ask_user" | "approval_required" => {
-                    let reason = v
-                        .get("reason")
-                        .or_else(|| v.get("question"))
-                        .or_else(|| v.get("message"))
-                        .and_then(|x| x.as_str())
-                        .map(|s| truncate_chars(s, 72))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "等待你的确认".to_string());
-                    Some((SessionPhase::Blocked, Some(reason)))
+                    let id = v.get("request_id").or_else(|| v.get("tool_use_id")).and_then(Value::as_str);
+                    let item = if ev_type == "ask_user" {
+                        SessionNotice::question(turn, id, &v)
+                    } else {
+                        SessionNotice::new(Kind::Approval, turn, id)
+                    };
+                    let label = item.kind.label();
+                    if let Some(id) = &item.request_id {
+                        pending.insert(id.clone());
+                    }
+                    notice = Some(item);
+                    Some((SessionPhase::Blocked, Some(label.into())))
                 }
                 "function_call" | "tool_use" => {
                     let call_id = v
@@ -152,9 +163,16 @@ impl ExtraAgentsEngine {
                         .or_else(|| v.get("tool_use_id"))
                         .and_then(|x| x.as_str())
                     {
-                        pending.remove(call_id);
+                        if pending.remove(call_id) && self.sessions.get(&key).is_some_and(|s| s.phase == SessionPhase::Blocked) {
+                            notice = Some(SessionNotice::new(Kind::Resolved, turn, Some(call_id)));
+                        }
                     }
-                    Some((SessionPhase::Running, None))
+                    let still_waiting = !pending.is_empty() && self.sessions.get(&key)
+                        .is_some_and(|s| s.phase == SessionPhase::Blocked);
+                    let existing_reason = still_waiting
+                        .then(|| self.sessions.get(&key).and_then(|s| s.blocked_reason.clone()))
+                        .flatten();
+                    Some((if still_waiting { SessionPhase::Blocked } else { SessionPhase::Running }, existing_reason))
                 }
                 "assistant" => {
                     let mut ask_user_reason: Option<String> = None;
@@ -176,14 +194,9 @@ impl ExtraAgentsEngine {
                                     if name.eq_ignore_ascii_case("AskUserQuestion")
                                         || name.eq_ignore_ascii_case("ask_user")
                                     {
-                                        let q = item
-                                            .pointer("/input/questions/0/question")
-                                            .or_else(|| item.pointer("/input/question"))
-                                            .and_then(|x| x.as_str())
-                                            .map(|s| truncate_chars(s, 72))
-                                            .filter(|s| !s.is_empty())
-                                            .unwrap_or_else(|| "等待你回答问题".into());
-                                        ask_user_reason = Some(q);
+                                        let id = item.get("id").or_else(|| item.get("call_id")).and_then(Value::as_str);
+                                        notice = Some(SessionNotice::question(turn, id, item.get("input").unwrap_or(item)));
+                                        ask_user_reason = Some(Kind::Question.label().into());
                                     }
                                 }
                             }
@@ -205,7 +218,19 @@ impl ExtraAgentsEngine {
                         }
                     }
                 }
-                "turn_aborted" | "cancelled" | "canceled" => Some((SessionPhase::Aborted, None)),
+                "task_complete" | "turn_complete" => {
+                    pending.clear();
+                    notice = Some(SessionNotice::new(Kind::Completed, turn, None));
+                    Some((SessionPhase::Completed, None))
+                }
+                "turn_aborted" | "cancelled" | "canceled" | "turn_failed" => {
+                    pending.clear();
+                    notice = Some(SessionNotice::new(
+                        if ev_type == "turn_failed" { Kind::Failed } else { Kind::Interrupted },
+                        turn, None,
+                    ));
+                    Some((SessionPhase::Aborted, None))
+                }
                 _ => None,
             };
 
@@ -218,6 +243,7 @@ impl ExtraAgentsEngine {
                         cwd,
                         phase,
                         blocked_reason: reason,
+                        notice,
                         started_ts: ts,
                         updated_ts: ts,
                     },

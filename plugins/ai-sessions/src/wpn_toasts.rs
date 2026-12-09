@@ -156,49 +156,45 @@ pub(crate) fn classify_ai_toast_texts(
         return None;
     }
 
-    let kind = if lower.contains("approval")
-        || lower.contains("approve")
-        || lower.contains("permission")
+    let kind = if lower.contains("approval required")
+        || lower.contains("needs approval")
+        || lower.contains("permission required")
         || lower.contains("等待审批")
         || lower.contains("需要批准")
-        || lower.contains("权限")
     {
         SessionHookKind::ApprovalRequired
     } else if lower.contains("question for you")
         || lower.contains("needs your input")
-        || lower.contains("requires your attention")
-        || lower.contains("waiting for your")
+        || lower.contains("waiting for your input")
         || lower.contains("waiting for input")
         || lower.contains("需要你的输入")
-        || lower.contains("等待你的")
-        || lower.contains("请确认")
+        || lower.contains("等待你的输入")
         || lower.contains("向你提问")
     {
         SessionHookKind::QuestionPending
     } else if lower.contains("cancelled")
         || lower.contains("canceled")
         || lower.contains("aborted")
-        || lower.contains("failed")
+        || lower.contains("task failed")
         || lower.contains("已取消")
         || lower.contains("执行失败")
     {
         SessionHookKind::TurnAborted
     } else if lower.contains("agent finished")
-        || lower.contains("finished")
-        || lower.contains("completed")
-        || lower.contains("done")
-        || lower.contains("ready")
-        || lower.contains("已完成")
-        || lower.contains("完成")
+        || lower.contains("agent execution complete")
+        || lower.contains("task completed")
+        || lower.contains("task complete")
+        || lower.contains("cascade finished")
+        || lower.contains("response ready")
+        || lower.contains("任务已完成")
+        || lower.contains("执行完成")
     {
         SessionHookKind::TurnComplete
     } else {
-        // 已认证的 AI 客户端非更新类 Toast 默认视为轮次完成提醒
-        SessionHookKind::TurnComplete
+        SessionHookKind::ApplicationNotice
     };
 
-    let raw_title = derive_toast_title(provider, texts);
-    let title = truncate_chars(&raw_title, 48);
+    let title = truncate_chars(&derive_toast_title(provider, texts), 48);
     let reason = match kind {
         SessionHookKind::ApprovalRequired | SessionHookKind::QuestionPending => {
             let detail = texts
@@ -251,6 +247,7 @@ pub(crate) fn classified_toast_to_hook_event(
     key: ToastKey,
     now_ts: i64,
 ) -> SessionHookEvent {
+    use crate::notice::{SessionNotice, SessionNoticeKind as Kind};
     let provider_slug = classified.provider.id_str().replace('_', "-");
     let seed = format!(
         "wpn:{}:{}",
@@ -259,13 +256,22 @@ pub(crate) fn classified_toast_to_hook_event(
     );
     let raw_tid = format!("wpn-{provider_slug}-{:012x}", fnv1a_64_str(&seed) & 0xffff_ffff_ffff);
     let thread_id = sanitize_thread_id(&raw_tid, &seed);
+    let turn_id = format!("wpn-{}-{}", key.0, key.1);
+    let kind = match classified.kind {
+        SessionHookKind::ApprovalRequired => Kind::Approval,
+        SessionHookKind::QuestionPending => Kind::Waiting,
+        SessionHookKind::TurnComplete => Kind::Completed,
+        SessionHookKind::TurnAborted => Kind::Interrupted,
+        _ => Kind::Application,
+    };
     SessionHookEvent {
         key: SessionKey::new(classified.provider, thread_id),
-        turn_id: Some(format!("wpn-{}-{}", key.0, key.1)),
+        turn_id: Some(turn_id.clone()),
         kind: classified.kind,
         title: Some(classified.title),
         cwd: None,
-        reason: classified.reason,
+        reason: None,
+        notice: Some(SessionNotice::new(kind, Some(&turn_id), None)),
         timestamp_ts: now_ts,
     }
 }
@@ -318,27 +324,66 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::Management::{
         UserNotificationListener, UserNotificationListenerAccessStatus,
     };
-    use windows::UI::Notifications::{NotificationKinds, UserNotification};
+    use windows::UI::Notifications::{
+        NotificationKinds, UserNotification, UserNotificationChangedEventArgs,
+    };
 
     const POLL_ALLOWED: Duration = Duration::from_millis(2500);
     const POLL_DENIED: Duration = Duration::from_secs(15);
     const POLL_DISABLED: Duration = Duration::from_secs(5);
+    const WAKE_COALESCE_WINDOW: Duration = Duration::from_millis(80);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum LoopSignal {
+        Wake,
+        Stop,
+    }
+
+    pub(super) fn wait_for_loop_signal(
+        rx: &mpsc::Receiver<LoopSignal>,
+        wait: Duration,
+        coalesce: Duration,
+    ) -> bool {
+        match rx.recv_timeout(wait) {
+            Ok(LoopSignal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => false,
+            Err(mpsc::RecvTimeoutError::Timeout) => true,
+            Ok(LoopSignal::Wake) => {
+                // 合并短时间内连续到达的通知变化事件，避免一次弹出多条通知时重复扫描 SQLite
+                let deadline = std::time::Instant::now() + coalesce;
+                loop {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                        return true;
+                    };
+                    match rx.recv_timeout(rem) {
+                        Ok(LoopSignal::Wake) => continue,
+                        Ok(LoopSignal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return false;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => return true,
+                    }
+                }
+            }
+        }
+    }
 
     pub struct WpnAiToastWatcher {
         enabled: Arc<AtomicBool>,
         stop_flag: Arc<AtomicBool>,
-        _stop: mpsc::Sender<()>,
+        signal_tx: mpsc::Sender<LoopSignal>,
     }
 
     impl WpnAiToastWatcher {
         pub fn start(
             enabled: bool,
             on_event: impl Fn(SessionHookEvent) + Send + 'static,
+            on_access: impl Fn(bool) + Send + 'static,
         ) -> Self {
-            let (stop_tx, stop_rx) = mpsc::channel();
+            let (signal_tx, signal_rx) = mpsc::channel();
+            let event_tx = signal_tx.clone();
             let enabled_flag = Arc::new(AtomicBool::new(enabled));
             let stop_flag = Arc::new(AtomicBool::new(false));
             let watch_enabled = Arc::clone(&enabled_flag);
@@ -347,26 +392,38 @@ mod imp {
             let _ = std::thread::Builder::new()
                 .name("pawkit-ai-wpn-toasts".into())
                 .spawn(move || {
-                    run_loop(stop_rx, watch_enabled, watch_stop, on_event, started);
+                    run_loop(
+                        signal_rx,
+                        event_tx,
+                        watch_enabled,
+                        watch_stop,
+                        on_event,
+                        on_access,
+                        started,
+                    );
                 });
             Self {
                 enabled: enabled_flag,
                 stop_flag,
-                _stop: stop_tx,
+                signal_tx,
             }
         }
 
         pub fn set_enabled(&self, enabled: bool) {
-            self.enabled.store(enabled, Ordering::Relaxed);
+            let prev = self.enabled.swap(enabled, Ordering::Relaxed);
+            if enabled && !prev {
+                let _ = self.signal_tx.send(LoopSignal::Wake);
+            }
         }
     }
 
     impl Drop for WpnAiToastWatcher {
         fn drop(&mut self) {
-            // 与 `plugins/messenger/src/qq_toasts.rs` 对齐：置位原子退出标志并丢弃 `_stop` 唤醒通道，
+            // 与 `plugins/messenger/src/qq_toasts.rs` 对齐：置位原子退出标志并发送退出信号，
             // 绝不在 Drop 中阻塞等待最长 750ms+150ms 的 WinRT/SQLite 轮询。
             self.enabled.store(false, Ordering::Relaxed);
             self.stop_flag.store(true, Ordering::Release);
+            let _ = self.signal_tx.send(LoopSignal::Stop);
         }
     }
 
@@ -544,25 +601,46 @@ mod imp {
     }
 
     fn run_loop(
-        stopped: mpsc::Receiver<()>,
+        signals: mpsc::Receiver<LoopSignal>,
+        event_tx: mpsc::Sender<LoopSignal>,
         enabled: Arc<AtomicBool>,
         stop_flag: Arc<AtomicBool>,
         on_event: impl Fn(SessionHookEvent),
+        on_access: impl Fn(bool),
         started: i64,
     ) {
         let Ok(_apartment) = pawkit_core::runtime::Mta::enter() else {
+            on_access(false);
             return;
         };
         let Ok(listener) = UserNotificationListener::Current() else {
+            on_access(false);
             return;
         };
+
+        // 优先订阅 WinRT NotificationChanged 事件实现即时唤醒；若系统不支持或权限尚未就绪则平滑退回定时检查。
+        let event_token = listener
+            .NotificationChanged(&TypedEventHandler::<
+                UserNotificationListener,
+                UserNotificationChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = event_tx.send(LoopSignal::Wake);
+                Ok(())
+            }))
+            .ok();
+
         let db_path = wpn_db_path();
         let mut cursor = Some(NotificationCursor::new(started));
+        let mut last_access = None;
 
         while !stop_flag.load(Ordering::Acquire) {
             let wait = if enabled.load(Ordering::Relaxed) {
                 let allowed = listener.GetAccessStatus().ok()
                     == Some(UserNotificationListenerAccessStatus::Allowed);
+                if last_access != Some(allowed) {
+                    on_access(allowed);
+                    last_access = Some(allowed);
+                }
                 if allowed {
                     let cur = cursor
                         .get_or_insert_with(|| NotificationCursor::new(notification_time_now()));
@@ -578,10 +656,14 @@ mod imp {
             };
 
             if stop_flag.load(Ordering::Acquire)
-                || stopped.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout)
+                || !wait_for_loop_signal(&signals, wait, WAKE_COALESCE_WINDOW)
             {
                 break;
             }
+        }
+
+        if let Some(token) = event_token {
+            let _ = listener.RemoveNotificationChanged(token);
         }
     }
 }
@@ -596,6 +678,7 @@ mod imp {
         pub fn start(
             _enabled: bool,
             _on_event: impl Fn(SessionHookEvent) + Send + 'static,
+            _on_access: impl Fn(bool) + Send + 'static,
         ) -> Self {
             Self
         }
@@ -610,6 +693,18 @@ pub use imp::WpnAiToastWatcher;
 mod tests {
     use super::*;
     use crate::model::validate_thread_id;
+
+    #[test]
+    fn unknown_trae_toast_is_application_level() {
+        let toast = classify_ai_toast(
+            "ByteDance.Trae",
+            "<toast><visual><binding><text>要继续看吗？</text></binding></visual></toast>",
+        ).unwrap();
+        assert_eq!(toast.kind, SessionHookKind::ApplicationNotice);
+        let event = classified_toast_to_hook_event(toast, (1, 2), 42);
+        assert!(event.key.thread_id.starts_with("wpn-"));
+        assert!(event.notice.unwrap().text.is_none());
+    }
 
     #[test]
     fn classify_ai_toast_handles_all_supported_apps_and_xml_entities() {
@@ -756,5 +851,26 @@ mod tests {
                 panic!("already seen")
             })
             .is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wpn_loop_signal_coalesces_wake_bursts_and_honors_stop() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(imp::LoopSignal::Wake).unwrap();
+        tx.send(imp::LoopSignal::Wake).unwrap();
+        assert!(imp::wait_for_loop_signal(
+            &rx,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(20),
+        ));
+
+        tx.send(imp::LoopSignal::Wake).unwrap();
+        tx.send(imp::LoopSignal::Stop).unwrap();
+        assert!(!imp::wait_for_loop_signal(
+            &rx,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(50),
+        ));
     }
 }

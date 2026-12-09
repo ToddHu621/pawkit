@@ -13,6 +13,9 @@ mod tests;
 
 pub const STALE_RUNNING_SECS: i64 = 600;
 pub const COMPLETED_RECENT_SECS: i64 = 300;
+/// 无状态 Windows WPN Toast 派生的临时 `Blocked` 影子卡最长存活时长（15 分钟）；
+/// 原生引擎的真实 `Blocked` 会话不受此上限影响。
+pub const WPN_BLOCKED_TTL_SECS: i64 = 15 * 60;
 
 pub use cache::{
     PersistedEngineCache, PersistedFileKind, PersistedFileState, PersistedIndexEntry,

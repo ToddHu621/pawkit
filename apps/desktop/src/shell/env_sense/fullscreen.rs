@@ -5,6 +5,15 @@ use super::is_desktop_wallpaper_process;
 #[cfg(windows)]
 use std::sync::Mutex;
 
+/// 当前前台窗口所属应用的轻量化身份信息（不含窗口标题，用于勿扰/游戏模式与进程黑名单判定）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForegroundAppInfo {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub exe_name: String,
+    pub class_name: String,
+}
+
 /// 显示器边界（虚拟桌面物理像素坐标），用于多屏精确隔离全屏避让。
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,19 +104,18 @@ unsafe fn foreground_info(hwnd: windows::Win32::Foundation::HWND) -> Foreground 
     }
 }
 
-/// 客户区（不含标题栏和边框）是否盖满整块屏幕。
+/// 客户区（不含标题栏和边框）是否盖满整块屏幕；同时返回转换后的屏幕客户区边界供诊断记录使用。
 #[cfg(windows)]
-unsafe fn client_covers(
+unsafe fn client_screen_rect(
     hwnd: windows::Win32::Foundation::HWND,
-    monitor: &windows::Win32::Foundation::RECT,
-) -> bool {
+) -> Option<windows::Win32::Foundation::RECT> {
     use windows::Win32::Foundation::{POINT, RECT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
     let mut c = RECT::default();
     if GetClientRect(hwnd, &mut c).is_err() {
-        return false;
+        return None;
     }
     let (mut tl, mut br) = (
         POINT {
@@ -120,20 +128,86 @@ unsafe fn client_covers(
         },
     );
     if !ClientToScreen(hwnd, &mut tl).as_bool() || !ClientToScreen(hwnd, &mut br).as_bool() {
-        return false;
+        return None;
     }
-    tl.x <= monitor.left && tl.y <= monitor.top && br.x >= monitor.right && br.y >= monitor.bottom
+    Some(RECT {
+        left: tl.x,
+        top: tl.y,
+        right: br.x,
+        bottom: br.y,
+    })
 }
 
 #[cfg(windows)]
-unsafe fn is_desktop_shell_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+fn rect_covers_monitor(
+    rect: &windows::Win32::Foundation::RECT,
+    monitor: &windows::Win32::Foundation::RECT,
+) -> bool {
+    rect.left <= monitor.left
+        && rect.top <= monitor.top
+        && rect.right >= monitor.right
+        && rect.bottom >= monitor.bottom
+}
 
-    let mut cls = [0u16; 64];
+/// 仅记录脱敏几何与样式信息（绝不记录窗口标题），用于排查普通最大化窗与无边框全屏判定边界。
+#[cfg(all(windows, not(test)))]
+unsafe fn log_maximized_non_fullscreen(
+    hwnd: windows::Win32::Foundation::HWND,
+    win_rect: &windows::Win32::Foundation::RECT,
+    client_rect: Option<&windows::Win32::Foundation::RECT>,
+    monitor: &windows::Win32::Foundation::RECT,
+    ex_style: u32,
+) {
+    if !crate::shell::diagnostics::verbose_logging_enabled() {
+        return;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowLongPtrW, GWL_STYLE};
+
+    static LAST_SIG: Mutex<Option<String>> = Mutex::new(None);
+    let mut cls = [0u16; 96];
     let n = GetClassNameW(hwnd, &mut cls);
-    let cls_name = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
+    let class_name = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    let client_desc = match client_rect {
+        Some(c) => format!("{},{},{},{}", c.left, c.top, c.right, c.bottom),
+        None => "none".to_owned(),
+    };
+    let sig = format!(
+        "class={class_name} style={style:#010x} ex={ex_style:#010x} win={},{},{},{} client={client_desc} mon={},{},{},{}",
+        win_rect.left, win_rect.top, win_rect.right, win_rect.bottom,
+        monitor.left, monitor.top, monitor.right, monitor.bottom
+    );
+    let mut last = LAST_SIG.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() == Some(sig.as_str()) {
+        return;
+    }
+    *last = Some(sig.clone());
+    drop(last);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    crate::shell::diagnostics::append_bounded_log(
+        "fullscreen.log",
+        &format!("[{ts}] maximized-non-fullscreen {sig}"),
+        128 * 1024,
+    );
+}
+
+#[cfg(all(windows, test))]
+unsafe fn log_maximized_non_fullscreen(
+    _hwnd: windows::Win32::Foundation::HWND,
+    _win_rect: &windows::Win32::Foundation::RECT,
+    _client_rect: Option<&windows::Win32::Foundation::RECT>,
+    _monitor: &windows::Win32::Foundation::RECT,
+    _ex_style: u32,
+) {
+}
+
+#[cfg(windows)]
+fn is_desktop_shell_class(cls_name: &str) -> bool {
     matches!(
-        cls_name.as_str(),
+        cls_name,
         "Progman"
             | "WorkerW"
             | "Shell_TrayWnd"
@@ -144,21 +218,34 @@ unsafe fn is_desktop_shell_window(hwnd: windows::Win32::Foundation::HWND) -> boo
 }
 
 #[cfg(windows)]
-unsafe fn is_desktop_wallpaper_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
+unsafe fn window_class_name(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+
+    let mut cls = [0u16; 256];
+    let n = GetClassNameW(hwnd, &mut cls);
+    String::from_utf16_lossy(&cls[..n.max(0) as usize])
+}
+
+#[cfg(windows)]
+unsafe fn is_desktop_shell_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    is_desktop_shell_class(&window_class_name(hwnd))
+}
+
+/// 根据进程 PID 查询可执行文件 basename（如 `"chrome.exe"`），仅申请受限查询权限。
+#[cfg(windows)]
+pub fn query_process_exe_name(pid: u32) -> Option<String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 {
-        return false;
+        return None;
     }
-    if let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-        let mut pbuf = [0u16; 512];
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut pbuf = [0u16; 1024];
         let mut plen = pbuf.len() as u32;
         let ok = QueryFullProcessImageNameW(
             proc,
@@ -168,13 +255,23 @@ unsafe fn is_desktop_wallpaper_window(hwnd: windows::Win32::Foundation::HWND) ->
         )
         .is_ok();
         let _ = CloseHandle(proc);
-        if ok {
-            let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
-            let exe = full.rsplit(['\\', '/']).next().unwrap_or(&full);
-            return is_desktop_wallpaper_process(exe);
+        if !ok || plen == 0 {
+            return None;
         }
+        let len = (plen as usize).min(pbuf.len());
+        let full = String::from_utf16_lossy(&pbuf[..len]);
+        let exe = full.rsplit(['\\', '/']).next().unwrap_or(&full).trim();
+        (!exe.is_empty()).then(|| exe.to_owned())
     }
-    false
+}
+
+#[cfg(windows)]
+unsafe fn is_desktop_wallpaper_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    query_process_exe_name(pid).is_some_and(|exe| is_desktop_wallpaper_process(&exe))
 }
 
 /// 候选窗口全屏几何与非全屏排除检查（不含自身进程过滤，供本进程窗口单元测试复用）。
@@ -228,8 +325,15 @@ unsafe fn covering_monitor_ignoring_own_pid(
     // 任务栏自动隐藏时，普通最大化窗口的外框也可能覆盖整屏，但标题栏会占掉客户区顶部。
     // 以客户区是否盖满整屏为准，而不是仅看样式位：部分游戏全屏时保留 WS_CAPTION 与最大化标志、
     // 实际不绘制标题栏（客户区覆盖整屏），因此仍能被准确识别为全屏。
-    if covers && IsZoomed(hwnd).as_bool() && !client_covers(hwnd, &info.rcMonitor) {
-        return None;
+    if covers && IsZoomed(hwnd).as_bool() {
+        let client = client_screen_rect(hwnd);
+        if !client
+            .as_ref()
+            .is_some_and(|c| rect_covers_monitor(c, &info.rcMonitor))
+        {
+            log_maximized_non_fullscreen(hwnd, &r, client.as_ref(), &info.rcMonitor, ex_style);
+            return None;
+        }
     }
     covers.then_some(MonitorBounds::from_rect(info.rcMonitor))
 }
@@ -312,6 +416,52 @@ pub fn fullscreen_covering_stage(stage_hwnd: windows::Win32::Foundation::HWND) -
         }
         monitor_bounds_match(covered, MonitorBounds::from_rect(mi.rcMonitor))
     }
+}
+
+/// 检测当前前台是否存在真实全屏应用（不限定具体显示器，供热键与弹窗勿扰策略使用）。
+#[cfg(windows)]
+pub fn foreground_is_fullscreen() -> bool {
+    fullscreen_covering_monitor().is_some()
+}
+
+#[cfg(not(windows))]
+pub fn foreground_is_fullscreen() -> bool {
+    false
+}
+
+/// 获取当前前台窗口的应用身份信息（忽略空句柄、自身进程与桌面外壳窗口，绝不读取窗口标题）。
+#[cfg(windows)]
+pub fn foreground_app_info() -> Option<ForegroundAppInfo> {
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return None;
+        }
+        let class_name = window_class_name(hwnd);
+        if is_desktop_shell_class(&class_name) {
+            return None;
+        }
+        let exe_name = query_process_exe_name(pid).unwrap_or_default();
+        Some(ForegroundAppInfo {
+            hwnd: hwnd.0 as isize,
+            pid,
+            exe_name,
+            class_name,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_app_info() -> Option<ForegroundAppInfo> {
+    None
 }
 
 #[cfg(test)]
@@ -572,5 +722,15 @@ mod tests {
             "主屏全屏不应隐藏位于左侧副屏的舞台窗口"
         );
         assert!(!monitor_bounds_match(right_secondary, left_secondary));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn query_process_exe_name_returns_basename_for_current_process_and_none_for_zero() {
+        assert_eq!(query_process_exe_name(0), None);
+        let exe = query_process_exe_name(std::process::id()).expect("current process exe name");
+        assert!(!exe.is_empty());
+        assert!(!exe.contains('\\') && !exe.contains('/'));
+        assert!(exe.to_ascii_lowercase().ends_with(".exe"));
     }
 }

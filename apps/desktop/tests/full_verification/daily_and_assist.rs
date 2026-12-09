@@ -192,14 +192,16 @@ fn companion_notifications_65pct_zero_clipping_persistent_unread_and_previews() 
     let app_ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&app_ctx);
 
-    let mut base_settings = Settings::default();
-    base_settings.stage_scale = 0.65;
-    base_settings.compact_mode = false;
-    base_settings.office_mode = false;
-    base_settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
-    base_settings.edge_dock = None;
-    base_settings.auto_schedule = false;
-    base_settings.water_goal_cups = 8;
+    let base_settings = Settings {
+        stage_scale: 0.65,
+        compact_mode: false,
+        office_mode: false,
+        paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
+        edge_dock: None,
+        auto_schedule: false,
+        water_goal_cups: 8,
+        ..Settings::default()
+    };
 
     let mut app = CompanionApp::new(&app_ctx, base_settings, false).unwrap();
     app.managed_by_shell = true;
@@ -249,9 +251,11 @@ fn companion_notifications_65pct_zero_clipping_persistent_unread_and_previews() 
     }
 
     // 2. 验证 65% 与 100% 缩放下，桌面完整/精简/三边贴边/屏幕四角（含贴顶下沉布局）均零裁切、零文本按钮碰撞
-    let mut settings = Settings::default();
-    settings.auto_schedule = false;
-    settings.water_goal_cups = 8;
+    let mut settings = Settings {
+        auto_schedule: false,
+        water_goal_cups: 8,
+        ..Settings::default()
+    };
     let mut daily = DailyState::load("2026-11-15");
     daily.water_cups = 3;
     daily.stretch_breaks = 2;
@@ -782,8 +786,10 @@ fn branded_reminders_and_tencent_calendar_invites() {
 
     let now = Local.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
     let start = (now + chrono::Duration::minutes(5)).with_timezone(&chrono::Utc);
-    let mut settings = Settings::default();
-    settings.calendar_enabled = true;
+    let settings = Settings {
+        calendar_enabled: true,
+        ..Settings::default()
+    };
     for (fields, expected) in [
         ("DESCRIPTION:入会链接：\\nhttps://meeting.tencent.com/dm/ExampleId\n", MeetingProvider::TencentMeeting),
         ("URL:https://meeting.tencent.com/pmi-detail.html?pmi_code=123456\n", MeetingProvider::TencentMeeting),
@@ -821,8 +827,10 @@ fn transient_reminders_have_badges_while_pet_presents() {
     use pawkit::ui::paw_panel::{PawPanelState, TopFixedPawInput};
     use pawkit::ui::theme::{event_icon_colors, PawBagIcon};
 
-    let mut settings = Settings::default();
-    settings.paw_reduce_motion = true;
+    let settings = Settings {
+        paw_reduce_motion: true,
+        ..Settings::default()
+    };
     let now = Local.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
     let placement = resolve_top_paw_canvas(0.5, None, &[]);
     let weather = WeatherPairSnapshot::default();
@@ -930,9 +938,11 @@ fn paw_entry_shows_red_dot_for_each_unread_messenger_until_cleared() {
     use pawkit::ui::paw_panel::{PawPanelState, TopFixedPawInput};
 
     let now = Local.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
-    let mut settings = Settings::default();
-    settings.paw_visibility = pawkit::config::PawVisibility::Always;
-    settings.paw_reduce_motion = true;
+    let settings = Settings {
+        paw_visibility: pawkit::config::PawVisibility::Always,
+        paw_reduce_motion: true,
+        ..Settings::default()
+    };
     let mut daily = DailyState::default();
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -1097,10 +1107,12 @@ fn dual_reminder_actions_acknowledge_water_and_snooze_once() {
 
 #[test]
 fn bio_rhythm_quotas_persist_in_daily_state_and_rollover_resets() {
-    let mut daily = DailyState::default();
-    daily.today = "2026-11-18".into();
-    daily.pet_meals_today = 3;
-    daily.pet_drinks_today = 5;
+    let daily = DailyState {
+        today: "2026-11-18".into(),
+        pet_meals_today: 3,
+        pet_drinks_today: 5,
+        ..DailyState::default()
+    };
 
     let raw = serde_json::to_string(&daily).expect("DailyState 应正常序列化");
     let decoded: DailyState = serde_json::from_str(&raw).expect("DailyState 应正常反序列化");

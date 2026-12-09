@@ -148,7 +148,7 @@ fn full_tour_checks_frame_seams_and_bidirectional_walk() {
             // 逐帧统计半透明像素数 (25 <= alpha <= 220)，严防交叉叠化双头/六腿幻影（未修复前高达 8404！）
             let semi = stage
                 .current_pixels
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|px| (25..=220).contains(&px[3]))
                 .count();
             if semi > max_semi_pixels {
@@ -312,12 +312,11 @@ fn roll_to_water_redirects_to_yarn_and_wechat_leaves_the_paw_in_motion() {
             start_frame = app.stage.current_clip_tag();
             start_seam = Some(pixel_diff(&previous_pixels, &app.stage.current_pixels));
         }
-        if turned && app.stage.behavior.phase == Phase::Walking {
-            if app.stage.behavior.walk_stage == WalkStage::Starting {
+        if turned && app.stage.behavior.phase == Phase::Walking
+            && app.stage.behavior.walk_stage == WalkStage::Starting {
                 let (clip, _) = app.stage.current_clip_tag().unwrap();
                 assert_eq!(clip, "walk", "转向后的起步必须沿用已确认的步态");
             }
-        }
         assert!(!app.stage.behavior.drinking_active);
         assert_eq!(app.stage.behavior.desired, Activity::Play);
         assert!(app.stage.behavior.x > WATER_STATION_X + 30.0);
@@ -531,7 +530,7 @@ fn new_cat_actions_play_once_and_connect_to_other_poses() {
             for (fi, fr) in clip.frames.iter().enumerate() {
                 let semi = fr
                     .pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>().0.iter()
                     .filter(|px| (25..=220).contains(&px[3]))
                     .count();
                 assert!(
@@ -578,7 +577,7 @@ fn new_cat_actions_play_once_and_connect_to_other_poses() {
             frames += 1;
             let semi = stage
                 .current_pixels
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|px| (25..=220).contains(&px[3]))
                 .count();
             max_semi_pixels = max_semi_pixels.max(semi);
@@ -643,7 +642,7 @@ fn new_cat_actions_play_once_and_connect_to_other_poses() {
         stage.step_frame(1.0 / 60.0, None, false);
         let semi = stage
             .current_pixels
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|px| (25..=220).contains(&px[3]))
             .count();
         max_semi_pixels = max_semi_pixels.max(semi);
@@ -743,7 +742,7 @@ fn new_cat_actions_play_once_and_connect_to_other_poses() {
         );
         let semi = stage
             .current_pixels
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|px| (25..=220).contains(&px[3]))
             .count();
         assert!(semi <= 1450, "苏醒桥接期间不应产生半透明叠化幻影: semi={semi}");
@@ -764,7 +763,7 @@ fn new_cat_actions_play_once_and_connect_to_other_poses() {
         stage.step_frame(1.0 / 60.0, None, false);
         let semi = stage
             .current_pixels
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|px| (25..=220).contains(&px[3]))
             .count();
         assert!(semi <= 1450, "中途回正切换期间不应产生半透明叠化幻影: semi={semi}");
@@ -849,7 +848,7 @@ fn walk_16_frame_pipeline_stride_durations_and_transitions() {
     for (fi, fr) in walk_clip.frames.iter().enumerate() {
         let semi = fr
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|px| (25..=220).contains(&px[3]))
             .count();
         assert!(
@@ -859,7 +858,7 @@ fn walk_16_frame_pipeline_stride_durations_and_transitions() {
         // 四周 8px 外缘不应出现浅色矩形残留
         for y in 0..256usize {
             for x in 0..256usize {
-                if x < 8 || x >= 248 || y < 8 || y >= 248 {
+                if !(8..248).contains(&x) || !(8..248).contains(&y) {
                     let a = fr.pixels[(y * 256 + x) * 4 + 3];
                     assert_eq!(a, 0, "walk 第 {fi} 帧外缘 ({x},{y}) 应完全透明");
                 }
@@ -918,7 +917,7 @@ fn walk_16_frame_pipeline_stride_durations_and_transitions() {
         }
         let semi = stage
             .current_pixels
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|px| (25..=220).contains(&px[3]))
             .count();
         assert!(semi <= 1450, "过渡/行走中不得出现幻影叠化: semi={semi}");
@@ -1001,7 +1000,7 @@ fn real_fur_has_one_jump_arc_and_planted_paws_on_both_window_sides() {
                 let mut side = f64::NEG_INFINITY;
                 let (mut first, mut last) = (f64::INFINITY, f64::NEG_INFINITY);
                 let (mut mass, mut moment) = (0.0, 0.0);
-                for (i, pixel) in stage.current_pixels.chunks_exact(4).enumerate() {
+                for (i, pixel) in stage.current_pixels.as_chunks::<4>().0.iter().enumerate() {
                     let alpha = f64::from(pixel[3]);
                     let x = px + (i as f64 % 256.0 - 128.0) * 1.25;
                     let y = py + ((i / 256) as f64 - 240.0) * 1.25;

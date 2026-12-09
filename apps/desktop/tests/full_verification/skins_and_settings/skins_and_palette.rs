@@ -13,11 +13,13 @@ fn desktop_skin_presets_apply_mocha_night_and_island_sea_end_to_end() {
     install_fonts_and_theme(&ctx);
     let now = Local.with_ymd_and_hms(2026, 11, 18, 22, 15, 0).unwrap();
 
-    let mut settings = Settings::default();
-    settings.stage_scale = 1.0;
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_reduce_motion = true;
-    settings.desktop_skin = DesktopSkinPreset::MochaNight;
+    let mut settings = Settings {
+        stage_scale: 1.0,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_reduce_motion: true,
+        desktop_skin: DesktopSkinPreset::MochaNight,
+        ..Settings::default()
+    };
     let mut daily = DailyState::default();
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -854,7 +856,11 @@ fn classic_black_fluid_cloud_and_all_pages_world_class_verification() {
             location: "线上会议室".into(),
             source: CalendarSource::LocalJson,
             reminder_mins: Some(10),
+            remind_at_start: false,
             meeting_provider: MeetingProvider::General,
+            origin_key: None,
+            created_by: None,
+            user_modified: false,
         }],
         updated_at: Some("12:50".into()),
         last_error: None,
@@ -873,14 +879,16 @@ fn classic_black_fluid_cloud_and_all_pages_world_class_verification() {
 
     let ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&ctx);
-    let mut settings = Settings::default();
-    settings.stage_scale = 1.0;
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_reduce_motion = true;
-    settings.paw_enabled_tabs = PawTab::ALL.to_vec();
-    settings.weather_enabled = true;
-    settings.calendar_enabled = true;
-    settings.safe_clipboard_enabled = true;
+    let mut settings = Settings {
+        stage_scale: 1.0,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_reduce_motion: true,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        weather_enabled: true,
+        calendar_enabled: true,
+        safe_clipboard_enabled: true,
+        ..Settings::default()
+    };
     settings.ai_quota.enabled = true;
     let acc = AiAccount {
         id: "ds-green".into(),

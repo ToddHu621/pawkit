@@ -173,6 +173,7 @@ fn mask_horizontal_bounds_in_y_band(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn choose_beside_panel_placement(
     stage_bounds: Rect,
     cat_rect: Rect,

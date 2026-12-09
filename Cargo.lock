@@ -2078,7 +2078,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pawkit"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "ab_glyph",
  "chrono",
@@ -2100,6 +2100,7 @@ dependencies = [
  "pawkit-plugin-lyrics",
  "pawkit-plugin-mail-otp",
  "pawkit-plugin-messenger",
+ "pawkit-plugin-perf-monitor",
  "pawkit-plugin-stock-watch",
  "pawkit-plugin-weather",
  "raw-window-handle",
@@ -2113,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "pawkit-core"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2123,8 +2124,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pawkit-ctl"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pawkit-ext"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "pawkit-core",
@@ -2135,7 +2144,7 @@ dependencies = [
 
 [[package]]
 name = "pawkit-pet"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "image",
  "pawkit-core",
@@ -2146,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "pawkit-plugin-ai-quota"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2161,7 +2170,7 @@ dependencies = [
 
 [[package]]
 name = "pawkit-plugin-ai-sessions"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "pawkit-core",
@@ -2172,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "pawkit-plugin-bluetooth"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "pawkit-core",
  "windows",
@@ -2180,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "pawkit-plugin-calendar"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2197,7 +2206,7 @@ dependencies = [
 
 [[package]]
 name = "pawkit-plugin-clipboard"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "clipboard-win",
@@ -2210,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "pawkit-plugin-lyrics"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2223,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "pawkit-plugin-mail-otp"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2239,15 +2248,24 @@ dependencies = [
 
 [[package]]
 name = "pawkit-plugin-messenger"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "pawkit-core",
  "windows",
 ]
 
 [[package]]
+name = "pawkit-plugin-perf-monitor"
+version = "0.3.0"
+dependencies = [
+ "pawkit-core",
+ "serde",
+ "windows",
+]
+
+[[package]]
 name = "pawkit-plugin-stock-watch"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -2260,10 +2278,11 @@ dependencies = [
 
 [[package]]
 name = "pawkit-plugin-weather"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "keyring",
  "pawkit-core",
  "serde",
  "serde_json",

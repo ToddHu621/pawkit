@@ -70,6 +70,10 @@ impl PawPanelState {
                 };
                 u8::from(settings.stock_watch.enabled) | (sub << 1)
             }
+            PawTab::Perf => u8::from(
+                settings.perf_monitor_enabled
+                    && !settings.disabled_plugins.contains("perf-monitor"),
+            ),
             PawTab::Toolbox => self.toolbox_state.size_substate_low_byte(),
             _ => 0,
         };
@@ -133,6 +137,7 @@ impl PawPanelState {
             | PawTab::Care
             | PawTab::Wireless
             | PawTab::Toolbox => STANDARD_PANEL_HEIGHT * d_s,
+            PawTab::Perf => perf_tab::PERF_PANEL_HEIGHT * d_s,
             PawTab::Water => {
                 if self.water_beads_view {
                     230.0 * d_s
@@ -352,6 +357,15 @@ impl PawPanelState {
                     STANDARD_PANEL_HEIGHT
                 } else {
                     246.0
+                }
+            }
+            PawTab::Perf => {
+                if !settings.perf_monitor_enabled
+                    || settings.disabled_plugins.contains("perf-monitor")
+                {
+                    STANDARD_PANEL_HEIGHT
+                } else {
+                    perf_tab::PERF_PANEL_HEIGHT
                 }
             }
             PawTab::Toolbox => STANDARD_PANEL_HEIGHT,

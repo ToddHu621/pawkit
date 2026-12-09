@@ -418,3 +418,27 @@ fn stationary_or_broken_contacts_do_not_sow_or_stamp() {
     );
     assert!(scene.is_empty());
 }
+
+#[test]
+fn paused_right_to_left_rail_walk_keeps_earlier_pawprints_alive_across_pause() {
+    let mut scene = TrailScene::default();
+    let top = TrailSurface::Top;
+    // Cat starts walking right-to-left near the right corner.
+    scene.segment(top, [970.0, 0.0], [720.0, 0.0], BOTH, 1.0, 0.0, true, false);
+    // Transient rail pause (e.g. tooltip or screenshot overlay) lasts 5 seconds, calling touch_active_path instead of break_path.
+    scene.touch_active_path(5.0);
+    // Walk resumes continuously to the left end over another 6 seconds (total 11s > PRINT_IDLE_SECONDS).
+    scene.segment(top, [720.0, 0.0], [100.0, 0.0], BOTH, 1.0, 11.0, true, false);
+    scene.expire_prints(11.0);
+    let anchors: Vec<f32> = scene.prints[top.index()]
+        .buckets
+        .values()
+        .flatten()
+        .map(|p| p.anchor[0])
+        .collect();
+    assert!(
+        anchors.iter().any(|&x| x > 900.0),
+        "right-edge starting pawprints must stay alive until the whole rail walk finishes"
+    );
+    assert!(anchors.iter().any(|&x| x < 150.0));
+}

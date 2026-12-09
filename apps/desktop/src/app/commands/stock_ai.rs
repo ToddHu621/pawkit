@@ -269,8 +269,8 @@ impl CompanionApp {
                     format!("ai-session:test:{}", now.timestamp_millis()),
                     NotifyCategory::AiSession,
                     NotifyPriority::High,
-                    "AI 任务已完成（测试提醒）",
-                    "顶部胶囊与桌宠提醒链路工作正常 · 点击查看 AI 面板",
+                    "AI 任务结束 · 示例",
+                    "报告已经完成，可以回到原会话查看。",
                     10.0,
                 );
                 item.cooldown_secs = 0.0;

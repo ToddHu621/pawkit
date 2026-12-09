@@ -12,6 +12,7 @@ pub mod extra_agents;
 pub mod hook_installer;
 pub mod kiro;
 pub mod model;
+pub mod notice;
 pub mod service;
 pub mod sqlite_ro;
 pub mod watcher_win;
@@ -39,6 +40,10 @@ pub use model::{
     SessionPhase, SessionTransition,
 };
 pub use service::AiSessionService;
+pub use notice::{
+    extract_explicit_summary, first_notice_sentence, plain_excerpt, ProviderNoticePreference,
+    SessionNotice, SessionNoticeKind,
+};
 pub use sqlite_ro::{db_fingerprint, ReadOnlySqlite, SqlParam, SqliteRow};
 pub use wpn_toasts::{
     classify_ai_toast, extract_toast_texts, match_ai_primary_id, unescape_xml_entities,

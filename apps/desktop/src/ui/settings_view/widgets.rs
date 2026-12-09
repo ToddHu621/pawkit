@@ -3,9 +3,14 @@
 mod base;
 mod desktop_preview;
 mod overview_controls;
+mod studio_helpers;
 mod theme_swatches;
 mod v2_rows;
 mod v3_expand;
+
+pub(crate) use studio_helpers::{
+    collapsible_drawer_header, paint_preview_notch_shell, render_installed_theme_pack_chips,
+};
 
 pub(in crate::ui) use base::{settings_card, settings_card_with_action};
 pub(super) use base::{
@@ -15,8 +20,8 @@ pub(super) use base::{
 };
 
 pub(super) use v2_rows::{
-    amber_tint, paint_row_icon, purple_tint, v2_alert_banner, v2_card_frame, v2_nav_row,
-    v2_row_divider, v2_section_header, RowBadge, RowIcon,
+    amber_tint, paint_row_icon, purple_tint, v2_alert_strip_row, v2_card_frame, v2_nav_row,
+    v2_row_divider, v2_section_header, AlertRowAction, RowBadge, RowIcon,
 };
 #[allow(unused_imports)]
 pub(super) use v2_rows::{v2_control_nav_row, v2_switch_nav_row};

@@ -422,7 +422,17 @@ fn toolbox_store_backward_compatible_with_legacy_json_and_persists_salary_and_mu
     assert!(!ToolboxTool::Notes.plugin_meta().has_capsule);
 
     // Verify ToolboxTool enum registrations & TOOL_SPECS alignment
-    assert_eq!(ToolboxTool::ALL.len(), 6);
+    assert_eq!(ToolboxTool::ALL.len(), 8);
+    assert_eq!(
+        ToolboxTool::from_plugin_id("toolbox-screenshot"),
+        Some(ToolboxTool::Screenshot)
+    );
+    assert_eq!(
+        ToolboxTool::from_plugin_id("toolbox-window-pin"),
+        Some(ToolboxTool::WindowPin)
+    );
+    assert!(ToolboxTool::WindowPin.plugin_meta().has_capsule);
+    assert!(ToolboxTool::WindowPin.plugin_meta().has_settings);
     assert_eq!(
         ToolboxTool::from_plugin_id("toolbox-salary"),
         Some(ToolboxTool::Salary)

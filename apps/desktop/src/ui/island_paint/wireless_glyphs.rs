@@ -21,7 +21,7 @@ pub fn paint_wireless_device_glyph(
     let at = |x: f32, y: f32| Pos2::new(center.x + x * r, center.y + y * r);
 
     match kind {
-        BtDeviceKind::Headphones | BtDeviceKind::OpenEar | BtDeviceKind::Bone => {
+        BtDeviceKind::Headphones | BtDeviceKind::Bone => {
             // 经典头戴式耳机（Lucide / SF Symbols 比例）：圆润半圆头梁 + 柔和半透明胶囊耳罩 + 内侧柔垫装饰线
             let arch_c = at(0.0, 0.06);
             let arch_r = r * 0.72;
@@ -94,6 +94,23 @@ pub fn paint_wireless_device_glyph(
                     Vec2::new(cush_w, cup_h * 0.58),
                 );
                 painter.rect_filled(cush, cush_w * 0.5, fade_alpha(color, 0.52));
+            }
+        }
+        BtDeviceKind::OpenEar => {
+            // 开放式耳夹耳机（如 Bose Ultra Open / 华为 FreeClip）：流线 C 形声学耳桥 + 球形发声豆 + 胶囊电池仓体
+            let cuff_c = at(-0.04, 0.02);
+            let cuff_r = r * 0.56;
+            stroke_arc(painter, cuff_c, cuff_r, -PI * 0.68, PI * 0.68, sw * 1.05, color);
+            let bead_c = at(-0.34, -0.44);
+            let bead_r = (r * 0.24).max(1.7);
+            painter.circle_filled(bead_c, bead_r, soft);
+            painter.circle_stroke(bead_c, bead_r, st);
+            let barrel = Rect::from_center_size(at(-0.30, 0.44), Vec2::new(r * 0.44, r * 0.34));
+            let barrel_rad = r * 0.16;
+            painter.rect_filled(barrel.shrink(sw * 0.25), barrel_rad, soft);
+            painter.rect_stroke(barrel, barrel_rad, st, StrokeKind::Inside);
+            if r >= 10.5 {
+                painter.circle_filled(bead_c, (r * 0.085).max(0.95), color);
             }
         }
         BtDeviceKind::EarbudsStem | BtDeviceKind::EarbudsStemTips => {
@@ -451,4 +468,46 @@ pub fn paint_wireless_device_glyph(
             ));
         }
     }
+}
+
+/// 真无线耳机充电仓纯矢量图标（圆润充电盒轮廓 + 上盖分缝 + 状态指示灯）。
+pub fn paint_earbud_case_glyph(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    color: Color32,
+) {
+    let r = radius.max(3.0);
+    let sw = (r * 0.16).clamp(1.05, 2.0);
+    let thin_sw = (r * 0.12).clamp(0.9, 1.5);
+    let st = Stroke::new(sw, color);
+    let thin = Stroke::new(thin_sw, fade_alpha(color, 0.78));
+    let soft = fade_alpha(color, 0.22);
+
+    let body = Rect::from_center_size(center, Vec2::new(r * 1.44, r * 1.22));
+    let rad = r * 0.36;
+    painter.rect_filled(body.shrink(sw * 0.35), rad, soft);
+    painter.rect_stroke(body, rad, st, StrokeKind::Inside);
+
+    // 盒盖接缝线 + 中央按扣凹槽
+    let seam_y = center.y - r * 0.14;
+    painter.line_segment(
+        [
+            Pos2::new(body.left() + sw * 0.55, seam_y),
+            Pos2::new(body.right() - sw * 0.55, seam_y),
+        ],
+        thin,
+    );
+    let latch = Rect::from_center_size(
+        Pos2::new(center.x, seam_y),
+        Vec2::new(r * 0.36, (r * 0.12).max(1.2)),
+    );
+    painter.rect_filled(latch, latch.height() * 0.5, color);
+
+    // 盒身指示灯
+    painter.circle_filled(
+        Pos2::new(center.x, center.y + r * 0.24),
+        (r * 0.105).clamp(1.0, 1.9),
+        color,
+    );
 }

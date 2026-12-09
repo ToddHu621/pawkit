@@ -5,8 +5,16 @@
 //! - 功能或联网关闭时后台线程完全休眠，0 网络请求、0 空转。
 
 pub mod caldav;
+pub mod local_create;
 
 pub use caldav::{CalDavAccountConfig, CalDavError, CalDavProvider};
+pub use local_create::{
+    compute_calendar_params_hash, create_local_event_at, format_event_receipt_summary,
+    format_event_receipt_summary_for_event, load_local_json_events_at, remove_local_event_at,
+    save_local_json_events_at, undo_external_local_event_at, zh_weekday, CalendarDeletionTombstone,
+    CalendarOriginKey, CreateLocalEventError, CreateLocalEventOutcome, CreateLocalEventRequest,
+    UndoLocalCalendarOutcome,
+};
 
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -127,6 +135,62 @@ impl MeetingProvider {
     }
 }
 
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
+/// 单条日程的提醒模式（完整覆盖「继承默认 / 关闭不提醒 / 准时 / 提前 N 分钟」四种语义）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CalendarReminderChoice {
+    /// 未单独指定，继承全局默认提前分钟数（`reminder_mins: None, remind_at_start: false`）。
+    #[default]
+    InheritDefault,
+    /// 显式关闭提醒（`reminder_mins: Some(0), remind_at_start: false`，兼容外部接口 `0 = 关闭`）。
+    Disabled,
+    /// 准时到点提醒（`reminder_mins: Some(0), remind_at_start: true`）。
+    OnTime,
+    /// 提前指定分钟提醒（`1..=120`）。
+    BeforeMinutes(u32),
+}
+
+impl CalendarReminderChoice {
+    pub fn from_fields(reminder_mins: Option<u32>, remind_at_start: bool) -> Self {
+        if remind_at_start {
+            Self::OnTime
+        } else {
+            match reminder_mins {
+                None => Self::InheritDefault,
+                Some(0) => Self::Disabled,
+                Some(m) => Self::BeforeMinutes(m.min(120)),
+            }
+        }
+    }
+
+    pub fn into_fields(self) -> (Option<u32>, bool) {
+        match self {
+            Self::InheritDefault => (None, false),
+            Self::Disabled => (Some(0), false),
+            Self::OnTime | Self::BeforeMinutes(0) => (Some(0), true),
+            Self::BeforeMinutes(m) => (Some(m.min(120)), false),
+        }
+    }
+
+    /// 解析实际提前触发的分钟数：`None` 表示不触发，`Some(0)` 表示准时触发，`Some(m)` 表示提前 `m` 分钟触发。
+    pub fn effective_lead_mins(self, all_day: bool, default_remind_mins: u32) -> Option<u32> {
+        if all_day {
+            return None;
+        }
+        match self {
+            Self::InheritDefault => {
+                (default_remind_mins > 0).then_some(default_remind_mins.min(120))
+            }
+            Self::Disabled => None,
+            Self::OnTime | Self::BeforeMinutes(0) => Some(0),
+            Self::BeforeMinutes(m) => Some(m.min(120)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarEvent {
     pub uid: String,
@@ -137,11 +201,33 @@ pub struct CalendarEvent {
     pub location: String,
     pub source: CalendarSource,
     pub reminder_mins: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remind_at_start: bool,
     #[serde(default)]
     pub meeting_provider: MeetingProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_key: Option<CalendarOriginKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub user_modified: bool,
 }
 
 impl CalendarEvent {
+    pub fn reminder_choice(&self) -> CalendarReminderChoice {
+        CalendarReminderChoice::from_fields(self.reminder_mins, self.remind_at_start)
+    }
+
+    pub fn set_reminder_choice(&mut self, choice: CalendarReminderChoice) {
+        let (mins, at_start) = choice.into_fields();
+        self.reminder_mins = mins;
+        self.remind_at_start = at_start;
+    }
+
+    pub fn effective_reminder_lead_mins(&self, default_remind_mins: u32) -> Option<u32> {
+        self.reminder_choice()
+            .effective_lead_mins(self.all_day, default_remind_mins)
+    }
     pub fn meeting_provider(&self) -> MeetingProvider {
         if self.meeting_provider == MeetingProvider::General {
             MeetingProvider::from_invite(&[&self.location, &self.title])
@@ -315,25 +401,11 @@ fn local_calendar_path() -> PathBuf {
 }
 
 pub fn load_local_json_events() -> Result<Vec<CalendarEvent>, String> {
-    let path = local_calendar_path();
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("读取本机日程失败：{e}")),
-    };
-    let mut events: Vec<CalendarEvent> =
-        serde_json::from_slice(&bytes).map_err(|e| format!("解析本机日程失败：{e}"))?;
-    for ev in &mut events {
-        ev.source = CalendarSource::LocalJson;
-    }
-    Ok(events)
+    local_create::load_local_json_events_at(&local_calendar_path())
 }
 
 pub fn save_local_json_events(events: &[CalendarEvent]) -> Result<(), String> {
-    let path = local_calendar_path();
-    let data = serde_json::to_vec_pretty(events).map_err(|e| format!("序列化失败：{e}"))?;
-    pawkit_core::fs_util::atomic_write(&path, &data)
-        .map_err(|e| format!("保存本机日程失败：{e}"))
+    local_create::save_local_json_events_at(&local_calendar_path(), events)
 }
 
 // ==================== ICS 解析与重复日程展开 ====================
@@ -580,7 +652,11 @@ fn expand_vevent(
         location: location.clone(),
         source,
         reminder_mins: None,
+        remind_at_start: false,
         meeting_provider,
+        origin_key: None,
+        created_by: None,
+        user_modified: false,
     };
 
     let Some((rrule_str, _)) = get("RRULE") else {
@@ -768,8 +844,10 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 
 // ==================== 后台日程服务 ====================
 
+type ActiveServiceList = Mutex<Vec<(u64, Sender<CalendarCmd>)>>;
+
 static NEXT_SERVICE_ID: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_SERVICES: OnceLock<Mutex<Vec<(u64, Sender<CalendarCmd>)>>> = OnceLock::new();
+static ACTIVE_SERVICES: OnceLock<ActiveServiceList> = OnceLock::new();
 
 fn register_service_sender(id: u64, tx: Sender<CalendarCmd>) {
     let list = ACTIVE_SERVICES.get_or_init(|| Mutex::new(Vec::new()));
@@ -836,6 +914,8 @@ enum CalendarCmd {
     RefreshNow,
     Shutdown,
 }
+
+static LOCAL_CALENDAR_IO_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct CalendarService {
     id: u64,
@@ -1040,6 +1120,7 @@ impl CalendarService {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_local_event(
         &self,
         uid: Option<String>,
@@ -1049,6 +1130,29 @@ impl CalendarService {
         all_day: bool,
         location: String,
         reminder_mins: Option<u32>,
+    ) -> Result<String, String> {
+        let choice = CalendarReminderChoice::from_fields(reminder_mins, false);
+        self.upsert_local_event_with_choice(
+            uid,
+            title,
+            start_unix,
+            end_unix,
+            all_day,
+            location,
+            choice,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_local_event_with_choice(
+        &self,
+        uid: Option<String>,
+        title: String,
+        start_unix: i64,
+        end_unix: Option<i64>,
+        all_day: bool,
+        location: String,
+        reminder_choice: CalendarReminderChoice,
     ) -> Result<String, String> {
         let title = title.trim().to_string();
         if title.is_empty() {
@@ -1066,11 +1170,25 @@ impl CalendarService {
                 None
             }
         });
+        let (reminder_mins, remind_at_start) = reminder_choice.into_fields();
         let meeting_provider = MeetingProvider::from_invite(&[location.as_str(), title.as_str()]);
+        let _write_guard = LOCAL_CALENDAR_IO_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut events = load_local_json_events()?;
         let target_uid = uid.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
         let resolved_uid = if let Some(existing_uid) = target_uid {
             if let Some(ev) = events.iter_mut().find(|e| e.uid == existing_uid) {
+                let is_external = ev.origin_key.is_some() || ev.created_by.is_some();
+                let changed = ev.title != title
+                    || ev.start_unix != start_unix
+                    || ev.end_unix != end_unix
+                    || ev.all_day != all_day
+                    || ev.location != location
+                    || ev.reminder_choice() != reminder_choice;
+                if is_external && changed {
+                    ev.user_modified = true;
+                }
                 ev.title = title;
                 ev.start_unix = start_unix;
                 ev.end_unix = end_unix;
@@ -1078,6 +1196,7 @@ impl CalendarService {
                 ev.location = location;
                 ev.source = CalendarSource::LocalJson;
                 ev.reminder_mins = reminder_mins;
+                ev.remind_at_start = remind_at_start;
                 ev.meeting_provider = meeting_provider;
             } else {
                 events.push(CalendarEvent {
@@ -1089,7 +1208,11 @@ impl CalendarService {
                     location,
                     source: CalendarSource::LocalJson,
                     reminder_mins,
+                    remind_at_start,
                     meeting_provider,
+                    origin_key: None,
+                    created_by: None,
+                    user_modified: false,
                 });
             }
             existing_uid
@@ -1108,7 +1231,11 @@ impl CalendarService {
                 location,
                 source: CalendarSource::LocalJson,
                 reminder_mins,
+                remind_at_start,
                 meeting_provider,
+                origin_key: None,
+                created_by: None,
+                user_modified: false,
             });
             new_uid
         };
@@ -1144,12 +1271,48 @@ impl CalendarService {
         .map(|_| ())
     }
 
+    /// 显式创建一条本机日程（串行加锁、不走 upsert 语义、支持 `origin_key` 幂等与星期回执）。
+    pub fn create_local_event(
+        &self,
+        req: CreateLocalEventRequest,
+        default_remind_mins: u32,
+    ) -> Result<CreateLocalEventOutcome, CreateLocalEventError> {
+        let _write_guard = LOCAL_CALENDAR_IO_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (outcome, events) = local_create::create_local_event_at(
+            &local_calendar_path(),
+            &local_create::local_calendar_tombstones_path(),
+            req,
+            default_remind_mins,
+            Utc::now().timestamp(),
+        )?;
+        if outcome.state == "saved" {
+            if let Ok(mut notified) = self.notified_keys.lock() {
+                let prefix = format!("cal:{}|", outcome.uid);
+                notified.retain(|k| !k.starts_with(&prefix));
+            }
+            self.apply_local_events_immediate(&events);
+            self.refresh_now();
+        }
+        Ok(outcome)
+    }
+
     pub fn remove_local_event(&self, uid: &str) -> Result<(), String> {
-        let mut events = load_local_json_events()?;
-        let prev = events.len();
-        events.retain(|e| e.uid != uid);
-        if events.len() != prev {
-            save_local_json_events(&events)?;
+        self.remove_local_event_returning_title(uid).map(|_| ())
+    }
+
+    pub fn remove_local_event_returning_title(&self, uid: &str) -> Result<Option<String>, String> {
+        let _write_guard = LOCAL_CALENDAR_IO_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (removed_title, events) = local_create::remove_local_event_at(
+            &local_calendar_path(),
+            &local_create::local_calendar_tombstones_path(),
+            uid,
+            Utc::now().timestamp(),
+        )?;
+        if removed_title.is_some() {
             if let Ok(mut notified) = self.notified_keys.lock() {
                 let prefix = format!("cal:{uid}|");
                 notified.retain(|k| !k.starts_with(&prefix));
@@ -1157,7 +1320,35 @@ impl CalendarService {
             self.apply_local_events_immediate(&events);
             self.refresh_now();
         }
-        Ok(())
+        Ok(removed_title)
+    }
+
+    pub fn undo_external_local_event(
+        &self,
+        uid: &str,
+        force: bool,
+        default_remind_mins: u32,
+    ) -> Result<UndoLocalCalendarOutcome, String> {
+        let _write_guard = LOCAL_CALENDAR_IO_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (outcome, events) = local_create::undo_external_local_event_at(
+            &local_calendar_path(),
+            &local_create::local_calendar_tombstones_path(),
+            uid,
+            force,
+            default_remind_mins,
+            Utc::now().timestamp(),
+        )?;
+        if matches!(outcome, UndoLocalCalendarOutcome::Removed { .. }) {
+            if let Ok(mut notified) = self.notified_keys.lock() {
+                let prefix = format!("cal:{uid}|");
+                notified.retain(|k| !k.starts_with(&prefix));
+            }
+            self.apply_local_events_immediate(&events);
+            self.refresh_now();
+        }
+        Ok(outcome)
     }
 
     pub fn snapshot(&self) -> Arc<CalendarSnapshot> {
@@ -1181,13 +1372,10 @@ impl CalendarService {
         prune_notified_keys(&mut notified, &snap.events, now_unix);
         let mut due = Vec::new();
         for ev in &snap.events {
-            if ev.all_day {
+            let Some(lead_u32) = ev.effective_reminder_lead_mins(default_remind_mins) else {
                 continue;
-            }
-            let lead_mins = ev.reminder_mins.unwrap_or(default_remind_mins).min(120) as i64;
-            if lead_mins == 0 {
-                continue;
-            }
+            };
+            let lead_mins = i64::from(lead_u32);
             let secs_left = ev.start_unix - now_unix;
             if secs_left <= lead_mins * 60 && secs_left >= -60 {
                 let dedup_key = format!("cal:{}|{}", ev.uid, ev.start_unix);
@@ -1233,7 +1421,13 @@ fn sync_calendar_once(cfg: &CalendarConfig, net_counter: &AtomicU64) -> Calendar
     let mut last_err: Option<String> = None;
     let mut auth_required = false;
 
-    if let Ok(local_evs) = load_local_json_events() {
+    let local_evs_res = {
+        let _io_guard = LOCAL_CALENDAR_IO_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        load_local_json_events()
+    };
+    if let Ok(local_evs) = local_evs_res {
         if !local_evs.is_empty() {
             has_local_source = true;
         }
@@ -1642,7 +1836,11 @@ END:VCALENDAR\r
             location: String::new(),
             source: CalendarSource::LocalJson,
             reminder_mins: None,
+            remind_at_start: false,
             meeting_provider: MeetingProvider::General,
+            origin_key: None,
+            created_by: None,
+            user_modified: false,
         };
         let timed_ev = CalendarEvent {
             uid: "tm-1".into(),
@@ -1653,7 +1851,11 @@ END:VCALENDAR\r
             location: String::new(),
             source: CalendarSource::LocalJson,
             reminder_mins: Some(10),
+            remind_at_start: false,
             meeting_provider: MeetingProvider::General,
+            origin_key: None,
+            created_by: None,
+            user_modified: false,
         };
         assert_eq!(event_days(&all_day_ev), Some((nov, nov)));
         assert!(occurs_on(&all_day_ev, nov));
@@ -1716,7 +1918,11 @@ END:VCALENDAR\r
                 location: String::new(),
                 source: CalendarSource::LocalJson,
                 reminder_mins: Some(10),
+                remind_at_start: false,
                 meeting_provider: MeetingProvider::General,
+                origin_key: None,
+                created_by: None,
+                user_modified: false,
             });
         }
         prune_notified_keys(&mut notified, &events, now);

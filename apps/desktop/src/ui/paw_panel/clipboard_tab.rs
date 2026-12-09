@@ -3,6 +3,7 @@
 use super::assistant_tabs::{fit_single_line_galley, mix_tint};
 use super::*;
 use crate::assist::safe_clipboard::{ClipEntry, ClipImage};
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::island_paint::{self, effective_page_preset, page_domain_colors};
 use crate::ui::settings_view::SettingsSection;
 use crate::ui::theme::{tfont, tfont_w, Surface, TypeRole};
@@ -81,24 +82,27 @@ pub(super) enum ClipFilter {
     #[default]
     All,
     Favorites,
+    Snippets,
     Links,
     Code,
     Images,
 }
 
 impl ClipFilter {
-    const OPTIONS: [(Self, &'static str); 5] = [
-        (Self::All, "全部"),
-        (Self::Favorites, "常用"),
-        (Self::Links, "链接"),
-        (Self::Code, "代码"),
-        (Self::Images, "图片"),
+    const OPTIONS: [(Self, &'static str, &'static str); 6] = [
+        (Self::All, "全部", "All"),
+        (Self::Favorites, "常用", "Favs"),
+        (Self::Snippets, "短语", "Snips"),
+        (Self::Links, "链接", "Links"),
+        (Self::Code, "代码", "Code"),
+        (Self::Images, "图片", "Pics"),
     ];
 
     pub(super) fn matches(self, item: &ClipEntry) -> bool {
         match self {
             Self::All => true,
             Self::Favorites => item.pinned,
+            Self::Snippets => false,
             Self::Links => {
                 item.image.is_none()
                     && matches!(classify_clip_text(&item.text), ClipKind::Url { .. })
@@ -167,11 +171,13 @@ impl ClipboardTab {
 
 #[derive(Clone, Copy)]
 enum RowAction {
-    Copy,
+    Activate,
+    CopyOnly,
     Favorite,
     Remove,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn clip_pill_btn(
     ui: &mut egui::Ui,
     label: &str,
@@ -227,11 +233,13 @@ impl PawPanelState {
         theme: ClipboardPageTheme,
         s: f32,
     ) -> bool {
+        let loc = active_locale(ui.ctx());
         let width = ui.available_width();
         let (bar, _) = ui.allocate_exact_size(Vec2::new(width, 24.0 * s), Sense::hover());
         let tab_w = ((width - 78.0 * s).max(150.0 * s) / ClipFilter::OPTIONS.len() as f32)
             .min(41.0 * s);
-        for (i, (filter, label)) in ClipFilter::OPTIONS.into_iter().enumerate() {
+        for (i, (filter, zh_label, en_label)) in ClipFilter::OPTIONS.into_iter().enumerate() {
+            let label = l_loc(loc, zh_label, en_label);
             let selected = self.clipboard_tab.filter == filter;
             let cell = Rect::from_min_size(
                 bar.min + Vec2::new(i as f32 * tab_w, 0.0),
@@ -289,8 +297,10 @@ impl PawPanelState {
         let right_edge = bar.right() - 4.0 * s;
         if self.clipboard_tab.confirm_clear && can_clear {
             // 原地轻量二次确认（确认删除 / 取消），避免弹出突兀白底系统菜单
+            let cancel_lbl = l_loc(loc, "取消", "Cancel");
+            let confirm_lbl = l_loc(loc, "确认清空", "Clear");
             let cancel_g = ui.painter().layout_no_wrap(
-                "取消".into(),
+                cancel_lbl.into(),
                 tfont_w(Surface::Panel, TypeRole::Caption, Weight::Regular, s),
                 theme.secondary,
             );
@@ -303,7 +313,7 @@ impl PawPanelState {
                 .interact(cancel_rect, ui.id().with("clip_clear_cancel"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             cancel_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "取消")
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, cancel_lbl)
             });
             let cancel_ink = if cancel_resp.hovered() || cancel_resp.has_focus() {
                 theme.primary
@@ -318,7 +328,7 @@ impl PawPanelState {
                 );
             }
             let cancel_g = ui.painter().layout_no_wrap(
-                "取消".into(),
+                cancel_lbl.into(),
                 tfont_w(Surface::Panel, TypeRole::Caption, Weight::Regular, s),
                 cancel_ink,
             );
@@ -330,7 +340,7 @@ impl PawPanelState {
             );
 
             let confirm_g = ui.painter().layout_no_wrap(
-                "确认清空".into(),
+                confirm_lbl.into(),
                 tfont(Surface::Panel, TypeRole::Caption, s),
                 theme.danger,
             );
@@ -347,7 +357,7 @@ impl PawPanelState {
                 )
                 .on_hover_cursor(CursorIcon::PointingHand);
             confirm_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "确认清空")
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, confirm_lbl)
             });
             if confirm_resp.hovered() || confirm_resp.has_focus() {
                 ui.painter().rect_filled(
@@ -371,8 +381,9 @@ impl PawPanelState {
                 ui.ctx().request_repaint();
             }
         } else {
+            let clear_all_lbl = l_loc(loc, "删除全部", "Clear All");
             let measure = ui.painter().layout_no_wrap(
-                "删除全部".into(),
+                clear_all_lbl.into(),
                 tfont_w(Surface::Panel, TypeRole::Caption, Weight::Regular, s),
                 theme.secondary,
             );
@@ -388,7 +399,7 @@ impl PawPanelState {
             };
             let resp = ui.interact(btn_rect, ui.id().with("clip_clear_all"), sense);
             resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, can_clear, "删除全部")
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, can_clear, clear_all_lbl)
             });
             let hovered = can_clear && (resp.hovered() || resp.has_focus());
             let ink = if !can_clear {
@@ -406,7 +417,7 @@ impl PawPanelState {
                 );
             }
             let g = ui.painter().layout_no_wrap(
-                "删除全部".into(),
+                clear_all_lbl.into(),
                 tfont_w(Surface::Panel, TypeRole::Caption, Weight::Regular, s),
                 ink,
             );
@@ -433,6 +444,7 @@ impl PawPanelState {
         close_now: &mut bool,
         out: &mut PawFrameOutput,
     ) {
+        let loc = active_locale(ui.ctx());
         let s = active_drawer_scale(ui.ctx());
         let skin = active_desktop_skin(ui.ctx());
         let dom = island_paint::page_domain_colors(PawTab::Clipboard, &skin);
@@ -454,7 +466,7 @@ impl PawPanelState {
             );
             let g_head = fit_single_line_galley(
                 ui.painter(),
-                "随时找回复制过的内容",
+                l_loc(loc, "随时找回复制过的内容", "Find anything you copied"),
                 tfont_w(Surface::Panel, TypeRole::Headline, Weight::Bold, s),
                 skin.text_primary,
                 inner_w,
@@ -470,7 +482,11 @@ impl PawPanelState {
             );
             let g_sub = fit_single_line_galley(
                 ui.painter(),
-                "本机留存 · 自动跳过密码管理器敏感项",
+                l_loc(
+                    loc,
+                    "本机留存 · 自动跳过密码管理器敏感项",
+                    "Local only · Skips password managers",
+                ),
                 tfont(Surface::Panel, TypeRole::Footnote, s),
                 skin.text_muted,
                 inner_w,
@@ -499,7 +515,7 @@ impl PawPanelState {
                         ui.spacing_mut().item_spacing.x = 8.0 * s;
                         if clip_pill_btn(
                             ui,
-                            "去开启剪贴板记录",
+                            l_loc(loc, "去开启剪贴板记录", "Enable Clipboard"),
                             TypeRole::Callout,
                             Weight::Medium,
                             btn_h,
@@ -516,7 +532,7 @@ impl PawPanelState {
                                 .push(StageCommand::SetSafeClipboardEnabled(true));
                         }
                         let g_set = ui.painter().layout_no_wrap(
-                            "设置".into(),
+                            l_loc(loc, "设置", "Settings").into(),
                             tfont(Surface::Panel, TypeRole::Footnote, s),
                             skin.text_muted,
                         );
@@ -561,6 +577,201 @@ impl PawPanelState {
         ui.add_space(2.0 * s);
 
         let filter = self.clipboard_tab.filter;
+        if filter == ClipFilter::Snippets {
+            let snippets = &body.settings.clipboard_snippets;
+            if snippets.is_empty() {
+                let avail_w = ui.available_width().max(140.0 * s);
+                let (er, _) = ui.allocate_exact_size(Vec2::new(avail_w, 96.0 * s), Sense::hover());
+                let inner_w = (er.width() - 18.0 * s).max(60.0);
+                island_paint::paint_clipboard_icon(
+                    ui.painter(),
+                    Pos2::new(er.center().x, er.top() + 18.0 * s),
+                    22.0 * s,
+                    skin.text_secondary,
+                    dom.chip_bg,
+                );
+                let g_h = fit_single_line_galley(
+                    ui.painter(),
+                    l_loc(loc, "还没有保存常用短语", "No saved snippets yet"),
+                    tfont(Surface::Panel, TypeRole::Headline, s),
+                    skin.text_primary,
+                    inner_w,
+                );
+                paint_crisp_galley(
+                    ui.painter(),
+                    Pos2::new(er.center().x - g_h.size().x * 0.5, er.top() + 38.0 * s),
+                    g_h,
+                    skin.text_primary,
+                );
+                let g_s = fit_single_line_galley(
+                    ui.painter(),
+                    l_loc(
+                        loc,
+                        "可在「设置 → 常用工具 → 复制记录」添加常用回复、地址或邮箱",
+                        "Add quick replies, addresses, or emails in Settings",
+                    ),
+                    tfont(Surface::Panel, TypeRole::Footnote, s),
+                    skin.text_muted,
+                    inner_w,
+                );
+                paint_crisp_galley(
+                    ui.painter(),
+                    Pos2::new(er.center().x - g_s.size().x * 0.5, er.top() + 55.0 * s),
+                    g_s,
+                    skin.text_muted,
+                );
+                let row_r = Rect::from_min_size(
+                    Pos2::new(er.left(), er.bottom() - 22.0 * s),
+                    Vec2::new(er.width(), 20.5 * s),
+                );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_r), |ui| {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                        if clip_pill_btn(
+                            ui,
+                            l_loc(loc, "去添加短语", "Add Snippet"),
+                            TypeRole::Caption,
+                            Weight::Medium,
+                            20.5 * s,
+                            10.0 * s,
+                            dom.chip_bg,
+                            dom.chip_hover,
+                            skin.text_primary,
+                            s,
+                        )
+                        .clicked()
+                        {
+                            out.commands.push(StageCommand::OpenSettingsSection(
+                                SettingsSection::Clipboard,
+                            ));
+                            *close_now = true;
+                        }
+                    });
+                });
+                return;
+            }
+            let row_h = CLIP_ROW_HEIGHT * s;
+            let mut picked_snippet: Option<(String, bool)> = None;
+            let scroll_out = egui::ScrollArea::vertical()
+                .id_salt("peeko_clipboard_snippets")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .max_height(row_h * CLIP_VISIBLE_ROWS as f32)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for snip in snippets {
+                        let row_w = ui.available_width();
+                        let (row, _) =
+                            ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+                        if !ui.is_rect_visible(row) {
+                            continue;
+                        }
+                        let row_hovered = ui.rect_contains_pointer(row);
+                        let copy_w = 28.0 * s;
+                        let body_rect = if row_hovered {
+                            Rect::from_min_max(
+                                row.min,
+                                Pos2::new(row.right() - copy_w, row.bottom()),
+                            )
+                        } else {
+                            row
+                        };
+                        let click = ui
+                            .interact(
+                                body_rect,
+                                ui.id().with(("clip_snip", &snip.id)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        paint_clip_divider(ui.painter(), row, theme, s);
+                        let cy = row.center().y;
+                        let label_text = if snip.title.trim().is_empty() {
+                            snip.text.lines().next().unwrap_or_default().to_owned()
+                        } else {
+                            format!(
+                                "{} · {}",
+                                snip.title.trim(),
+                                snip.text.lines().next().unwrap_or_default()
+                            )
+                        };
+                        let g = fit_single_line_galley(
+                            ui.painter(),
+                            &label_text,
+                            tfont(Surface::Panel, TypeRole::Body, s),
+                            theme.primary,
+                            (row.width() - 36.0 * s).max(40.0),
+                        );
+                        paint_crisp_galley(
+                            ui.painter(),
+                            Pos2::new(row.left() + 8.0 * s, cy - g.mesh_bounds.center().y),
+                            g,
+                            theme.primary,
+                        );
+                        if row_hovered {
+                            let copy_r = Rect::from_center_size(
+                                Pos2::new(row.right() - 14.0 * s, cy),
+                                Vec2::splat(22.0 * s),
+                            );
+                            let copy_resp = ui
+                                .interact(
+                                    copy_r,
+                                    ui.id().with(("clip_snip_copy", &snip.id)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if copy_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    copy_r,
+                                    6.0 * s,
+                                    theme.primary.gamma_multiply(0.11),
+                                );
+                            }
+                            paint_copy_icon(
+                                ui.painter(),
+                                copy_r.center(),
+                                6.0 * s,
+                                if copy_resp.hovered() {
+                                    theme.primary
+                                } else {
+                                    theme.secondary
+                                },
+                                s,
+                            );
+                            if copy_resp.clicked() {
+                                picked_snippet = Some((snip.text.clone(), false));
+                            }
+                        }
+                        if click.clicked() {
+                            picked_snippet =
+                                Some((snip.text.clone(), body.settings.clipboard_click_to_paste));
+                        }
+                    }
+                });
+            if scroll_out.content_size.y > scroll_out.inner_rect.height() + 1.0
+                && ui.rect_contains_pointer(scroll_out.inner_rect)
+            {
+                super::mark_panel_wheel_owned(ui.ctx());
+            }
+            if let Some((text, direct_paste)) = picked_snippet {
+                if direct_paste {
+                    out.commands.push(StageCommand::PasteBackClipboard(text));
+                } else if copy_from_history(&text) {
+                    out.commands.push(StageCommand::NotifyCopied(l_loc(
+                        loc,
+                        "已复制常用短语",
+                        "Snippet copied",
+                    )));
+                } else {
+                    out.commands.push(StageCommand::NotifyCopied(l_loc(
+                        loc,
+                        "复制失败，请重试",
+                        "Copy failed, try again",
+                    )));
+                }
+                *close_now = true;
+            }
+            return;
+        }
+
         let mut filtered = entries
             .iter()
             .filter(|entry| filter.matches(entry))
@@ -569,24 +780,45 @@ impl PawPanelState {
         if filtered.peek().is_none() {
             let (headline, subtitle) = match filter {
                 ClipFilter::All => (
-                    "复制过的文字会出现在这里",
-                    "本机留存 · 自动跳过密码管理器敏感项",
+                    l_loc(loc, "复制过的文字会出现在这里", "Copied items appear here"),
+                    l_loc(
+                        loc,
+                        "本机留存 · 自动跳过密码管理器敏感项",
+                        "Local only · Skips password managers",
+                    ),
                 ),
                 ClipFilter::Favorites => (
-                    "还没有收藏常用片段",
-                    "悬停记录点爱心收藏，清空历史时也会保留",
+                    l_loc(loc, "还没有收藏常用片段", "No favorite clips yet"),
+                    l_loc(
+                        loc,
+                        "悬停记录点爱心收藏，清空历史时也会保留",
+                        "Hover a clip and click ♥ to keep it when clearing",
+                    ),
                 ),
+                ClipFilter::Snippets => unreachable!(),
                 ClipFilter::Links => (
-                    "还没有收纳网页链接",
-                    "复制 http / https 网址后会自动归入此处",
+                    l_loc(loc, "还没有收纳网页链接", "No links saved yet"),
+                    l_loc(
+                        loc,
+                        "复制 http / https 网址后会自动归入此处",
+                        "Copied http/https URLs appear here",
+                    ),
                 ),
                 ClipFilter::Code => (
-                    "还没有收纳代码片段",
-                    "复制多行代码、JSON 或终端命令后自动归入此处",
+                    l_loc(loc, "还没有收纳代码片段", "No code snippets yet"),
+                    l_loc(
+                        loc,
+                        "复制多行代码、JSON 或终端命令后自动归入此处",
+                        "Multi-line code, JSON, or commands appear here",
+                    ),
                 ),
                 ClipFilter::Images => (
-                    "还没有收纳截图与图片",
-                    "截图或复制图片后会自动收纳并支持一键复制",
+                    l_loc(loc, "还没有收纳截图与图片", "No images saved yet"),
+                    l_loc(
+                        loc,
+                        "截图或复制图片后会自动收纳并支持一键复制",
+                        "Screenshots and copied images appear here",
+                    ),
                 ),
             };
             let show_reset = filter != ClipFilter::All && !entries.is_empty();
@@ -638,7 +870,7 @@ impl PawPanelState {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                         if clip_pill_btn(
                             ui,
-                            "查看全部记录",
+                            l_loc(loc, "查看全部记录", "Show All"),
                             TypeRole::Caption,
                             Weight::Medium,
                             20.5 * s,
@@ -715,23 +947,51 @@ impl PawPanelState {
                                 history.remove(pos);
                                 ui.ctx().request_repaint();
                             }
-                            RowAction::Copy => unreachable!(),
+                            RowAction::Activate | RowAction::CopyOnly => unreachable!(),
                         }
                     }
                     self.measured_tab_panel_h = None;
                 }
-                RowAction::Copy => {
+                RowAction::Activate => {
+                    let paste = body.settings.clipboard_click_to_paste;
+                    if let Some(image) = entry.image {
+                        out.commands.push(StageCommand::RestoreClipboardImage { image, paste });
+                    } else if paste {
+                        out.commands
+                            .push(StageCommand::PasteBackClipboard(entry.text));
+                    } else if copy_from_history(&entry.text) {
+                        out.commands.push(StageCommand::NotifyCopied(l_loc(
+                            loc,
+                            "已复制剪贴板内容",
+                            "Copied to clipboard",
+                        )));
+                    } else {
+                        out.commands.push(StageCommand::NotifyCopied(l_loc(
+                            loc,
+                            "复制失败，请重试",
+                            "Copy failed, try again",
+                        )));
+                    }
+                    *close_now = true;
+                }
+                RowAction::CopyOnly => {
                     if let Some(image) = entry.image {
                         out.commands.push(StageCommand::RestoreClipboardImage {
                             image,
                             paste: false,
                         });
                     } else if copy_from_history(&entry.text) {
-                        out.commands
-                            .push(StageCommand::NotifyCopied("已复制剪贴板内容"));
+                        out.commands.push(StageCommand::NotifyCopied(l_loc(
+                            loc,
+                            "已复制剪贴板内容",
+                            "Copied to clipboard",
+                        )));
                     } else {
-                        out.commands
-                            .push(StageCommand::NotifyCopied("复制失败，请重试"));
+                        out.commands.push(StageCommand::NotifyCopied(l_loc(
+                            loc,
+                            "复制失败，请重试",
+                            "Copy failed, try again",
+                        )));
                     }
                     *close_now = true;
                 }
@@ -769,6 +1029,22 @@ fn paint_clip_divider(painter: &egui::Painter, rect: Rect, theme: ClipboardPageT
     );
 }
 
+fn clip_time_label_loc(entry: &ClipEntry, now: i64, loc: AppLocale) -> String {
+    if !loc.is_english() {
+        return entry.time_label(now);
+    }
+    let Some(copied) = entry.copied_at else {
+        return entry.at.clone();
+    };
+    let minutes = now.saturating_sub(copied).max(0) / 60;
+    match minutes {
+        0 => "Now".into(),
+        1..=59 => format!("{minutes}m ago"),
+        60..=1439 => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1440),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clipboard_row(
     ui: &egui::Ui,
@@ -780,6 +1056,7 @@ fn clipboard_row(
     theme: ClipboardPageTheme,
     s: f32,
 ) -> Option<RowAction> {
+    let loc = active_locale(ui.ctx());
     let painter = ui.painter();
     let actions_w = 82.0 * s;
     let split_x = row.right() - actions_w;
@@ -794,7 +1071,11 @@ fn clipboard_row(
         .interact(body_rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     row_click.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "复制剪贴板记录")
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            l_loc(loc, "复制剪贴板记录", "Copy clip"),
+        )
     });
 
     // 取消整行高亮底色，仅保留清爽极细分割线
@@ -812,7 +1093,12 @@ fn clipboard_row(
     if let Some(image) = entry.image {
         paint_clip_thumbnail(painter, icon_center, image, texture, theme, s);
         job.append(
-            &format!("图片 {}×{}", image.width, image.height),
+            &format!(
+                "{} {}×{}",
+                l_loc(loc, "图片", "Image"),
+                image.width,
+                image.height
+            ),
             0.0,
             TextFormat::simple(font, theme.primary),
         );
@@ -862,7 +1148,7 @@ fn clipboard_row(
     if !row_hovered {
         let time = fit_single_line_galley(
             painter,
-            &entry.time_label(now),
+            &clip_time_label_loc(entry, now, loc),
             tfont(Surface::Panel, TypeRole::Footnote, s),
             theme.secondary,
             actions_w - 6.0 * s,
@@ -876,7 +1162,7 @@ fn clipboard_row(
             time,
             theme.secondary,
         );
-        return row_click.clicked().then_some(RowAction::Copy);
+        return row_click.clicked().then_some(RowAction::Activate);
     }
 
     // 悬停即展示 3 枚纯矢量图标按钮：爱心收藏 · 复制 · 删除
@@ -894,9 +1180,9 @@ fn clipboard_row(
             true,
             entry.pinned,
             if entry.pinned {
-                "取消常用"
+                l_loc(loc, "取消常用", "Unfavorite")
             } else {
-                "加入常用"
+                l_loc(loc, "加入常用", "Favorite")
             },
         )
     });
@@ -915,7 +1201,13 @@ fn clipboard_row(
     let copy = ui
         .interact(copy_rect, id.with("copy"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    copy.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "复制"));
+    copy.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            l_loc(loc, "复制", "Copy"),
+        )
+    });
     if copy.hovered() || copy.has_focus() {
         painter.rect_filled(copy_rect, 6.0 * s, theme.primary.gamma_multiply(0.11));
     }
@@ -929,7 +1221,13 @@ fn clipboard_row(
     let remove = ui
         .interact(del_rect, id.with("remove"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    remove.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "删除记录"));
+    remove.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            l_loc(loc, "删除记录", "Delete"),
+        )
+    });
     if remove.hovered() || remove.has_focus() {
         painter.rect_filled(del_rect, 6.0 * s, theme.danger.gamma_multiply(0.14));
     }
@@ -942,8 +1240,10 @@ fn clipboard_row(
 
     if remove.clicked() {
         Some(RowAction::Remove)
-    } else if copy.clicked() || row_click.clicked() {
-        Some(RowAction::Copy)
+    } else if copy.clicked() {
+        Some(RowAction::CopyOnly)
+    } else if row_click.clicked() {
+        Some(RowAction::Activate)
     } else if favorite.clicked() {
         Some(RowAction::Favorite)
     } else {
@@ -992,6 +1292,8 @@ fn paint_heart_icon(
         for &p in right_half.iter().rev().skip(1) {
             contour.push(p);
         }
+        let px = 1.0 / painter.ctx().pixels_per_point().max(0.5);
+        let aa = (0.85 * px).min(r * 0.25);
         let mut mesh = egui::Mesh::default();
         let hub = pt(0.0, 0.08);
         mesh.colored_vertex(hub, color);
@@ -999,23 +1301,25 @@ fn paint_heart_icon(
             mesh.colored_vertex(p, color);
         }
         let n = contour.len() as u32;
+        let outer_start = mesh.vertices.len() as u32;
+        for &p in &contour {
+            let out = (p - hub).normalized();
+            mesh.colored_vertex(p + out * aa, Color32::TRANSPARENT);
+        }
         for i in 0..n {
-            mesh.add_triangle(0, i + 1, (i + 1) % n + 1);
+            let next = (i + 1) % n;
+            mesh.add_triangle(0, 1 + i, 1 + next);
+            mesh.add_triangle(1 + i, 1 + next, outer_start + next);
+            mesh.add_triangle(1 + i, outer_start + next, outer_start + i);
         }
         painter.add(egui::Shape::mesh(mesh));
+        return;
     }
 
-    let sw = if filled {
-        (0.95 * s).max(0.85)
-    } else {
-        (1.38 * s).max(1.1)
-    };
+    let sw = (1.38 * s).max(1.1);
     let st = Stroke::new(sw, color);
     painter.add(egui::Shape::line(left_half, st));
     painter.add(egui::Shape::line(right_half, st));
-    // 顶部凹谷与底部心尖用圆帽柔和衔接，避免任何 miter 尖刺
-    painter.circle_filled(top, sw * 0.5, color);
-    painter.circle_filled(bottom, sw * 0.5, color);
 }
 
 /// 绘制等比例双层圆角文档复制图标（前后两页同尺寸、同圆角，清晰工整）。

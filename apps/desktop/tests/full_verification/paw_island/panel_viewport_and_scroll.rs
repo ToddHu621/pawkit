@@ -60,10 +60,12 @@ fn paw_panel_overflow_clipping_bubble_avoidance_proxy_and_negative_monitor() {
     b.phase = Phase::Rest;
     let stage = StageEvaluator::new(atlas, b);
 
-    let mut settings = Settings::default();
-    settings.stage_scale = 0.65;
-    settings.office_mode = false;
-    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
+    let settings = Settings {
+        stage_scale: 0.65,
+        office_mode: false,
+        paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
+        ..Settings::default()
+    };
     let mut daily = DailyState::load("2026-11-16");
     let clip_svc = SafeClipboardService::start(false, || {});
     let mail_snap = MailStatusSnapshot::default();
@@ -346,15 +348,17 @@ fn paw_panel_pages_keep_primary_controls_inside_the_viewport() {
         let ctx = egui::Context::default();
         pawkit::ui::theme::install_fonts_and_theme(&ctx);
         let mut panel = PawPanelState::default();
-        let mut settings = Settings::default();
-        settings.stage_scale = scale;
-        settings.desktop_skin = preset;
+        let mut settings = Settings {
+            stage_scale: scale,
+            desktop_skin: preset,
+            paw_anchor_mode: PawAnchorMode::TopFixed,
+            paw_reduce_motion: true,
+            weather_enabled: false,
+            calendar_enabled: false,
+            safe_clipboard_enabled: false,
+            ..Settings::default()
+        };
         let skin = pawkit::ui::theme::DesktopSkinPalette::resolve(settings.desktop_skin, 980, false);
-        settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-        settings.paw_reduce_motion = true;
-        settings.weather_enabled = false;
-        settings.calendar_enabled = false;
-        settings.safe_clipboard_enabled = false;
         let mut daily = DailyState { water_cups: 1, ..Default::default() };
         let placement = resolve_top_paw_canvas(0.5, None, &[MonitorWorkArea {
             index: 0, work_area: (0, 0, 1920, 1040), scale_factor_x100: dpi, primary: true,
@@ -557,11 +561,13 @@ fn paw_panel_long_lists_scroll_to_the_last_row_on_a_short_monitor() {
     let clip_svc = SafeClipboardService::start(false, || {});
     let ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&ctx);
-    let mut settings = Settings::default();
-    settings.stage_scale = 0.65;
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_reduce_motion = true;
-    settings.paw_enabled_tabs = PawTab::ALL.to_vec();
+    let settings = Settings {
+        stage_scale: 0.65,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_reduce_motion: true,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        ..Settings::default()
+    };
     let mut daily = DailyState::default();
     for i in 0..24 {
         daily.todos.push(TodoItem::new(format!("布局回归待办 #{i:02}"), 0));
@@ -711,14 +717,16 @@ fn top_left_paw_bag_emblem_and_pull_down_detach_work_from_header_and_dots() {
     for tab in [PawTab::Weather, PawTab::Shelf] {
         let ctx = egui::Context::default();
         pawkit::ui::theme::install_fonts_and_theme(&ctx);
-        let mut settings = Settings::default();
-        settings.stage_scale = 1.0;
-        settings.desktop_skin = DesktopSkinPreset::ClassicBlack;
-        settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-        settings.paw_reduce_motion = true;
-        settings.paw_enabled_tabs = PawTab::ALL.to_vec();
-        settings.paw_default_tab = tab;
-        settings.weather_enabled = true;
+        let settings = Settings {
+            stage_scale: 1.0,
+            desktop_skin: DesktopSkinPreset::ClassicBlack,
+            paw_anchor_mode: PawAnchorMode::TopFixed,
+            paw_reduce_motion: true,
+            paw_enabled_tabs: PawTab::ALL.to_vec(),
+            paw_default_tab: tab,
+            weather_enabled: true,
+            ..Settings::default()
+        };
         let mut daily = DailyState::default();
         let mut panel = PawPanelState::default();
         panel.open_with_tab(Some(tab), tab);

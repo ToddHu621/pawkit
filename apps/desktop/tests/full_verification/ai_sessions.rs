@@ -29,13 +29,19 @@ fn ai_sessions_v2_subagent_churn_concurrent_ab_and_zero_cold_start_spam() {
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = fs::remove_dir_all(&root);
-    let sess_dir = root.join("sessions").join("2026").join("11").join("29");
+    let now_utc = chrono::Utc::now();
+    let date_iso = now_utc.format("%Y-%m-%d").to_string();
+    let sess_dir = root
+        .join("sessions")
+        .join(now_utc.format("%Y").to_string())
+        .join(now_utc.format("%m").to_string())
+        .join(now_utc.format("%d").to_string());
     fs::create_dir_all(&sess_dir).unwrap();
 
     let id_a = "01a1d5d9-4c21-7563-95d2-10d88c9fbfaa";
     let id_b = "01a1d5d9-4c21-7563-95d2-10d88c9fbfbb";
     let same_cwd = r"D:\work\shared-repo";
-    let now_ts = chrono::Utc::now().timestamp();
+    let now_ts = now_utc.timestamp();
     let long_instructions = "A".repeat(24 * 1024);
 
     // 1. 写入 session_index.jsonl（两个同目录并发桌面会话）
@@ -43,18 +49,18 @@ fn ai_sessions_v2_subagent_churn_concurrent_ab_and_zero_cold_start_spam() {
     fs::write(
         &idx_path,
         format!(
-            "{{\"id\":\"{id_a}\",\"thread_name\":\"会话验收 A\",\"updated_at\":\"2026-11-29T01:00:00Z\"}}\n\
-             {{\"id\":\"{id_b}\",\"thread_name\":\"会话验收 B\",\"updated_at\":\"2026-11-29T01:00:05Z\"}}\n"
+            "{{\"id\":\"{id_a}\",\"thread_name\":\"会话验收 A\",\"updated_at\":\"{date_iso}T01:00:00Z\"}}\n\
+             {{\"id\":\"{id_b}\",\"thread_name\":\"会话验收 B\",\"updated_at\":\"{date_iso}T01:00:05Z\"}}\n"
         ),
     )
     .unwrap();
 
-    let path_a = sess_dir.join(format!("rollout-2026-11-29T00-10-00-{id_a}.jsonl"));
-    let path_b = sess_dir.join(format!("rollout-2026-11-29T00-10-01-{id_b}.jsonl"));
+    let path_a = sess_dir.join(format!("rollout-{date_iso}T00-10-00-{id_a}.jsonl"));
+    let path_b = sess_dir.join(format!("rollout-{date_iso}T00-10-01-{id_b}.jsonl"));
     let write_user_rollout = |p: &std::path::Path, id: &str, turn_id: &str| {
         let content = format!(
-            "{{\"timestamp\":\"2026-11-29T00:10:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":{cwd},\"originator\":\"codex_work_desktop\",\"source\":\"vscode\",\"thread_source\":\"user\",\"base_instructions\":{{\"text\":\"{long_instructions}\"}}}}}}\n\
-             {{\"timestamp\":\"2026-11-29T00:10:02Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{turn_id}\"}}}}\n",
+            "{{\"timestamp\":\"{date_iso}T00:10:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":{cwd},\"originator\":\"codex_work_desktop\",\"source\":\"vscode\",\"thread_source\":\"user\",\"base_instructions\":{{\"text\":\"{long_instructions}\"}}}}}}\n\
+             {{\"timestamp\":\"{date_iso}T00:10:02Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{turn_id}\"}}}}\n",
             cwd = serde_json::to_string(same_cwd).unwrap(),
         );
         fs::write(p, content).unwrap();
@@ -65,18 +71,20 @@ fn ai_sessions_v2_subagent_churn_concurrent_ab_and_zero_cold_start_spam() {
     // 2. 模拟真实 Windows Codex 高频子代理噪声（80 个更新于主会话之后的 guardian_review / subagent 文件）
     for i in 0..80u32 {
         let sub_id = format!("01a22300-0000-7000-8000-{i:012x}");
-        let sub_path = sess_dir.join(format!("rollout-2026-11-29T01-{:02}-{:02}-{sub_id}.jsonl", i / 60, i % 60));
+        let sub_path = sess_dir.join(format!("rollout-{date_iso}T01-{:02}-{:02}-{sub_id}.jsonl", i / 60, i % 60));
         let tsrc = if i % 2 == 0 { "guardian_review" } else { "subagent" };
         let line = format!(
-            "{{\"timestamp\":\"2026-11-29T01:20:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sub_id}\",\"cwd\":{cwd},\"originator\":\"codex_work_desktop\",\"source\":{{\"subagent\":\"review\"}},\"thread_source\":\"{tsrc}\"}}}}\n\
-             {{\"timestamp\":\"2026-11-29T01:20:01Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"sub-{i}\"}}}}\n",
+            "{{\"timestamp\":\"{date_iso}T01:20:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{sub_id}\",\"cwd\":{cwd},\"originator\":\"codex_work_desktop\",\"source\":{{\"subagent\":\"review\"}},\"thread_source\":\"{tsrc}\"}}}}\n\
+             {{\"timestamp\":\"{date_iso}T01:20:01Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"sub-{i}\"}}}}\n",
             cwd = serde_json::to_string(same_cwd).unwrap(),
         );
         fs::write(&sub_path, line).unwrap();
     }
 
-    let mut cfg = AiSessionsConfig::default();
-    cfg.enabled = true;
+    let cfg = AiSessionsConfig {
+        enabled: true,
+        ..Default::default()
+    };
     let mut engine = CodexSessionEngine::new();
 
     // 3. 冷启动扫描：两个主会话均不被 80 个子代理挤掉，且冷启动 0 弹窗跃迁
@@ -134,6 +142,7 @@ fn ai_sessions_v2_subagent_churn_concurrent_ab_and_zero_cold_start_spam() {
             title: None,
             cwd: None,
             reason: Some("等待命令审批".into()),
+            notice: None,
             timestamp_ts: now_ts + 5,
         },
         false,
@@ -168,7 +177,7 @@ fn ai_sessions_v2_ui_independent_mode_14_tabs_178pt_height_and_jump_routing() {
     use std::sync::Arc;
 
     // 1. 架构零膨胀硬不变量（AI 会话并入 AI 页签；百宝袋小工具箱收纳 4 款轻工具，共 15 项）
-    assert_eq!(PawTab::ALL.len(), 15, "AI 会话合并入 AI 页签，不得额外膨胀 Dock 数量");
+    assert_eq!(PawTab::ALL.len(), 16, "AI 会话合并入 AI 页签，不得额外膨胀 Dock 数量");
 
     let now = chrono::Local
         .with_ymd_and_hms(2026, 11, 29, 10, 15, 0)
@@ -226,20 +235,23 @@ fn ai_sessions_v2_ui_independent_mode_14_tabs_178pt_height_and_jump_routing() {
         last_scan_ts: Some(now.timestamp()),
         last_error: None,
         generation: 1,
+        ..Default::default()
     });
 
     // 2. 独立运行承诺：关闭 ai_quota 与 notice_api_enabled，仅开启 ai_sessions，验证 100% & 150% DPI 均守住 178pt 统一高度
     for dpi in [100u32, 150u32] {
         let ctx = egui::Context::default();
         install_fonts_and_theme(&ctx);
-        let mut settings = Settings::default();
-        settings.stage_scale = 1.0;
-        settings.desktop_skin = DesktopSkinPreset::WarmPorcelain;
-        settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-        settings.paw_enabled_tabs = PawTab::ALL.to_vec();
-        settings.paw_reduce_motion = true;
+        let mut settings = Settings {
+            stage_scale: 1.0,
+            desktop_skin: DesktopSkinPreset::WarmPorcelain,
+            paw_anchor_mode: PawAnchorMode::TopFixed,
+            paw_enabled_tabs: PawTab::ALL.to_vec(),
+            paw_reduce_motion: true,
+            notice_api_enabled: false,
+            ..Settings::default()
+        };
         settings.ai_quota.enabled = false;
-        settings.notice_api_enabled = false;
         settings.ai_sessions.enabled = true;
 
         let mut panel = PawPanelState::default();
@@ -527,6 +539,7 @@ fn ai_sessions_v2_multi_platform_render_smart_merge_and_capsule_cap() {
         last_scan_ts: Some(ts),
         last_error: None,
         generation: 1,
+        ..Default::default()
     });
 
     let placement = resolve_top_paw_canvas(
@@ -547,12 +560,14 @@ fn ai_sessions_v2_multi_platform_render_smart_merge_and_capsule_cap() {
     // 2. 展开态 AI 会话页：四平台会话均正常渲染、支持点击聚焦回跳且严格守住 178pt 高度
     let ctx = egui::Context::default();
     install_fonts_and_theme(&ctx);
-    let mut settings = Settings::default();
-    settings.stage_scale = 1.0;
-    settings.desktop_skin = DesktopSkinPreset::WarmPorcelain;
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_enabled_tabs = PawTab::ALL.to_vec();
-    settings.paw_reduce_motion = true;
+    let mut settings = Settings {
+        stage_scale: 1.0,
+        desktop_skin: DesktopSkinPreset::WarmPorcelain,
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        paw_reduce_motion: true,
+        ..Settings::default()
+    };
     settings.ai_quota.enabled = false;
     settings.ai_sessions.enabled = true;
     settings.ai_sessions.show_capsule_indicator = true;

@@ -439,7 +439,7 @@ impl MessengerFlashService {
         #[cfg(windows)]
         {
             self.prune_exited();
-            if !self.unreads.contains(&unread) && self.targets.get(&unread).is_none() {
+            if !self.unreads.contains(&unread) && !self.targets.contains_key(&unread) {
                 return Err(OpenError::Exited.user_message(unread.client));
             }
             if self.opening.is_some() {

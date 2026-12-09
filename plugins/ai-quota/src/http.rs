@@ -15,10 +15,8 @@ pub(crate) fn extract_url_host(url: &str) -> Option<(String, String)> {
     }
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http", r)
     } else {
-        return None;
+        ("http", trimmed.strip_prefix("http://")?)
     };
     let authority = rest.split(['/', '?', '#']).next()?;
     if authority.is_empty() || authority.contains('@') {
@@ -290,7 +288,7 @@ pub(crate) fn window_label_from_secs(secs: i64, fallback: &str) -> String {
         let days = secs / 86_400;
         if days == 1 {
             "今日".into()
-        } else if days >= 28 && days <= 31 {
+        } else if (28..=31).contains(&days) {
             "月度".into()
         } else {
             format!("{days}天")

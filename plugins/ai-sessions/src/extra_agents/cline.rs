@@ -9,6 +9,7 @@ use crate::model::{
     SessionOrigin, SessionPhase,
 };
 use crate::sqlite_ro::{db_fingerprint, ReadOnlySqlite};
+use crate::notice::{SessionNotice, SessionNoticeKind as Kind};
 use pawkit_core::jsonl_tail::open_shared_read;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -122,6 +123,7 @@ impl ExtraAgentsEngine {
                     cwd: (!cwd.trim().is_empty()).then_some(cwd),
                     phase,
                     blocked_reason: reason,
+                    notice: None,
                     started_ts: started,
                     updated_ts: ts,
                 },
@@ -162,7 +164,7 @@ impl ExtraAgentsEngine {
                 }
             }
         }
-        recent.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+        recent.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
         recent.truncate(8);
 
         let is_roo = tasks_dir
@@ -201,6 +203,7 @@ impl ExtraAgentsEngine {
                 .get("ts")
                 .and_then(parse_flexible_timestamp)
                 .unwrap_or(mtime_ts);
+            let notice = cline_ui_notice(&last_obj);
             let title = first_text_hint
                 .map(|s| truncate_chars(&s, 48))
                 .filter(|s| !s.is_empty())
@@ -214,6 +217,7 @@ impl ExtraAgentsEngine {
                     cwd: None,
                     phase,
                     blocked_reason: reason,
+                    notice,
                     started_ts: msg_ts,
                     updated_ts: msg_ts,
                 },
@@ -270,15 +274,38 @@ fn map_cline_ui_message(obj: &Value) -> Option<(SessionPhase, Option<String>)> {
                         "followup" => "等待你回答问题",
                         _ => "等待你的确认",
                     };
-                    let detail = obj
-                        .get("text")
-                        .and_then(|x| x.as_str())
-                        .map(|s| truncate_chars(s, 64))
-                        .filter(|s| !s.is_empty() && !s.starts_with('{'))
-                        .unwrap_or_else(|| default_reason.to_string());
-                    Some((SessionPhase::Blocked, Some(detail)))
+                    Some((SessionPhase::Blocked, Some(default_reason.to_owned())))
                 }
             }
+        }
+        _ => None,
+    }
+}
+
+fn cline_ui_notice(message: &Value) -> Option<SessionNotice> {
+    if message.get("partial").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    // The extension uses the UI message's millisecond timestamp as its message identifier.
+    let id = message.get("ts").and_then(Value::as_u64).filter(|id| *id > 0).map(|id| format!("ui-{id}"));
+    let role = message.get("type").and_then(Value::as_str)?;
+    let event = message.get(role).and_then(Value::as_str)?;
+    let text = message.get("text").and_then(Value::as_str);
+    match (role, event) {
+        ("say" | "ask", "completion_result") => {
+            Some(SessionNotice::new(Kind::Completed, id.as_deref(), None)
+                .with_text(text.filter(|s| !s.trim_start().starts_with('{'))))
+        }
+        ("ask", "followup") => {
+            if let Some(raw) = text.filter(|s| s.trim_start().starts_with('{')) {
+                let question: Value = serde_json::from_str(raw).ok()?;
+                Some(SessionNotice::question(None, id.as_deref(), &question))
+            } else {
+                Some(SessionNotice::new(Kind::Question, None, id.as_deref()).with_text(text))
+            }
+        }
+        ("ask", "command" | "tool" | "use_mcp_server" | "command_output") => {
+            Some(SessionNotice::new(Kind::Approval, None, id.as_deref()))
         }
         _ => None,
     }
@@ -321,7 +348,7 @@ pub(crate) fn parse_last_json_array_object(bytes: &[u8]) -> Option<Value> {
         (1..=4).find_map(|skip| bytes.get(skip..).and_then(|b| std::str::from_utf8(b).ok()))
     })?;
     let trimmed = s.trim_end();
-    let body = trimmed.strip_suffix(']').unwrap_or(trimmed).trim_end();
+    let body = trimmed.strip_suffix(']')?.trim_end();
     let end_idx = body.rfind('}')?;
 
     let b = body.as_bytes();

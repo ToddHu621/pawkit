@@ -2,7 +2,6 @@
 
 use crate::app::config_io_and_notice::validate_local_directory_path;
 use crate::app::{plugins, CompanionApp};
-use crate::assist::safe_clipboard::paste_back_to_window;
 use crate::care::notify_queue::NotifyCategory;
 use crate::care::reminders::{dismiss_reminder_id, snooze_reminder, DEFAULT_SNOOZE_SECS};
 use crate::config::PawAnchorMode;
@@ -77,7 +76,7 @@ impl CompanionApp {
                 self.prepare_settings_window();
                 if plugin_id == "ai-sessions" {
                     self.settings_ui
-                        .request_open_section(crate::ui::settings_view::SettingsSection::AiQuota);
+                        .request_open_section(crate::ui::settings_view::SettingsSection::AiSessions);
                 } else {
                     self.settings_ui.request_open_plugin(plugin_id);
                 }
@@ -103,18 +102,18 @@ impl CompanionApp {
             }
             StageCommand::PasteBackClipboard(txt) => {
                 let target_hwnd = last_external_foreground_hwnd();
-                let pasted = paste_back_to_window(target_hwnd, &txt);
-                self.say_bubble(
-                    if pasted {
-                        "已贴回原窗口~"
-                    } else {
-                        "已复制剪贴板内容~"
-                    },
-                    "",
-                    None,
-                    None,
-                    2.6,
-                );
+                let msg = match crate::assist::safe_clipboard::paste_back_to_window_checked(
+                    target_hwnd,
+                    &txt,
+                ) {
+                    crate::assist::safe_clipboard::PasteOutcome::Pasted => "已直接贴回原窗口~",
+                    crate::assist::safe_clipboard::PasteOutcome::ElevatedTargetBlocked => {
+                        "目标为管理员窗口，已复制，请手动 Ctrl+V"
+                    }
+                    crate::assist::safe_clipboard::PasteOutcome::CopiedOnly => "已复制剪贴板内容~",
+                    crate::assist::safe_clipboard::PasteOutcome::Failed => "复制失败，请重试",
+                };
+                self.say_bubble(msg, "", None, None, 2.8);
             }
             StageCommand::TogglePawPanel => {
                 self.active_drawer = None;
@@ -151,6 +150,10 @@ impl CompanionApp {
                         self.user_hidden = false;
                     }
                 }
+                self.egui_ctx.request_repaint();
+                self.egui_ctx.request_repaint_of(
+                    eframe::egui::ViewportId::from_hash_of("peeko_top_paw_v1"),
+                );
             }
             StageCommand::OpenPawPanel(tab) => {
                 self.active_drawer = None;
@@ -254,10 +257,33 @@ impl CompanionApp {
                 next.sanitize();
                 if self.settings.toolbox != next {
                     let vol_changed = self.settings.toolbox.volume != next.volume;
+                    let shot_changed = self.settings.toolbox.screenshot != next.screenshot;
+                    let pin_changed = self.settings.toolbox.window_pin != next.window_pin;
                     self.settings.toolbox = next;
                     if vol_changed {
                         self.audio_mixer_svc
                             .update_config(self.settings.toolbox.volume.clone());
+                    }
+                    if shot_changed && self.managed_by_shell {
+                        let shot_installed = crate::assist::toolbox_data::ToolboxTool::Screenshot
+                            .is_installed(&self.settings.disabled_plugins);
+                        self.screenshot_svc.sync_hotkey_config(
+                            shot_installed,
+                            &self.settings.toolbox.screenshot,
+                        );
+                    }
+                    if pin_changed {
+                        self.renderer.paw_panel.toolbox_state.window_pin_show_in_capsule =
+                            self.settings.toolbox.window_pin.show_in_capsule;
+                        if self.managed_by_shell {
+                            let pin_installed =
+                                crate::assist::toolbox_data::ToolboxTool::WindowPin
+                                    .is_installed(&self.settings.disabled_plugins);
+                            self.window_pin_svc.sync_hotkey_config(
+                                pin_installed,
+                                &self.settings.toolbox.window_pin,
+                            );
+                        }
                     }
                     self.save_settings_with_feedback();
                     self.egui_ctx.request_repaint();
@@ -266,6 +292,184 @@ impl CompanionApp {
             StageCommand::AudioMixer(cmd) => {
                 self.audio_mixer_svc.send(cmd);
                 self.egui_ctx.request_repaint();
+            }
+            StageCommand::WindowPinAction(mut cmd) => {
+                if let crate::assist::window_pin::WindowPinCommand::ToggleForegroundPin {
+                    fallback_hwnd,
+                } = &mut cmd
+                {
+                    if *fallback_hwnd == 0 {
+                        *fallback_hwnd = last_external_foreground_hwnd();
+                    }
+                }
+                self.window_pin_svc.execute(cmd);
+                self.renderer
+                    .paw_panel
+                    .set_window_pin_snapshot(self.window_pin_svc.snapshot());
+                self.egui_ctx.request_repaint();
+                self.egui_ctx.request_repaint_of(
+                    eframe::egui::ViewportId::from_hash_of("peeko_top_paw_v1"),
+                );
+            }
+            StageCommand::StartScreenshot { mode, delay_ms } => {
+                let was_panel_open = self.renderer.paw_panel.open || self.active_drawer.is_some();
+                self.active_drawer = None;
+                if self.renderer.paw_panel.open {
+                    self.renderer.paw_panel.close();
+                }
+                let eff_delay = if delay_ms > 0 {
+                    delay_ms
+                } else if was_panel_open {
+                    // 给 DWM 留出约 3 帧合成窗口收起，避免刚展开的百宝袋面板遮挡屏幕底片
+                    60
+                } else {
+                    0
+                };
+                let prev_fg = last_external_foreground_hwnd();
+                let _ = self.screenshot_svc.launch_capture(
+                    mode,
+                    eff_delay,
+                    self.settings.toolbox.screenshot.clone(),
+                    self.settings.ai_quota.clone(),
+                    prev_fg,
+                );
+                self.egui_ctx.request_repaint();
+            }
+            StageCommand::ManagePinWindows {
+                unlock_and_flash,
+                close_all,
+            } => {
+                if close_all {
+                    crate::assist::screenshot::close_all_pins();
+                } else if unlock_and_flash {
+                    crate::assist::screenshot::unlock_and_flash_all_pins();
+                }
+                self.egui_ctx.request_repaint();
+            }
+            StageCommand::ToggleGameMode => {
+                self.settings.game_mode_enabled = !self.settings.game_mode_enabled;
+                crate::shell::dnd::sync_runtime_policy(
+                    self.settings.game_mode_enabled,
+                    self.settings.ignore_hotkeys_on_fullscreen,
+                    &self.settings.wakeup_blacklist_apps,
+                );
+                self.save_settings_with_feedback();
+                let title = if self.settings.game_mode_enabled {
+                    "已开启游戏 / 勿扰模式"
+                } else {
+                    "已关闭游戏 / 勿扰模式"
+                };
+                let body = if self.settings.game_mode_enabled {
+                    "全局热键与非紧急气泡将保持静默"
+                } else {
+                    "已恢复快捷键与灵动岛建议"
+                };
+                self.say_bubble(title, body, None, None, 2.8);
+                self.egui_ctx.request_repaint();
+            }
+            StageCommand::ExecuteContextAction(action) => {
+                use crate::care::notify_queue::{NotifyItem, NotifyPriority};
+                use crate::shell::context_actions::{execute_direct_action, ContextAction};
+                match action {
+                    ContextAction::TranslateText(text) => {
+                        self.notify_queue
+                            .clear_category(NotifyCategory::ContextSuggestion);
+                        let mut busy = NotifyItem::simple(
+                            "ctx:tr-busy",
+                            NotifyCategory::ContextSuggestion,
+                            NotifyPriority::Normal,
+                            "正在翻译…",
+                            String::new(),
+                            6.0,
+                        );
+                        busy.can_snooze = false;
+                        self.push_notify_item(busy);
+                        self.spawn_quick_text_translation(text);
+                    }
+                    other => {
+                        self.notify_queue
+                            .clear_category(NotifyCategory::ContextSuggestion);
+                        let (title, duration) = match execute_direct_action(&other) {
+                            Ok(msg) => (msg, 2.4),
+                            Err(err) => (format!("操作未完成 · {err}"), 3.2),
+                        };
+                        let mut receipt = NotifyItem::simple(
+                            "ctx:done",
+                            NotifyCategory::ContextSuggestion,
+                            NotifyPriority::Normal,
+                            title,
+                            String::new(),
+                            duration,
+                        );
+                        receipt.can_snooze = false;
+                        self.push_notify_item(receipt);
+                    }
+                }
+                self.egui_ctx.request_repaint();
+                self.egui_ctx.request_repaint_of(
+                    eframe::egui::ViewportId::from_hash_of("peeko_top_paw_v1"),
+                );
+            }
+            StageCommand::DownloadOfflineTranslateModel => {
+                let ctx_wake = self.egui_ctx.clone();
+                let model_dir = self.settings.toolbox.screenshot.offline_model_dir.clone();
+                let started = crate::assist::offline_translate::start_download(
+                    &model_dir,
+                    move || ctx_wake.request_repaint(),
+                );
+                if started {
+                    self.say_bubble(
+                        "正在直拉上游 CDN 下载离线翻译模型…",
+                        "仅按需存至本地模型目录，不增大安装包",
+                        None,
+                        None,
+                        3.4,
+                    );
+                }
+                self.egui_ctx.request_repaint();
+            }
+            StageCommand::ClearOfflineTranslateModel => {
+                let model_dir = self.settings.toolbox.screenshot.offline_model_dir.clone();
+                match crate::assist::offline_translate::clear_model_cache(&model_dir) {
+                    Ok(()) => {
+                        if self.settings.toolbox.screenshot.offline_translate_enabled {
+                            self.settings.toolbox.screenshot.offline_translate_enabled = false;
+                            self.save_settings_with_feedback();
+                        }
+                        self.say_bubble("已清理离线翻译模型缓存", "", None, None, 2.8);
+                    }
+                    Err(err) => {
+                        self.say_bubble("清理模型缓存失败", err, None, None, 3.2);
+                    }
+                }
+                self.egui_ctx.request_repaint();
+            }
+            StageCommand::CyclePerfTrafficPeriod => {
+                self.settings.perf_traffic_period_days = match self.settings.perf_traffic_period_days {
+                    0 => 7,
+                    7 => 30,
+                    _ => 0,
+                };
+                self.save_settings_with_feedback();
+                self.egui_ctx.request_repaint();
+            }
+            StageCommand::TogglePerfShowRemaining => {
+                self.settings.perf_show_remaining = !self.settings.perf_show_remaining;
+                self.save_settings_with_feedback();
+                self.egui_ctx.request_repaint();
+            }
+            StageCommand::PreviewIslandSound => {
+                if let Some(fallback) = self.island_sound.preview(&self.settings.island_sound) {
+                    if self.settings_ui.open {
+                        self.settings_ui
+                            .set_save_feedback(false, format!("已自动回退内置音效试听：{fallback}"));
+                    }
+                }
+            }
+            StageCommand::OpenSoundsFolder => {
+                let dir = pawkit_core::sounds_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                crate::assist::open_file_or_reveal(&dir, false);
             }
             _ => unreachable!("dispatched by commands::execute_command"),
         }
@@ -311,6 +515,9 @@ impl CompanionApp {
                         provider,
                         thread_id,
                     }),
+                    PawBagAction::ContextAction(action) => {
+                        Some(BubbleAction::ContextAction(action))
+                    }
                     PawBagAction::DismissOnly => None,
                 };
                 self.reviewed_reminder = Some((key, SpeechBubble {

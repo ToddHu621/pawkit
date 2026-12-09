@@ -9,6 +9,7 @@ use super::*;
 use crate::assist::bluetooth::BtDevice;
 
 mod ai_capsule;
+mod ai_notice_preview;
 mod layout_notch;
 mod notices_hud;
 mod widgets;

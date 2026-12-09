@@ -68,17 +68,19 @@ fn ux_overhaul_walk_corridor_selectable_tabs_adaptive_and_settings() {
 
     // 2. 验证多帧 Stroll 漫步过程中 walk_corridor_world 锁定视口 cam_x/width 恒定零抖动，
     //    打开 Paw Panel 期间暂停自主漫步，以及 FrontSit 多帧动画下 paw_center.x 稳定不左右跳动
-    let mut walk_settings = Settings::default();
-    walk_settings.compact_mode = false;
-    walk_settings.stage_scale = 0.85;
-    walk_settings.auto_schedule = true;
-    walk_settings.office_mode = false;
-    walk_settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
-    walk_settings.paw_visibility = PawVisibility::Always;
-    walk_settings.wechat_flash_enabled = false;
-    walk_settings.weather_enabled = false;
-    walk_settings.bluetooth_battery_remind = false;
-    walk_settings.lyrics_network_enabled = false;
+    let walk_settings = Settings {
+        compact_mode: false,
+        stage_scale: 0.85,
+        auto_schedule: true,
+        office_mode: false,
+        paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
+        paw_visibility: PawVisibility::Always,
+        wechat_flash_enabled: false,
+        weather_enabled: false,
+        bluetooth_battery_remind: false,
+        lyrics_network_enabled: false,
+        ..Settings::default()
+    };
 
     let app_ctx = egui::Context::default();
     let mut app = CompanionApp::new(&app_ctx, walk_settings, false).unwrap();
@@ -252,11 +254,13 @@ fn ux_overhaul_walk_corridor_selectable_tabs_adaptive_and_settings() {
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
     let mail_snap = MailStatusSnapshot::default();
-    let mut panel_settings = Settings::default();
-    panel_settings.stage_scale = 1.0;
-    panel_settings.office_mode = false;
-    panel_settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
-    panel_settings.paw_enabled_tabs = vec![PawTab::Water, PawTab::Focus, PawTab::Music, PawTab::Todo];
+    let panel_settings = Settings {
+        stage_scale: 1.0,
+        office_mode: false,
+        paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
+        paw_enabled_tabs: vec![PawTab::Water, PawTab::Focus, PawTab::Music, PawTab::Todo],
+        ..Settings::default()
+    };
 
     let mut renderer = StageRenderer::default();
     renderer.viewport = Some(StageViewport {

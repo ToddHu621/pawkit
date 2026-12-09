@@ -20,6 +20,9 @@ pub struct HitSnapshot {
     pub cat_mask: AlphaMask128,
     /// Foreground caption controls remain accessible through the pet and its props.
     pub caption_buttons_px: Option<(i32, i32, i32, i32)>,
+    /// True only while the pointer is actively hovering overlapping foreground caption buttons
+    /// (`— □ ×`), so the pet/desk temporarily steps aside cleanly instead of slicing the face.
+    pub caption_yield: bool,
     pub props: Vec<PropHitBox>,
     pub glass_blur_pieces: Vec<crate::shell::backdrop::GlassBlurPiece>,
 }
@@ -37,6 +40,7 @@ impl HitSnapshot {
     pub fn contains_cat_px(&self, x: i32, y: i32, margin_cells: i32) -> bool {
         let (left, top, right, bottom) = self.cat_rect_px;
         if self.hidden
+            || self.caption_yield
             || x < left
             || x >= right
             || y < top
@@ -71,7 +75,7 @@ impl HitSnapshot {
         if self.contains_ui_px(x, y) {
             return true;
         }
-        if self.over_caption_buttons(x, y) {
+        if self.caption_yield || self.over_caption_buttons(x, y) {
             return false;
         }
         for p in &self.props {
@@ -132,6 +136,7 @@ impl HitSnapshot {
         self.hidden.hash(&mut h);
         self.cat_rect_px.hash(&mut h);
         self.caption_buttons_px.hash(&mut h);
+        self.caption_yield.hash(&mut h);
         self.ui_rects_px.hash(&mut h);
         self.visual_extra_rects_px.hash(&mut h);
         self.cat_mask.bits.hash(&mut h);

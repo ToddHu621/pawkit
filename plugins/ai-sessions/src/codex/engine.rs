@@ -6,12 +6,13 @@ use super::parser::{
     parse_session_meta_line, sanitize_user_prompt, truncate_reason, ParsedRolloutEvent,
     ParsedSessionMeta, ROLLOUT_EVENT_NEEDLES,
 };
-use super::{COMPLETED_RECENT_SECS, STALE_RUNNING_SECS};
+use super::{COMPLETED_RECENT_SECS, STALE_RUNNING_SECS, WPN_BLOCKED_TTL_SECS};
 use crate::model::{
     build_deep_link_uri, project_name_from_cwd, validate_thread_id, AgentProvider, AgentSession,
     AgentSessionSnapshot, AiSessionsConfig, PhaseSource, SessionHookEvent, SessionHookKind,
     SessionKey, SessionOrigin, SessionPhase, SessionTransition,
 };
+use crate::notice::{SessionNotice, SessionNoticeKind as NoticeKind};
 use pawkit_core::jsonl_tail::{
     read_file_fingerprint, read_first_line, tail_jsonl_incremental, TailCursor, TailOptions,
 };
@@ -45,6 +46,7 @@ pub(super) struct SessionRecord {
     pub(super) hook_turn_id: Option<String>,
     pub(super) hook_ts: i64,
     pub(super) has_explicit_title: bool,
+    pub(super) pending_requests: HashMap<String, Option<String>>,
 }
 
 impl SessionRecord {
@@ -78,6 +80,7 @@ impl SessionRecord {
             hook_turn_id: None,
             hook_ts: 0,
             has_explicit_title: false,
+            pending_requests: HashMap::new(),
         }
     }
 
@@ -175,6 +178,33 @@ impl SessionRecord {
             (None, None) => ev_ts <= self.hook_ts.saturating_add(5),
         }
     }
+
+    fn remember_request(&mut self, notice: &SessionNotice) {
+        if let Some(request) = &notice.request_id {
+            if self.pending_requests.len() < MAX_CLOSED_TURNS {
+                self.pending_requests.insert(request.clone(), notice.turn_id.clone());
+            }
+        }
+    }
+
+    fn resolve_request(&mut self, notice: &SessionNotice, at: i64) -> bool {
+        let Some(request) = &notice.request_id else { return false; };
+        let matches = self.pending_requests.get(request).is_some_and(|pending_turn| {
+            pending_turn.as_deref().zip(notice.turn_id.as_deref()).is_none_or(|(a, b)| a == b)
+        });
+        if !matches {
+            return false;
+        }
+        self.pending_requests.remove(request);
+        if self.pending_requests.is_empty() && self.session.phase == SessionPhase::Blocked {
+            self.session.phase = SessionPhase::Running;
+            self.session.blocked_reason = None;
+            self.session.updated_at_ts = self.session.updated_at_ts.max(at);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +223,7 @@ pub struct CodexSessionEngine {
     codex_root_present: bool,
     last_scan_ts: Option<i64>,
     last_error: Option<String>,
+    next_hook_turn: u64,
 }
 
 impl CodexSessionEngine {
@@ -256,6 +287,11 @@ impl CodexSessionEngine {
         let cutoff_ts = now_ts.saturating_sub(ROLLOUT_LOOKBACK_SECS);
         let before_sessions = self.sessions.len();
         self.sessions.retain(|_, rec| {
+            if rec.session.key.thread_id.starts_with("wpn-")
+                && rec.session.phase == SessionPhase::Blocked
+            {
+                return now_ts.saturating_sub(rec.session.updated_at_ts) <= WPN_BLOCKED_TTL_SECS;
+            }
             matches!(rec.session.phase, SessionPhase::Running | SessionPhase::Blocked)
                 || rec.session.updated_at_ts >= cutoff_ts
         });
@@ -559,11 +595,20 @@ impl CodexSessionEngine {
         let (ev_turn_id, ev_ts) = match &ev {
             ParsedRolloutEvent::TurnStarted { turn_id, ts }
             | ParsedRolloutEvent::Blocked { turn_id, ts, .. }
-            | ParsedRolloutEvent::TurnComplete { turn_id, ts }
-            | ParsedRolloutEvent::TurnAborted { turn_id, ts }
+            | ParsedRolloutEvent::TurnComplete { turn_id, ts, .. }
+            | ParsedRolloutEvent::TurnAborted { turn_id, ts, .. }
+            | ParsedRolloutEvent::RequestResolved { turn_id, ts, .. }
             | ParsedRolloutEvent::Activity { turn_id, ts, .. } => (turn_id.as_deref(), *ts),
         };
         let ts = if ev_ts > 0 { ev_ts } else { fallback_ts };
+        if let ParsedRolloutEvent::RequestResolved { notice, explicit, .. } = &ev {
+            let prev = rec.session.phase;
+            let tracked = notice.request_id.as_ref().is_some_and(|id| rec.pending_requests.contains_key(id));
+            let changed = rec.resolve_request(notice, ts);
+            let transition = (!is_cold && (*explicit || tracked))
+                .then(|| notice_transition(&rec.session, prev, ts, Some(notice.clone())));
+            return (transition, changed, changed);
+        }
 
         // 同 `(SessionKey, turn_id)` 下 Hook 权威严格高于 Rollout；
         // 但全新的 `TurnStarted`（新 `turn_id` 且未关闭）可正常开启新一轮。
@@ -571,8 +616,27 @@ impl CodexSessionEngine {
             if rec.hook_turn_id.as_deref() != Some(tid.as_str())
                 && !rec.closed_turn_set.contains(tid));
 
-        if !is_new_turn_start && rec.hook_owns_turn(ev_turn_id, ts) {
-            return (None, false, false);
+        let rollout_question = matches!(&ev, ParsedRolloutEvent::Blocked { notice, .. } if notice.has_identity())
+            && matches!(rec.session.phase, SessionPhase::Running | SessionPhase::Blocked)
+            && ev_turn_id.is_none_or(|id| Some(id) == rec.session.active_turn_id.as_deref());
+        let closes_running = matches!(&ev, ParsedRolloutEvent::TurnComplete { .. } | ParsedRolloutEvent::TurnAborted { .. })
+            && matches!(rec.session.phase, SessionPhase::Running | SessionPhase::Blocked)
+            && ev_turn_id.is_some()
+            && ev_turn_id == rec.session.active_turn_id.as_deref();
+        if !is_new_turn_start && !rollout_question && !closes_running && rec.hook_owns_turn(ev_turn_id, ts) {
+            let update = match &ev {
+                ParsedRolloutEvent::TurnComplete { notice, .. } if ev_turn_id.is_some()
+                    && ev_turn_id == rec.hook_turn_id.as_deref() && rec.session.phase == SessionPhase::Completed => {
+                        let mut notice = notice.clone();
+                        notice.update_only = true;
+                        Some(notice)
+                }
+                _ => None,
+            };
+            let transition = update.filter(|_| !is_cold).map(|notice| {
+                notice_transition(&rec.session, rec.session.phase, ts, Some(notice))
+            });
+            return (transition, false, false);
         }
 
         let prev_title = rec.session.title.clone();
@@ -581,6 +645,7 @@ impl CodexSessionEngine {
         let prev_reason = rec.session.blocked_reason.clone();
         let prev_stale = rec.session.is_stale_running;
         let mut already_closed_turn = false;
+        let mut received_notice = None;
 
         match ev {
             ParsedRolloutEvent::TurnStarted { turn_id, .. } => {
@@ -596,9 +661,13 @@ impl CodexSessionEngine {
                         }
                         return (None, false, rec.session.updated_at_ts != prev_updated);
                     }
+                    if rec.session.active_turn_id.as_deref() != Some(tid.as_str()) && ts < prev_updated {
+                        return (None, false, false);
+                    }
                     rec.session.active_turn_id = Some(tid);
                 }
                 rec.session.phase = SessionPhase::Running;
+                rec.pending_requests.clear();
                 rec.session.phase_source = PhaseSource::Rollout;
                 rec.session.blocked_reason = None;
                 rec.session.is_stale_running = false;
@@ -608,7 +677,7 @@ impl CodexSessionEngine {
                 }
             }
             ParsedRolloutEvent::Blocked {
-                turn_id, reason, ..
+                turn_id, reason, mut notice, ..
             } => {
                 if let Some(tid) = turn_id {
                     if rec.closed_turn_set.contains(&tid) {
@@ -622,22 +691,29 @@ impl CodexSessionEngine {
                         rec.session.active_turn_id = Some(tid);
                     }
                 }
+                if notice.turn_id.is_none() && notice.request_id.is_some() {
+                    notice.turn_id.clone_from(&rec.session.active_turn_id);
+                }
                 rec.session.phase = SessionPhase::Blocked;
                 rec.session.phase_source = PhaseSource::Rollout;
                 rec.session.blocked_reason = Some(reason);
+                rec.remember_request(&notice);
+                received_notice = Some(notice);
                 rec.session.is_stale_running = false;
                 if ts > rec.session.updated_at_ts {
                     rec.session.updated_at_ts = ts;
                 }
             }
-            ParsedRolloutEvent::TurnComplete { turn_id, .. } => {
+            ParsedRolloutEvent::TurnComplete { turn_id, mut notice, .. } => {
                 if let Some(tid) = turn_id {
                     already_closed_turn = rec.closed_turn_set.contains(&tid);
                     rec.record_closed_turn(&tid);
                     if let Some(active) = rec.session.active_turn_id.as_deref() {
                         if active != tid {
                             // 迟到的旧轮完成事件绝不能误关当前活跃新轮！
-                            return (None, false, false);
+                            notice.update_only = true;
+                            let fill = !is_cold && notice.text.is_some();
+                            return (fill.then(|| notice_transition(&rec.session, prev_phase, ts, Some(notice))), false, false);
                         }
                     }
                     rec.session.active_turn_id = None;
@@ -645,6 +721,9 @@ impl CodexSessionEngine {
                     rec.session.active_turn_id = None;
                 }
                 rec.session.phase = SessionPhase::Completed;
+                rec.pending_requests.clear();
+                notice.update_only = already_closed_turn;
+                received_notice = Some(notice);
                 rec.session.phase_source = PhaseSource::Rollout;
                 rec.session.blocked_reason = None;
                 rec.session.is_stale_running = false;
@@ -652,9 +731,12 @@ impl CodexSessionEngine {
                     rec.session.updated_at_ts = ts;
                 }
             }
-            ParsedRolloutEvent::TurnAborted { turn_id, .. } => {
-                if let Some(tid) = turn_id {
-                    rec.record_closed_turn(&tid);
+            ParsedRolloutEvent::TurnAborted { turn_id, failed, .. } => {
+                if let Some(tid) = turn_id.as_deref() {
+                    if rec.closed_turn_set.contains(tid) {
+                        return (None, false, false);
+                    }
+                    rec.record_closed_turn(tid);
                     if let Some(active) = rec.session.active_turn_id.as_deref() {
                         if active != tid {
                             return (None, false, false);
@@ -664,7 +746,12 @@ impl CodexSessionEngine {
                 } else {
                     rec.session.active_turn_id = None;
                 }
+                received_notice = Some(SessionNotice::new(
+                    if failed { NoticeKind::Failed } else { NoticeKind::Interrupted },
+                    turn_id.as_deref(), None,
+                ));
                 rec.session.phase = SessionPhase::Aborted;
+                rec.pending_requests.clear();
                 rec.session.phase_source = PhaseSource::Rollout;
                 rec.session.blocked_reason = None;
                 rec.session.is_stale_running = false;
@@ -672,6 +759,7 @@ impl CodexSessionEngine {
                     rec.session.updated_at_ts = ts;
                 }
             }
+            ParsedRolloutEvent::RequestResolved { .. } => unreachable!(),
             ParsedRolloutEvent::Activity {
                 turn_id,
                 title_hint,
@@ -729,6 +817,7 @@ impl CodexSessionEngine {
             ts,
             is_cold,
             fresh_uncertain_complete,
+            received_notice,
         );
         (transition, phase_changed, changed)
     }
@@ -744,16 +833,56 @@ impl CodexSessionEngine {
 
     pub(crate) fn apply_hook_event_detailed(
         &mut self,
-        ev: SessionHookEvent,
+        mut ev: SessionHookEvent,
         is_cold: bool,
     ) -> (Option<SessionTransition>, bool, bool) {
         if !validate_thread_id(&ev.key.thread_id) {
             return (None, false, false);
         }
         let ts = ev.timestamp_ts;
+        if matches!(ev.kind, SessionHookKind::RequestResolved | SessionHookKind::ApplicationNotice) {
+            if let Some((record, notice)) = self.sessions.get_mut(&ev.key).zip(ev.notice.as_ref()) {
+                if ev.kind == SessionHookKind::RequestResolved {
+                    let prev = record.session.phase;
+                    let changed = record.resolve_request(notice, ts);
+                    let transition = (!is_cold).then(|| notice_transition(&record.session, prev, ts, Some(notice.clone())));
+                    return (transition, changed, changed);
+                }
+            }
+            let notice = ev.notice.or_else(|| {
+                let kind = match ev.kind {
+                    SessionHookKind::TurnComplete => NoticeKind::Completed,
+                    SessionHookKind::TurnAborted => NoticeKind::Interrupted,
+                    SessionHookKind::ApprovalRequired | SessionHookKind::QuestionPending => NoticeKind::Waiting,
+                    SessionHookKind::ApplicationNotice => NoticeKind::Application,
+                    _ => return None,
+                };
+                Some(SessionNotice::new(kind, ev.turn_id.as_deref(), None))
+            });
+            let transition = notice.filter(|_| !is_cold).map(|notice| SessionTransition {
+                key: ev.key,
+                title: ev.title.unwrap_or_default(),
+                project_name: String::new(),
+                from: SessionPhase::Uncertain,
+                to: SessionPhase::Uncertain,
+                reason: None,
+                notice: Some(notice),
+                timestamp_ts: ts,
+            });
+            return (transition, false, false);
+        }
         let rec = self.sessions.entry(ev.key.clone()).or_insert_with(|| {
             SessionRecord::new(ev.key.clone(), SessionOrigin::Unknown, ev.cwd.clone(), ts)
         });
+        if ev.key.provider == AgentProvider::GeminiCli && ev.turn_id.is_none() {
+            if ev.kind == SessionHookKind::TurnStarted {
+                self.next_hook_turn = self.next_hook_turn.wrapping_add(1);
+                ev.turn_id = Some(format!("gemini-local-{}-{}", ts, self.next_hook_turn));
+            } else if let Some(active) = rec.session.active_turn_id.as_ref()
+                .filter(|id| id.starts_with("gemini-local-")) {
+                ev.turn_id = Some(active.clone());
+            }
+        }
 
         let mut changed = false;
         if rec.apply_cwd(ev.cwd.as_deref()) {
@@ -778,7 +907,12 @@ impl CodexSessionEngine {
                 if already_closed
                     && rec.session.active_turn_id.as_deref().is_some_and(|a| a != tid)
                 {
-                    return (None, false, changed);
+                    let fill = ev.notice.filter(|_| !is_cold && ev.kind == SessionHookKind::TurnComplete)
+                        .map(|mut notice| {
+                            notice.update_only = true;
+                            notice_transition(&rec.session, rec.session.phase, ts, Some(notice))
+                        });
+                    return (fill, false, changed);
                 }
                 if matches!(
                     ev.kind,
@@ -786,10 +920,19 @@ impl CodexSessionEngine {
                 ) {
                     if let Some(active) = rec.session.active_turn_id.as_deref() {
                         if active != tid {
+                            if let Some(mut notice) = ev.notice.filter(|_| !is_cold && already_closed) {
+                                notice.update_only = true;
+                                return (Some(notice_transition(&rec.session, rec.session.phase, ts, Some(notice))), false, changed);
+                            }
                             rec.record_closed_turn(tid);
                             return (None, false, changed);
                         }
                     }
+                }
+                if matches!(ev.kind, SessionHookKind::ApprovalRequired | SessionHookKind::QuestionPending)
+                    && rec.session.active_turn_id.as_deref().is_some_and(|active| active != tid)
+                {
+                    return (None, false, changed);
                 }
             } else if matches!(
                 ev.kind,
@@ -818,9 +961,39 @@ impl CodexSessionEngine {
             .clone()
             .or_else(|| rec.session.active_turn_id.clone());
         let has_explicit_turn_id = ev.turn_id.is_some();
+        let mut received_notice = ev.notice.or_else(|| {
+            let kind = match ev.kind {
+                SessionHookKind::TurnComplete => NoticeKind::Completed,
+                SessionHookKind::TurnAborted => NoticeKind::Interrupted,
+                SessionHookKind::QuestionPending => NoticeKind::Question,
+                SessionHookKind::ApprovalRequired => NoticeKind::Approval,
+                _ => return None,
+            };
+            Some(SessionNotice::new(kind, ev.turn_id.as_deref(), None))
+        });
+        if let Some(notice) = &mut received_notice {
+            if notice.turn_id.is_none() && ev.key.provider == AgentProvider::GeminiCli {
+                notice.turn_id.clone_from(&ev.turn_id);
+            }
+            notice.update_only = already_closed_hook_turn && ev.kind == SessionHookKind::TurnComplete;
+            if notice.update_only && notice.text.is_none() {
+                return (None, false, changed);
+            }
+        }
+        if ev.key.provider == AgentProvider::Codex
+            && already_closed_hook_turn
+            && !matches!(ev.kind, SessionHookKind::TurnComplete | SessionHookKind::TurnAborted)
+        {
+            return (None, false, changed);
+        }
 
         match ev.kind {
             SessionHookKind::TurnStarted => {
+                if ev.turn_id.is_some() && rec.session.active_turn_id == ev.turn_id
+                    && rec.session.phase == SessionPhase::Blocked {
+                    return (None, false, changed);
+                }
+                rec.pending_requests.clear();
                 if let Some(tid) = ev.turn_id {
                     rec.session.active_turn_id = Some(tid);
                 }
@@ -829,30 +1002,29 @@ impl CodexSessionEngine {
                 rec.session.is_stale_running = false;
             }
             SessionHookKind::ApprovalRequired => {
+                if let Some(notice) = &received_notice { rec.remember_request(notice); }
                 if let Some(tid) = ev.turn_id {
                     rec.session.active_turn_id = Some(tid);
                 }
                 rec.session.phase = SessionPhase::Blocked;
                 rec.session.blocked_reason = Some(
-                    ev.reason
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "等待审批".into()),
+                    "等待审批".into(),
                 );
                 rec.session.is_stale_running = false;
             }
             SessionHookKind::QuestionPending => {
+                if let Some(notice) = &received_notice { rec.remember_request(notice); }
                 if let Some(tid) = ev.turn_id {
                     rec.session.active_turn_id = Some(tid);
                 }
                 rec.session.phase = SessionPhase::Blocked;
                 rec.session.blocked_reason = Some(
-                    ev.reason
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "等待你回复".into()),
+                    "等待你回复".into(),
                 );
                 rec.session.is_stale_running = false;
             }
             SessionHookKind::TurnComplete => {
+                rec.pending_requests.clear();
                 if let Some(prev_active) = rec.session.active_turn_id.take() {
                     rec.record_closed_turn(&prev_active);
                 }
@@ -864,6 +1036,7 @@ impl CodexSessionEngine {
                 rec.session.is_stale_running = false;
             }
             SessionHookKind::TurnAborted => {
+                rec.pending_requests.clear();
                 if let Some(prev_active) = rec.session.active_turn_id.take() {
                     rec.record_closed_turn(&prev_active);
                 }
@@ -874,6 +1047,7 @@ impl CodexSessionEngine {
                 rec.session.blocked_reason = None;
                 rec.session.is_stale_running = false;
             }
+            SessionHookKind::RequestResolved | SessionHookKind::ApplicationNotice => unreachable!(),
         }
 
         rec.session.phase_source = PhaseSource::Hook;
@@ -897,6 +1071,7 @@ impl CodexSessionEngine {
             ts,
             is_cold,
             allow_fresh_hook_complete,
+            received_notice,
         );
         let phase_changed = rec.session.phase != prev_phase
             || rec.session.is_stale_running != prev_stale
@@ -911,7 +1086,10 @@ impl CodexSessionEngine {
         (transition, phase_changed, changed)
     }
 
-    /// 周期性静默超时检查：任意 `Running` 超过 10 分钟（600 秒）无新事件的会话降级为 `Uncertain`（`is_stale_running = true`）。
+    /// 周期性静默超时检查：
+    /// - 任意 `Running` 超过 10 分钟（600 秒）无新事件的会话降级为 `Uncertain`（`is_stale_running = true`）；
+    /// - 无状态 WPN Toast 派生的临时 `wpn-*` `Blocked` 影子卡超过 `WPN_BLOCKED_TTL_SECS` 自动过期清理，
+    ///   防止提问与完成通知标题不同导致旧问题永久滞留在「等待操作」状态。
     pub fn tick_stale(&mut self, now_ts: i64) -> bool {
         let mut changed = false;
         for rec in self.sessions.values_mut() {
@@ -923,7 +1101,35 @@ impl CodexSessionEngine {
                 changed = true;
             }
         }
+        let before = self.sessions.len();
+        self.sessions.retain(|_, rec| {
+            !(rec.session.key.thread_id.starts_with("wpn-")
+                && rec.session.phase == SessionPhase::Blocked
+                && now_ts.saturating_sub(rec.session.updated_at_ts) > WPN_BLOCKED_TTL_SECS)
+        });
+        if self.sessions.len() != before {
+            changed = true;
+        }
         changed
+    }
+
+    /// 当同一平台收到后续完成/中止/新轮次事件或原生引擎观测到更新活动时，
+    /// 立即清理早于 `up_to_ts` 的无状态 `wpn-*` `Blocked` 影子卡，避免已回答的旧提问长期残留。
+    pub(crate) fn clear_stale_wpn_blocked(&mut self, provider: AgentProvider, up_to_ts: i64) -> bool {
+        let before = self.sessions.len();
+        self.sessions.retain(|_, rec| {
+            !(rec.session.key.provider == provider
+                && rec.session.key.thread_id.starts_with("wpn-")
+                && rec.session.phase == SessionPhase::Blocked
+                && rec.session.updated_at_ts <= up_to_ts)
+        });
+        self.sessions.len() != before
+    }
+
+    pub(crate) fn has_wpn_blocked_sessions(&self) -> bool {
+        self.sessions.values().any(|r| {
+            r.session.key.thread_id.starts_with("wpn-") && r.session.phase == SessionPhase::Blocked
+        })
     }
 
     pub fn has_running_sessions(&self) -> bool {
@@ -1002,6 +1208,9 @@ impl CodexSessionEngine {
             claude_root_present: false,
             any_root_present: self.codex_root_present,
             detected_providers,
+            hook_event_providers: Vec::new(),
+            system_notice_providers: Vec::new(),
+            windows_notifications_allowed: None,
             last_scan_ts: self.last_scan_ts,
             last_error: self.last_error.clone(),
             generation,
@@ -1015,6 +1224,7 @@ fn build_transition_if_notifiable(
     ts: i64,
     is_cold: bool,
     allow_fresh_uncertain_complete: bool,
+    notice: Option<SessionNotice>,
 ) -> Option<SessionTransition> {
     if is_cold {
         return None;
@@ -1023,18 +1233,21 @@ fn build_transition_if_notifiable(
         || allow_fresh_uncertain_complete)
         && session.phase == SessionPhase::Completed;
     let notify_blocked = prev_phase != SessionPhase::Blocked && session.phase == SessionPhase::Blocked;
-    if !notify_complete && !notify_blocked {
+    let explicit = notice.as_ref().is_some_and(|n| n.has_identity()
+        || matches!(n.kind, NoticeKind::Failed | NoticeKind::Interrupted));
+    if !notify_complete && !notify_blocked && !explicit {
         return None;
     }
-    Some(SessionTransition {
-        key: session.key.clone(),
-        title: session.title.clone(),
-        project_name: session.project_name.clone(),
-        from: prev_phase,
-        to: session.phase,
-        reason: session.blocked_reason.clone(),
-        timestamp_ts: ts,
-    })
+    Some(notice_transition(session, prev_phase, ts, notice))
+}
+
+fn notice_transition(
+    session: &AgentSession,
+    from: SessionPhase,
+    ts: i64,
+    notice: Option<SessionNotice>,
+) -> SessionTransition {
+    SessionTransition::observe(session, from, ts, notice)
 }
 
 fn fallback_session_title(key: &SessionKey, project_name: &str) -> String {

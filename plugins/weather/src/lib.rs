@@ -1,4 +1,11 @@
-//! 双城天气后台服务（公司 + 家里）、7 日预报、IP 自动定位与离线 NOAA 日出日落计算。
+//! 双城天气后台服务（公司 + 家里）、7 日 / 12 小时逐小时预报、可选和风天气双源、IP 自动定位与离线 NOAA 日出日落计算。
+
+pub mod qweather;
+pub use qweather::{
+    current_qweather_month_usage, delete_qweather_api_key, has_qweather_api_key,
+    load_qweather_api_key, normalize_qweather_host, save_qweather_api_key, WeatherSource,
+    QWEATHER_MONTHLY_SOFT_LIMIT, WEATHER_CREDENTIAL_SERVICE,
+};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, Offset, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -363,6 +370,36 @@ pub struct CityWeather {
     pub sun_times: Option<SunTimes>,
     #[serde(default)]
     pub forecast: Vec<WeatherDay>,
+    #[serde(default)]
+    pub hourly: Vec<HourlyForecastPoint>,
+    #[serde(default)]
+    pub source: WeatherSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HourlyForecastPoint {
+    pub unix_ts: i64,
+    pub temp_c: f32,
+    pub wmo_code: u32,
+    #[serde(default)]
+    pub rain_pct: Option<u8>,
+    #[serde(default)]
+    pub wind_kmh: Option<f32>,
+}
+
+/// 严格基于 UTC Unix 时间戳筛选从当前小时起的未来 12 小时预报（天然免疫夏令时回拨重复小时错位）。
+pub fn select_next_12_hours(points: &[HourlyForecastPoint], now_unix: i64) -> Vec<HourlyForecastPoint> {
+    let hour_floor = now_unix.div_euclid(3600) * 3600;
+    let mut selected: Vec<HourlyForecastPoint> = points
+        .iter()
+        .filter(|p| p.unix_ts >= hour_floor)
+        .take(12)
+        .cloned()
+        .collect();
+    if selected.is_empty() {
+        selected = points.iter().take(12).cloned().collect();
+    }
+    selected
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -563,15 +600,25 @@ impl GeoPosition {
     }
 }
 
+struct WeatherCmdConfig {
+    enabled: bool,
+    office_city: String,
+    office_pos: Option<GeoPosition>,
+    home_city: String,
+    home_pos: Option<GeoPosition>,
+    source: WeatherSource,
+    qweather_host: String,
+}
+
 enum WeatherCmd {
-    Config {
-        enabled: bool,
-        office_city: String,
-        office_pos: Option<GeoPosition>,
-        home_city: String,
-        home_pos: Option<GeoPosition>,
-    },
+    Config(Box<WeatherCmdConfig>),
     RefreshNow,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct WeatherSourceConfig {
+    source: WeatherSource,
+    qweather_host: String,
 }
 
 pub struct DualWeatherService {
@@ -582,17 +629,38 @@ pub struct DualWeatherService {
 
 impl DualWeatherService {
     pub fn start(on_update: impl Fn() + Send + 'static) -> Self {
-        Self::start_with_fetch(
+        Self::start_with_fetch_source(
             pawkit_core::fs_util::config_dir().join("weather-pair.json"),
             on_update,
-            fetch_city_weather,
+            fetch_city_weather_with_source,
         )
     }
 
+    #[cfg(test)]
     fn start_with_fetch(
         cache_path: std::path::PathBuf,
         on_update: impl Fn() + Send + 'static,
         fetch: impl Fn(&str, Option<&GeoPosition>, &mut AutomaticLocation) -> Result<CityWeather, String>
+            + Send
+            + 'static,
+    ) -> Self {
+        Self::start_with_fetch_source(
+            cache_path,
+            on_update,
+            move |city, pos, loc, _src, _host| fetch(city, pos, loc),
+        )
+    }
+
+    fn start_with_fetch_source(
+        cache_path: std::path::PathBuf,
+        on_update: impl Fn() + Send + 'static,
+        fetch: impl Fn(
+                &str,
+                Option<&GeoPosition>,
+                &mut AutomaticLocation,
+                WeatherSource,
+                &str,
+            ) -> Result<CityWeather, String>
             + Send
             + 'static,
     ) -> Self {
@@ -617,7 +685,15 @@ impl DualWeatherService {
                     Option<GeoPosition>,
                     String,
                     Option<GeoPosition>,
-                ) = (false, String::new(), None, String::new(), None);
+                    WeatherSourceConfig,
+                ) = (
+                    false,
+                    String::new(),
+                    None,
+                    String::new(),
+                    None,
+                    WeatherSourceConfig::default(),
+                );
                 let mut automatic_location: AutomaticLocation = None;
                 let mut location_proxy: Option<String> = None;
                 // `None` means weather is disabled or paused: block on `rx.recv()` with 0 CPU wakeups.
@@ -643,30 +719,32 @@ impl DualWeatherService {
                     if let Some(first_cmd) = cmd {
                         let mut refresh = matches!(first_cmd, WeatherCmd::RefreshNow);
                         let mut latest_cfg = match first_cmd {
-                            WeatherCmd::Config {
-                                enabled,
-                                office_city,
-                                office_pos,
-                                home_city,
-                                home_pos,
-                            } => Some((enabled, office_city, office_pos, home_city, home_pos)),
+                            WeatherCmd::Config(cfg) => Some((
+                                cfg.enabled,
+                                cfg.office_city,
+                                cfg.office_pos,
+                                cfg.home_city,
+                                cfg.home_pos,
+                                WeatherSourceConfig {
+                                    source: cfg.source,
+                                    qweather_host: cfg.qweather_host,
+                                },
+                            )),
                             WeatherCmd::RefreshNow => None,
                         };
                         while let Ok(more) = rx.try_recv() {
                             match more {
-                                WeatherCmd::Config {
-                                    enabled,
-                                    office_city,
-                                    office_pos,
-                                    home_city,
-                                    home_pos,
-                                } => {
+                                WeatherCmd::Config(cfg) => {
                                     latest_cfg = Some((
-                                        enabled,
-                                        office_city,
-                                        office_pos,
-                                        home_city,
-                                        home_pos,
+                                        cfg.enabled,
+                                        cfg.office_city,
+                                        cfg.office_pos,
+                                        cfg.home_city,
+                                        cfg.home_pos,
+                                        WeatherSourceConfig {
+                                            source: cfg.source,
+                                            qweather_host: cfg.qweather_host,
+                                        },
                                     ))
                                 }
                                 WeatherCmd::RefreshNow => refresh = true,
@@ -765,6 +843,8 @@ impl DualWeatherService {
                         &current_cfg.1,
                         current_cfg.2.as_ref(),
                         &mut automatic_location,
+                        current_cfg.5.source,
+                        &current_cfg.5.qweather_host,
                     );
                     let same_city = current_cfg.3.is_empty()
                         || (current_cfg.3 == current_cfg.1
@@ -776,6 +856,8 @@ impl DualWeatherService {
                             &current_cfg.3,
                             current_cfg.4.as_ref(),
                             &mut automatic_location,
+                            current_cfg.5.source,
+                            &current_cfg.5.qweather_host,
                         )
                     };
                     let complete = office.is_ok() && home.is_ok();
@@ -857,17 +939,41 @@ impl DualWeatherService {
         home_city: &str,
         home_pos: Option<GeoPosition>,
     ) {
+        self.sync_config_full(
+            enabled,
+            office_city,
+            office_pos,
+            home_city,
+            home_pos,
+            WeatherSource::OpenMeteo,
+            "",
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_config_full(
+        &self,
+        enabled: bool,
+        office_city: &str,
+        office_pos: Option<GeoPosition>,
+        home_city: &str,
+        home_pos: Option<GeoPosition>,
+        source: WeatherSource,
+        qweather_host: &str,
+    ) {
         let office_clean = office_city.trim().to_string();
         let home_clean = home_city.trim().to_string();
         let office_pos = office_pos.filter(|p| p.valid() && p.label.trim() == office_clean);
         let home_pos = home_pos.filter(|p| p.valid() && p.label.trim() == home_clean);
-        let _ = self.config_tx.send(WeatherCmd::Config {
+        let _ = self.config_tx.send(WeatherCmd::Config(Box::new(WeatherCmdConfig {
             enabled,
             office_city: office_clean,
             office_pos,
             home_city: home_clean,
             home_pos,
-        });
+            source,
+            qweather_host: qweather_host.trim().to_string(),
+        })));
     }
 
     pub fn refresh_now(&self) {
@@ -1227,7 +1333,7 @@ fn geocode_city_with_region(
 }
 
 fn locate_by_network() -> Result<CityCoordinates, String> {
-    // 严格直连且优先走 IPv4，避免环境变量代理串流，并规避海外 GeoIP 对国内 IPv6 段的误定位。
+    // 严格直连且优先走 IPv4，避免环境变量代理串流，并优先使用国内高精度 IP 库避免海外 GeoIP 将国内运营商 NAT 地址误判到邻市。
     let direct_agent =
         pawkit_core::net::build_direct_ipv4_https_agent(Duration::from_secs(3), Duration::from_secs(5));
     let weather_agents =
@@ -1236,10 +1342,32 @@ fn locate_by_network() -> Result<CityCoordinates, String> {
     let mut any_retryable = false;
     let mut low_confidence_fallback: Option<CityCoordinates> = None;
 
-    // 优先使用公开的 HTTPS 地理定位接口。保留低置信度结果作最后兜底。
-    let global_providers: [(&str, fn(&serde_json::Value) -> Option<CityCoordinates>); 3] = [
-        ("https://ipwho.is/?lang=zh-CN", parse_ipwho_json),
+    // 1. 国内高精度 IP 归属地优先（仅当 country == "中国" 时采信，海外网络自动跳过并交给全球源处理）
+    type CnIpParser = fn(&serde_json::Value) -> Option<(String, Option<String>)>;
+    let cn_providers: [(&str, CnIpParser); 2] = [
+        ("https://myip.ipip.net/json", parse_ipip_json),
+        ("https://r.inews.qq.com/api/ip2city", parse_qq_ip2city_json),
+    ];
+    for (url, parse_cn) in cn_providers {
+        match fetch_weather_json_status(&direct_agent, url) {
+            Ok(val) => {
+                if let Some((city, province)) = parse_cn(&val) {
+                    if let Ok(coords) =
+                        geocode_city_with_region(&weather_agents, &city, province.as_deref())
+                    {
+                        return Ok(coords);
+                    }
+                }
+            }
+            Err(retryable) => any_retryable |= retryable,
+        }
+    }
+
+    // 2. 全球公开 HTTPS 地理定位接口（海外用户主力，同时作为国内源不可用时的兜底）
+    type GlobalIpParser = fn(&serde_json::Value) -> Option<CityCoordinates>;
+    let global_providers: [(&str, GlobalIpParser); 3] = [
         ("https://free.freeipapi.com/api/v1/json", parse_freeipapi_json),
+        ("https://ipwho.is/?lang=zh-CN", parse_ipwho_json),
         ("https://ipinfo.io/json", parse_ipinfo_json),
     ];
     for (url, parse) in global_providers {
@@ -1257,39 +1385,11 @@ fn locate_by_network() -> Result<CityCoordinates, String> {
         }
     }
 
-    // 国内补充接口可能临时失效，仅在公开接口未返回可靠坐标时尝试。
-    match fetch_weather_json_status(&direct_agent, "https://r.inews.qq.com/api/ip2city") {
-        Ok(val) => {
-            if let Some((city, province)) = parse_qq_ip2city_json(&val) {
-                if let Ok(coords) =
-                    geocode_city_with_region(&weather_agents, &city, province.as_deref())
-                {
-                    return Ok(coords);
-                }
-            }
-        }
-        Err(retryable) => any_retryable |= retryable,
-    }
-
-    // 3. 国内 IPIP.net 兜底（同样兼容 IPv4/IPv6，防止纯 IPv6 环境退化到海外误定位）
-    match fetch_weather_json_status(&direct_agent, "https://myip.ipip.net/json") {
-        Ok(val) => {
-            if let Some((city, province)) = parse_ipip_json(&val) {
-                if let Ok(coords) =
-                    geocode_city_with_region(&weather_agents, &city, province.as_deref())
-                {
-                    return Ok(coords);
-                }
-            }
-        }
-        Err(retryable) => any_retryable |= retryable,
-    }
-
     if let Some(coords) = low_confidence_fallback {
         return Ok(coords);
     }
 
-    // 4. 仅在直连出现可重试网络故障时才回退系统代理，避免主源偶发失败就误用代理节点所在城市
+    // 3. 仅在直连出现可重试网络故障时才回退系统代理，避免主源偶发失败就误用代理节点所在城市
     if any_retryable {
         if let Some(proxy_agent) = pawkit_core::net::build_proxy_https_agent(
             Duration::from_secs(3),
@@ -1356,6 +1456,8 @@ pub fn search_cities(query: &str) -> Result<Vec<GeoPosition>, String> {
     search_cities_with_agents(&agents, query)
 }
 
+type CitySearchResult = (String, Result<Vec<GeoPosition>, String>);
+
 /// 输入停顿后再发起城市搜索，最多保留一个在途请求；旧关键词结果不会覆盖新输入。
 #[derive(Default)]
 pub struct CitySearch {
@@ -1364,7 +1466,7 @@ pub struct CitySearch {
     query: String,
     changed_at: f64,
     requested: Option<String>,
-    rx: Option<std::sync::mpsc::Receiver<(String, Result<Vec<GeoPosition>, String>)>>,
+    rx: Option<std::sync::mpsc::Receiver<CitySearchResult>>,
 }
 
 impl CitySearch {
@@ -1452,10 +1554,12 @@ fn geocode_city(agents: &[ureq::Agent], query: &str) -> Result<CityCoordinates, 
     geocode_city_with_region(agents, query, None)
 }
 
-fn fetch_city_weather(
+fn fetch_city_weather_with_source(
     city_query: &str,
     selected_pos: Option<&GeoPosition>,
     location: &mut AutomaticLocation,
+    source: WeatherSource,
+    qweather_host: &str,
 ) -> Result<CityWeather, String> {
     let agents =
         pawkit_core::net::build_http_agents(Duration::from_secs(5), Duration::from_secs(8));
@@ -1468,12 +1572,14 @@ fn fetch_city_weather(
     } else {
         geocode_city(&agents, city_query)?
     };
+    let _ = (source, qweather_host);
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,apparent_temperature,is_day,weather_code,relative_humidity_2m,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset&forecast_days=7&timezone=auto"
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,apparent_temperature,is_day,weather_code,relative_humidity_2m,wind_speed_10m&hourly=temperature_2m,weather_code,precipitation_probability,wind_speed_10m&forecast_hours=24&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset&forecast_days=7&timezone=auto"
     );
     let mut error = "连接超时，请检查网络或代理".to_string();
+    let now_unix = Local::now().timestamp();
     for val in agents.iter().filter_map(|agent| fetch_weather_json(agent, &url)) {
-        match parse_city_weather(city.clone(), &val) {
+        match parse_city_weather_at(city.clone(), &val, now_unix) {
             Ok(mut weather) => {
                 if weather.sun_times.is_none() {
                     let date = weather
@@ -1537,7 +1643,86 @@ fn parse_sun_times(val: &serde_json::Value) -> Option<SunTimes> {
     })
 }
 
+fn parse_hourly_points(val: &serde_json::Value, now_unix: i64) -> Vec<HourlyForecastPoint> {
+    fn percent(value: &serde_json::Value) -> Option<u8> {
+        let value = value.as_f64()?;
+        (0.0..=100.0).contains(&value).then(|| value.round() as u8)
+    }
+    fn finite_f32(value: &serde_json::Value) -> Option<f32> {
+        value.as_f64().map(|v| v as f32).filter(|v| v.is_finite())
+    }
+
+    let hourly = &val["hourly"];
+    let Some(times) = hourly["time"].as_array() else {
+        return Vec::new();
+    };
+    let tz_opt = val["timezone"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<chrono_tz::Tz>().ok());
+
+    let mut parsed = Vec::with_capacity(times.len());
+    let mut prev_unix: Option<i64> = None;
+    for (idx, item) in times.iter().enumerate() {
+        let Some(raw) = item.as_str() else { continue };
+        let Some(temp_c) = finite_f32(&hourly["temperature_2m"][idx]) else {
+            continue;
+        };
+        let unix_ts = if let Ok(rfc) = DateTime::parse_from_rfc3339(raw) {
+            rfc.timestamp()
+        } else {
+            let Some(ndt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M")
+                .or_else(|_| NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S"))
+                .ok()
+            else {
+                continue;
+            };
+            // 夏令时回拨会连续出现两个相同的本地小时：前一个取 earliest()，后一个严格取 latest() 保证 UTC 单调递增。
+            let resolved = if let Some(zone) = tz_opt {
+                let amb = zone.from_local_datetime(&ndt);
+                match (amb.earliest(), amb.latest()) {
+                    (Some(e), Some(l)) if prev_unix.is_some_and(|p| e.timestamp() <= p) => {
+                        Some(l.timestamp())
+                    }
+                    (Some(e), _) => Some(e.timestamp()),
+                    (None, Some(l)) => Some(l.timestamp()),
+                    (None, None) => None,
+                }
+            } else {
+                local_ts_for_tz(ndt, None)
+            };
+            let Some(mut ts) = resolved else { continue };
+            if let Some(prev) = prev_unix {
+                if ts <= prev {
+                    ts = prev + 3600;
+                }
+            }
+            ts
+        };
+        prev_unix = Some(unix_ts);
+        let wmo_code = hourly["weather_code"][idx].as_u64().unwrap_or(0) as u32;
+        parsed.push(HourlyForecastPoint {
+            unix_ts,
+            temp_c,
+            wmo_code,
+            rain_pct: percent(&hourly["precipitation_probability"][idx]),
+            wind_kmh: finite_f32(&hourly["wind_speed_10m"][idx]),
+        });
+    }
+    select_next_12_hours(&parsed, now_unix)
+}
+
+#[cfg(test)]
 fn parse_city_weather(city: String, val: &serde_json::Value) -> Result<CityWeather, String> {
+    parse_city_weather_at(city, val, Local::now().timestamp())
+}
+
+fn parse_city_weather_at(
+    city: String,
+    val: &serde_json::Value,
+    now_unix: i64,
+) -> Result<CityWeather, String> {
     fn percent(value: &serde_json::Value) -> Option<u8> {
         let value = value.as_f64()?;
         (0.0..=100.0).contains(&value).then(|| value.round() as u8)
@@ -1558,6 +1743,7 @@ fn parse_city_weather(city: String, val: &serde_json::Value) -> Result<CityWeath
             })
         })
         .collect();
+    let hourly = parse_hourly_points(val, now_unix);
     let cur = &val["current"];
     let temp_c = finite_f32(&cur["temperature_2m"])
         .ok_or_else(|| "天气数据暂不可用".to_string())?;
@@ -1582,6 +1768,8 @@ fn parse_city_weather(city: String, val: &serde_json::Value) -> Result<CityWeath
         sunset,
         sun_times,
         forecast,
+        hourly,
+        source: WeatherSource::OpenMeteo,
     })
 }
 
@@ -1616,7 +1804,44 @@ mod tests {
             "city": "杭州", "temp_c": 9.0, "apparent_c": 6.0, "wmo_code": 51
         })).unwrap();
         assert!(cached.forecast.is_empty());
+        assert!(cached.hourly.is_empty());
         assert_eq!(cached.humidity_pct, None);
+    }
+
+    #[test]
+    fn hourly_forecast_aligns_by_utc_timestamp_across_dst_rollback() {
+        // 2026-11-01 America/New_York 夏令时回拨：01:00 连续出现两次（EDT -04:00 与 EST -05:00）
+        let provider = serde_json::json!({
+            "timezone": "America/New_York",
+            "current": { "temperature_2m": 12.0, "apparent_temperature": 11.0, "weather_code": 2 },
+            "daily": {
+                "time": ["2026-11-01"],
+                "temperature_2m_max": [16.0], "temperature_2m_min": [8.0],
+                "weather_code": [2], "precipitation_probability_max": [20]
+            },
+            "hourly": {
+                "time": [
+                    "2026-11-01T00:00",
+                    "2026-11-01T01:00",
+                    "2026-11-01T01:00",
+                    "2026-11-01T02:00",
+                    "2026-11-01T03:00"
+                ],
+                "temperature_2m": [13.0, 12.0, 11.0, 10.0, 9.0],
+                "weather_code": [0, 2, 3, 61, 61],
+                "precipitation_probability": [0, 10, 20, 60, 70],
+                "wind_speed_10m": [5.0, 6.0, 7.0, 8.0, 9.0]
+            }
+        });
+        // 当前处于第二次 01:30 EST（2026-11-01T06:30:00Z）
+        let now_est = DateTime::parse_from_rfc3339("2026-11-01T01:30:00-05:00")
+            .unwrap()
+            .timestamp();
+        let city = parse_city_weather_at("New York".into(), &provider, now_est).unwrap();
+        assert_eq!(city.hourly.len(), 3, "应严格按 UTC 从第二次 01:00 EST 起取 3 个小时");
+        assert_eq!(city.hourly[0].temp_c, 11.0);
+        assert_eq!(city.hourly[1].unix_ts - city.hourly[0].unix_ts, 3600);
+        assert_eq!(city.hourly[2].unix_ts - city.hourly[1].unix_ts, 3600);
     }
 
     #[test]

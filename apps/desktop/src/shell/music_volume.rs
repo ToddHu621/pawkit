@@ -1,26 +1,136 @@
 //! Windows 音量混合器中的播放器独立音量控制（基于 `ISimpleAudioVolume` 会话接口）：
-//! 只操作与当前活跃播放器进程/UWP AUMID 匹配的音频会话，绝不修改 Windows 系统主音量。
+//! - 只操作与当前活跃播放器进程/UWP AUMID 匹配的音频会话，绝不修改 Windows 系统主音量；
+//! - 所有 COM 读写均隔离在独立后台工作线程，并设置 2 秒硬超时，避免异常音频驱动拖垮音乐采样或 UI。
 
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
+
+const VOLUME_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const VOLUME_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const WORKER_QUEUE_CAP: usize = 8;
+
+enum VolumeJob {
+    Read {
+        source: String,
+        reply: mpsc::SyncSender<Option<(u32, bool)>>,
+    },
+    SetVolume {
+        source: String,
+        percent: u32,
+        reply: mpsc::SyncSender<bool>,
+    },
+    SetMute {
+        source: String,
+        muted: bool,
+        reply: mpsc::SyncSender<bool>,
+    },
+}
+
+fn worker_tx() -> &'static mpsc::SyncSender<VolumeJob> {
+    static TX: OnceLock<mpsc::SyncSender<VolumeJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<VolumeJob>(WORKER_QUEUE_CAP);
+        let _ = std::thread::Builder::new()
+            .name("pawkit-music-volume".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        VolumeJob::Read { source, reply } => {
+                            let _ = reply.try_send(read_sync(&source));
+                        }
+                        VolumeJob::SetVolume {
+                            source,
+                            percent,
+                            reply,
+                        } => {
+                            let _ = reply.try_send(set_volume_sync(&source, percent));
+                        }
+                        VolumeJob::SetMute {
+                            source,
+                            muted,
+                            reply,
+                        } => {
+                            let _ = reply.try_send(set_mute_sync(&source, muted));
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+fn wait_reply_bounded<T>(rx: mpsc::Receiver<T>, timeout: Duration, fallback: T) -> T {
+    rx.recv_timeout(timeout).unwrap_or(fallback)
+}
 
 #[derive(Default)]
 pub struct MusicVolumeReader {
     source: String,
     at: Option<Instant>,
     value: Option<(u32, bool)>,
+    pending_rx: Option<mpsc::Receiver<Option<(u32, bool)>>>,
+    pending_since: Option<Instant>,
 }
 
 impl MusicVolumeReader {
+    /// 非阻塞轮询播放器音量：先回收后台工作线程已就绪的结果，必要时异步投递新的读取请求，绝不阻塞调用线程。
     pub fn poll(&mut self, source: &str) -> Option<(u32, bool)> {
-        if self.source != source
+        if let Some(rx) = self.pending_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(val) => {
+                    self.value = val;
+                    self.pending_rx = None;
+                    self.pending_since = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_rx = None;
+                    self.pending_since = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if self
+                        .pending_since
+                        .is_some_and(|since| since.elapsed() >= VOLUME_IO_TIMEOUT)
+                    {
+                        self.pending_rx = None;
+                        self.pending_since = None;
+                    }
+                }
+            }
+        }
+
+        let source_changed = self.source != source;
+        if source_changed {
+            self.source = source.to_string();
+            self.value = None;
+            self.pending_rx = None;
+            self.pending_since = None;
+            self.at = None;
+        }
+
+        if source.trim().is_empty() {
+            self.value = None;
+            return None;
+        }
+
+        let due = source_changed
             || self
                 .at
-                .is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
-        {
-            self.source = source.to_string();
-            self.at = Some(Instant::now());
-            self.value = read(source);
+                .is_none_or(|at| at.elapsed() >= VOLUME_POLL_INTERVAL);
+        if due && self.pending_rx.is_none() {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if worker_tx()
+                .try_send(VolumeJob::Read {
+                    source: self.source.clone(),
+                    reply: reply_tx,
+                })
+                .is_ok()
+            {
+                self.at = Some(Instant::now());
+                self.pending_rx = Some(reply_rx);
+                self.pending_since = Some(Instant::now());
+            }
         }
+
         self.value
     }
 }
@@ -211,7 +321,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub fn read(source: &str) -> Option<(u32, bool)> {
+fn read_sync(source: &str) -> Option<(u32, bool)> {
     platform::with_sessions(source, None, |sessions| {
         sessions
             .iter()
@@ -225,7 +335,7 @@ pub fn read(source: &str) -> Option<(u32, bool)> {
 }
 
 #[cfg(windows)]
-pub fn set_volume(source: &str, percent: u32) -> bool {
+fn set_volume_sync(source: &str, percent: u32) -> bool {
     platform::with_sessions(source, false, |sessions| {
         if sessions.is_empty() {
             return false;
@@ -245,7 +355,7 @@ pub fn set_volume(source: &str, percent: u32) -> bool {
 }
 
 #[cfg(windows)]
-pub fn set_mute(source: &str, muted: bool) -> bool {
+fn set_mute_sync(source: &str, muted: bool) -> bool {
     platform::with_sessions(source, false, |sessions| {
         if sessions.is_empty() {
             return false;
@@ -260,18 +370,71 @@ pub fn set_mute(source: &str, muted: bool) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn read(_source: &str) -> Option<(u32, bool)> {
+fn read_sync(_source: &str) -> Option<(u32, bool)> {
     None
 }
 
 #[cfg(not(windows))]
-pub fn set_volume(_source: &str, _percent: u32) -> bool {
+fn set_volume_sync(_source: &str, _percent: u32) -> bool {
     false
 }
 
 #[cfg(not(windows))]
-pub fn set_mute(_source: &str, _muted: bool) -> bool {
+fn set_mute_sync(_source: &str, _muted: bool) -> bool {
     false
+}
+
+pub fn read(source: &str) -> Option<(u32, bool)> {
+    if source.trim().is_empty() {
+        return None;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    if worker_tx()
+        .try_send(VolumeJob::Read {
+            source: source.to_string(),
+            reply: tx,
+        })
+        .is_err()
+    {
+        return None;
+    }
+    wait_reply_bounded(rx, VOLUME_IO_TIMEOUT, None)
+}
+
+pub fn set_volume(source: &str, percent: u32) -> bool {
+    if source.trim().is_empty() {
+        return false;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    if worker_tx()
+        .try_send(VolumeJob::SetVolume {
+            source: source.to_string(),
+            percent,
+            reply: tx,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    wait_reply_bounded(rx, VOLUME_IO_TIMEOUT, false)
+}
+
+pub fn set_mute(source: &str, muted: bool) -> bool {
+    if source.trim().is_empty() {
+        return false;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    if worker_tx()
+        .try_send(VolumeJob::SetMute {
+            source: source.to_string(),
+            muted,
+            reply: tx,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    wait_reply_bounded(rx, VOLUME_IO_TIMEOUT, false)
 }
 
 #[cfg(test)]
@@ -304,5 +467,21 @@ mod tests {
         assert_eq!(read("peeko-missing-player.exe"), None);
         assert!(!set_volume("peeko-missing-player.exe", 75));
         assert!(!set_mute("", true));
+    }
+
+    #[test]
+    fn volume_reader_poll_is_non_blocking_and_bounded_wait_times_out() {
+        let (_tx, rx) = mpsc::sync_channel::<bool>(1);
+        let started = Instant::now();
+        assert!(!wait_reply_bounded(rx, Duration::from_millis(25), false));
+        assert!(started.elapsed() < Duration::from_millis(250));
+
+        let mut reader = MusicVolumeReader::default();
+        let t0 = Instant::now();
+        let _ = reader.poll("peeko-missing-player.exe");
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "MusicVolumeReader::poll must return immediately without blocking on COM"
+        );
     }
 }

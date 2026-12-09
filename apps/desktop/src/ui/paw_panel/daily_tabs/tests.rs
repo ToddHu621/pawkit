@@ -3,9 +3,11 @@ mod daily_tab_tests {
     use crate::config::DesktopSkinPreset;
     use chrono::TimeZone;
 
-    fn collect_texts_and_rects(
-        shapes: &[egui::epaint::ClippedShape],
-    ) -> (Vec<(String, Rect)>, Vec<(Rect, Color32, Stroke)>) {
+    type TextRect = (String, Rect);
+    type PaintedRect = (Rect, Color32, Stroke);
+    type CollectedShapes = (Vec<TextRect>, Vec<PaintedRect>);
+
+    fn collect_texts_and_rects(shapes: &[egui::epaint::ClippedShape]) -> CollectedShapes {
         fn visit(
             shape: &egui::Shape,
             texts: &mut Vec<(String, Rect)>,

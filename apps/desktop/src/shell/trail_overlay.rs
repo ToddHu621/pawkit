@@ -58,6 +58,12 @@ impl TrailOverlay {
         }
     }
 
+    pub fn touch_active_path(&mut self, now: f64) {
+        if let Some(record) = self.last.and_then(|id| self.hosts.get_mut(&id)) {
+            record.scene.touch_active_path(now);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn segment(
         &mut self,
@@ -113,11 +119,13 @@ impl TrailOverlay {
             self.native.sync(
                 &mut self.hosts,
                 &mut self.last,
-                style,
-                dark,
-                reduced,
-                locked,
-                now,
+                win::SyncFrame {
+                    style,
+                    dark,
+                    reduced,
+                    locked,
+                    now,
+                },
             )
         }
         #[cfg(not(windows))]

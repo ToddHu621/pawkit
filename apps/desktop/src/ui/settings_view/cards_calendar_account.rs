@@ -116,7 +116,7 @@ impl SettingsBookUi {
         if let Some(mut draft) = state.draft.take() {
             let ctx = ui.ctx().clone();
             let dialog = egui::Modal::new(Id::new("calendar_connection_modal")).show(&ctx, |ui| {
-                ui.set_style(super::settings_scoped_style(&ui.style(), pal));
+                ui.set_style(super::settings_scoped_style(ui.style(), pal));
                 ui.set_width((ctx.screen_rect().width() - 48.0).clamp(220.0, 476.0));
                 ui.heading("连接日历账号");
                 ui.label("从所选平台读取日程，专用密码保存在此电脑上。");
@@ -334,7 +334,7 @@ fn read_system_clipboard_text() -> Option<String> {
         let result = (|| {
             let handle = HGLOBAL(GetClipboardData(format).ok()?.0);
             let byte_len = GlobalSize(handle);
-            if byte_len < 2 || byte_len > 256 * 1024 {
+            if !(2..=256 * 1024).contains(&byte_len) {
                 return None;
             }
             let ptr = GlobalLock(handle).cast::<u16>();

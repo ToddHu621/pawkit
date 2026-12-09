@@ -163,7 +163,14 @@ impl CompanionApp {
         let prev_projected_key = self.projected_queue_key.clone();
         let (pet, bag) = self.reminder_surfaces(locked);
         let settings = &self.settings;
-        self.notify_queue.tick_visible_at(dt, Instant::now(), |category| {
+        let held = self.notify_queue.active().is_some_and(|active| {
+            active.item.category == NotifyCategory::AiSession
+                && self.renderer.paw_panel.ai_notices.holds_banner(&active.item.dedup_key)
+        });
+        self.notify_queue.tick_visible_at(if held { 0.0 } else { dt }, Instant::now(), |category| {
+            if category == NotifyCategory::ContextSuggestion {
+                return pet || bag;
+            }
             category.reminder_group().is_none_or(|group| {
                 let (pet_target, bag_target) = settings.reminder_targets(group, pet, bag);
                 pet_target || bag_target
@@ -609,10 +616,12 @@ impl CompanionApp {
             raw_cursor_stage
         };
 
+        let freeze_motion = currently_dragging
+            || (self.main_fullscreen_hidden && self.stage.window_perch.is_some());
         let new_strokes = if office_desk_visible {
-            self.stage.step_frame_without_cursor_gaze(dt, cursor_stage, currently_dragging)
+            self.stage.step_frame_without_cursor_gaze(dt, cursor_stage, freeze_motion)
         } else {
-            self.stage.step_frame(dt, cursor_stage, currently_dragging)
+            self.stage.step_frame(dt, cursor_stage, freeze_motion)
         };
         set_desktop_gaze_watch(
             !locked && !self.user_hidden && !self.main_fullscreen_hidden
@@ -806,6 +815,10 @@ impl CompanionApp {
             let on = self.settings.safe_clipboard_enabled;
             plugins::sync_builtin_disabled_entry(&mut self.settings, "clipboard", on);
             self.clip_svc.set_enabled(self.settings.safe_clipboard_enabled);
+            self.clip_svc.set_policy(
+                &self.settings.clipboard_ignored_apps,
+                self.settings.clipboard_retention_days,
+            );
         }
         if sync_flags.ai_quota_changed || sync_flags.plugins_changed {
             let mut ai_q_cfg = self.settings.ai_quota.clone();
@@ -824,6 +837,12 @@ impl CompanionApp {
         if sync_flags.ai_sessions_changed || sync_flags.plugins_changed {
             let effective_cfg = self.effective_ai_sessions_config();
             self.ai_sessions_svc.sync(&effective_cfg);
+            self.renderer.paw_panel.ai_notices.reconcile(
+                &effective_cfg,
+                &self.ai_sessions_svc.snapshot(),
+                chrono::Local::now().timestamp(),
+                crate::shell::env_sense::screen_locked(),
+            );
             if !effective_cfg.enabled {
                 self.notify_queue.clear_category(NotifyCategory::AiSession);
                 self.sync_bubble_from_queue();
@@ -904,7 +923,9 @@ impl CompanionApp {
             self.execute_command(now, cmd);
         }
         self.prune_completed_todo_notifications(now);
+        crate::ui::i18n::set_active_locale(ctx, self.settings.locale);
         self.sync_stock_watch_visibility(now);
+        self.sync_perf_monitor_visibility(ctx);
         let vol_installed = crate::assist::toolbox_data::ToolboxTool::Volume
             .is_installed(&self.settings.disabled_plugins);
         let audio_mixer_visible = vol_installed
@@ -915,6 +936,21 @@ impl CompanionApp {
             && self.renderer.paw_panel.toolbox_state.active_tool()
                 == Some(crate::assist::toolbox_data::ToolboxTool::Volume);
         self.audio_mixer_svc.set_ui_visible(audio_mixer_visible);
+        let pin_installed = crate::assist::toolbox_data::ToolboxTool::WindowPin
+            .is_installed(&self.settings.disabled_plugins);
+        let window_pin_visible = pin_installed
+            && self.renderer.paw_panel.open
+            && self.renderer.paw_panel.active_plugin_id.is_none()
+            && !self.renderer.paw_panel.reminders_page_open
+            && self.renderer.paw_panel.active_tab == crate::config::PawTab::Toolbox
+            && self.renderer.paw_panel.toolbox_state.active_tool()
+                == Some(crate::assist::toolbox_data::ToolboxTool::WindowPin);
+        self.window_pin_svc.set_ui_visible(window_pin_visible);
+        if self.managed_by_shell {
+            self.window_pin_svc
+                .tick_refresh(window_pin_visible, Instant::now());
+        }
+        self.poll_and_sync_screenshot_service(now);
         self.renderer
             .paw_panel
             .toolbox_state
@@ -943,6 +979,320 @@ impl CompanionApp {
         set_drawer_open_watch(self.active_drawer.is_some() || self.renderer.paw_panel.open);
     }
 
+    fn poll_and_sync_screenshot_service(&mut self, now: DateTime<Local>) {
+        use crate::assist::screenshot::{ScreenshotEvent, ScreenshotTriggerMode};
+        use crate::shell::context_actions::ContextAction;
+        use crate::shell::quick_trigger::{DoubleTapAction, QuickTriggerEvent};
+
+        crate::shell::diagnostics::set_verbose_logging(self.settings.debug_logging_enabled);
+        crate::shell::dnd::sync_runtime_policy(
+            self.settings.game_mode_enabled,
+            self.settings.ignore_hotkeys_on_fullscreen,
+            &self.settings.wakeup_blacklist_apps,
+        );
+
+        let shot_installed = crate::assist::toolbox_data::ToolboxTool::Screenshot
+            .is_installed(&self.settings.disabled_plugins);
+        let pin_installed = crate::assist::toolbox_data::ToolboxTool::WindowPin
+            .is_installed(&self.settings.disabled_plugins);
+        if self.managed_by_shell {
+            self.screenshot_svc
+                .sync_hotkey_config(shot_installed, &self.settings.toolbox.screenshot);
+            self.window_pin_svc
+                .sync_hotkey_config(pin_installed, &self.settings.toolbox.window_pin);
+            self.quick_trigger_svc.sync_config(
+                self.settings.double_tap_modifier,
+                self.settings.double_tap_action,
+            );
+        }
+
+        // 消费窗口图钉事件（全局置顶热键触发 + 顶部灵动岛操作回执）
+        for pev in self.window_pin_svc.poll_events() {
+            match pev {
+                crate::assist::window_pin::WindowPinEvent::HotkeyTriggered => {
+                    if pin_installed {
+                        self.execute_command(
+                            now,
+                            StageCommand::WindowPinAction(
+                                crate::assist::window_pin::WindowPinCommand::ToggleForegroundPin {
+                                    fallback_hwnd: crate::shell::native_stage::last_external_foreground_hwnd(),
+                                },
+                            ),
+                        );
+                    }
+                }
+                crate::assist::window_pin::WindowPinEvent::Feedback { title, is_error } => {
+                    self.notify_queue
+                        .clear_category(NotifyCategory::ContextSuggestion);
+                    let mut item = NotifyItem::simple(
+                        "ctx:winpin",
+                        NotifyCategory::ContextSuggestion,
+                        NotifyPriority::Normal,
+                        title,
+                        String::new(),
+                        if is_error { 4.0 } else { 2.8 },
+                    );
+                    item.can_snooze = false;
+                    self.push_notify_item(item);
+                    self.egui_ctx.request_repaint_of(
+                        eframe::egui::ViewportId::from_hash_of("peeko_top_paw_v1"),
+                    );
+                }
+                crate::assist::window_pin::WindowPinEvent::HotkeyConflict(_)
+                | crate::assist::window_pin::WindowPinEvent::HotkeyRegistered(_) => {}
+            }
+        }
+        self.renderer
+            .paw_panel
+            .toolbox_state
+            .window_pin_hotkey_conflict = self
+            .window_pin_svc
+            .hotkey_conflict_hint()
+            .map(str::to_owned);
+
+        // #4：消费全局双击修饰键触发事件（划词翻译 / 区域截图 / 展开百宝袋）
+        for qev in self.quick_trigger_svc.poll_events() {
+            let QuickTriggerEvent::Fired { action, .. } = qev;
+            match action {
+                DoubleTapAction::Screenshot => {
+                    if shot_installed {
+                        self.execute_command(
+                            now,
+                            StageCommand::StartScreenshot {
+                                mode: ScreenshotTriggerMode::Region,
+                                delay_ms: 0,
+                            },
+                        );
+                    }
+                }
+                DoubleTapAction::TogglePawPanel => {
+                    self.execute_command(now, StageCommand::TogglePawPanel);
+                }
+                DoubleTapAction::SmartSelectionOrPanel => {
+                    let tx = self.selection_grab_tx.clone();
+                    let ctx_wake = self.egui_ctx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("pawkit-selection-grab".into())
+                        .spawn(move || {
+                            let grabbed = crate::shell::quick_trigger::grab_selected_text_safely();
+                            let _ = tx.send(grabbed);
+                            ctx_wake.request_repaint();
+                        });
+                }
+            }
+        }
+
+        // 消费后台安全划词取词结果：有选中文本则执行翻译，无选中文本则温和展开百宝袋
+        while let Ok(grabbed) = self.selection_grab_rx.try_recv() {
+            if let Some(text) = grabbed {
+                self.spawn_quick_text_translation(text);
+            } else {
+                self.execute_command(now, StageCommand::TogglePawPanel);
+            }
+        }
+
+        // 消费异步文本翻译结果（来自 #4 划词或 #5 灵动岛英文翻译建议）
+        while let Ok((_src, res)) = self.quick_translate_rx.try_recv() {
+            self.notify_queue
+                .clear_category(NotifyCategory::ContextSuggestion);
+            match res {
+                Ok((translated, engine)) => {
+                    let preview = crate::assist::safe_clipboard::preview_single_line(&translated, 34);
+                    let dedup_key = format!(
+                        "ctx:tr-res:{:016x}",
+                        crate::shell::context_actions::stable_hash_str(&translated)
+                    );
+                    let mut item = NotifyItem::simple(
+                        dedup_key,
+                        NotifyCategory::ContextSuggestion,
+                        NotifyPriority::Normal,
+                        format!("译文 · {preview}"),
+                        format!("{engine} · 点击复制译文"),
+                        9.0,
+                    );
+                    item.action_label = Some("复制译文".to_string());
+                    item.action = NotifyAction::ContextAction(ContextAction::CopyText(translated));
+                    item.can_snooze = false;
+                    self.push_notify_item(item);
+                }
+                Err(err) => {
+                    let mut item = NotifyItem::simple(
+                        "ctx:tr-err",
+                        NotifyCategory::ContextSuggestion,
+                        NotifyPriority::Normal,
+                        format!(
+                            "翻译暂不可用 · {}",
+                            crate::assist::safe_clipboard::preview_single_line(&err, 28)
+                        ),
+                        String::new(),
+                        3.6,
+                    );
+                    item.can_snooze = false;
+                    self.push_notify_item(item);
+                }
+            }
+            self.egui_ctx
+                .request_repaint_of(eframe::egui::ViewportId::from_hash_of("peeko_top_paw_v1"));
+        }
+
+        // #5：剪贴板上下文感知建议胶囊（网址 / 本地路径终端打开 / HEX 色卡 / 英文快翻）
+        if self.managed_by_shell
+            && self.settings.context_capsule_enabled
+            && self.settings.safe_clipboard_enabled
+            && !crate::shell::dnd::should_suppress_popups()
+        {
+            let latest = {
+                let hist = self.clip_svc.lock();
+                hist.items
+                    .first()
+                    .filter(|entry| entry.image.is_none())
+                    .map(|entry| (entry.text.clone(), entry.copied_at, entry.source_app.clone()))
+            };
+            let suggestion = match latest {
+                Some((ref txt, copied_at, ref src_app)) => self.context_tracker.observe_latest(
+                    Some(txt.as_str()),
+                    copied_at,
+                    src_app.as_str(),
+                    Instant::now(),
+                ),
+                None => self
+                    .context_tracker
+                    .observe_latest(None, None, "", Instant::now()),
+            };
+            if let Some(sug) = suggestion {
+                self.notify_queue
+                    .clear_category(NotifyCategory::ContextSuggestion);
+                let mut item = NotifyItem::simple(
+                    sug.dedup_key,
+                    NotifyCategory::ContextSuggestion,
+                    NotifyPriority::Normal,
+                    sug.title,
+                    sug.summary,
+                    sug.duration_secs,
+                );
+                item.action_label = Some(sug.action_label);
+                item.action = NotifyAction::ContextAction(sug.action);
+                item.can_snooze = false;
+                self.push_notify_item(item);
+                self.egui_ctx
+                    .request_repaint_of(eframe::egui::ViewportId::from_hash_of("peeko_top_paw_v1"));
+            }
+        }
+
+        let events = self.screenshot_svc.poll_events();
+        self.renderer
+            .paw_panel
+            .toolbox_state
+            .screenshot_hotkey_conflict = self.screenshot_svc.hotkey_conflict_hint.clone();
+
+        for ev in events {
+            match ev {
+                ScreenshotEvent::HotkeyTriggered => {
+                    if shot_installed {
+                        self.execute_command(
+                            now,
+                            StageCommand::StartScreenshot {
+                                mode: ScreenshotTriggerMode::Region,
+                                delay_ms: 0,
+                            },
+                        );
+                    }
+                }
+                ScreenshotEvent::HotkeyConflict(_) | ScreenshotEvent::HotkeyRegistered(_) => {}
+                ScreenshotEvent::CopiedToClipboard {
+                    width,
+                    height,
+                    auto_saved,
+                } => {
+                    let sub = if auto_saved.is_some() {
+                        "已同时存档本地副本"
+                    } else {
+                        ""
+                    };
+                    self.say_bubble(
+                        format!("截图已复制 ({width}×{height})"),
+                        sub,
+                        None,
+                        None,
+                        2.8,
+                    );
+                }
+                ScreenshotEvent::ColorPicked { hex, .. } => {
+                    self.say_bubble(format!("已复制色值 {hex}"), "", None, None, 2.6);
+                }
+                ScreenshotEvent::SavedToFile(path) => {
+                    let fname = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    self.say_bubble("截图已保存", fname, None, None, 3.0);
+                }
+                ScreenshotEvent::ShareFile(path) => {
+                    let _ = crate::shell::native_stage::share_sheet::show_windows_share_sheet(
+                        vec![path],
+                        "小兜截图".into(),
+                    );
+                }
+                ScreenshotEvent::AddToShelf(path) => {
+                    let added = self.store_shelf_files(vec![path]);
+                    if added > 0 {
+                        let mut item = NotifyItem::simple(
+                            "screenshot-shelf-added",
+                            NotifyCategory::FileShelf,
+                            NotifyPriority::Low,
+                            "截图已放入毛线球文件架",
+                            "",
+                            4.5,
+                        );
+                        item.action_label = Some("查看".to_string());
+                        item.action = NotifyAction::OpenYarnDrawer;
+                        item.can_snooze = false;
+                        self.push_notify_item(item);
+                    }
+                }
+                ScreenshotEvent::OcrCopied { char_count } => {
+                    self.say_bubble(
+                        format!("已复制识别文字 ({char_count} 字)"),
+                        "",
+                        None,
+                        None,
+                        2.8,
+                    );
+                }
+                ScreenshotEvent::Notice { title, body } => {
+                    self.say_bubble(title, body, None, None, 3.2);
+                }
+            }
+        }
+    }
+
+    pub(super) fn spawn_quick_text_translation(&mut self, text: String) {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let target_lang = self.settings.toolbox.screenshot.translate_target_lang;
+        let ai_cfg = self.settings.ai_quota.clone();
+        let prefer_offline = self.settings.toolbox.screenshot.offline_translate_enabled;
+        let model_dir = self.settings.toolbox.screenshot.offline_model_dir.clone();
+        let tx = self.quick_translate_tx.clone();
+        let ctx_wake = self.egui_ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("pawkit-quick-translate".into())
+            .spawn(move || {
+                let res = crate::assist::screenshot::translate::translate_plain_text(
+                    &trimmed,
+                    target_lang,
+                    &ai_cfg,
+                    prefer_offline,
+                    &model_dir,
+                );
+                let _ = tx.send((trimmed, res));
+                ctx_wake.request_repaint();
+            });
+    }
+
     pub(super) fn prune_completed_todo_notifications(&mut self, now: DateTime<Local>) {
         let today_str = now.format("%Y-%m-%d").to_string();
         let today_date = now.date_naive();
@@ -961,11 +1311,28 @@ impl CompanionApp {
         let removed = self
             .notify_queue
             .retain_category(NotifyCategory::Todo, |dedup_key| {
-                let keep = dedup_key
+                let keep = if let Some(tid) = dedup_key
                     .strip_prefix("todo-due-")
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .is_some_and(&is_todo_still_due);
+                {
+                    is_todo_still_due(tid)
+                } else if let Some(tid) = dedup_key
+                    .strip_prefix("ext-todo-add:")
+                    .or_else(|| dedup_key.strip_prefix("ext-todo-force-undo:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    todos.iter().any(|t| t.id == tid)
+                } else if let Some(bid) = dedup_key
+                    .strip_prefix("ext-todo-batch:")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    todos.iter().any(|t| t.batch_id.as_deref() == Some(bid))
+                } else {
+                    true
+                };
                 if !keep {
                     pruned_keys.push(dedup_key.to_string());
                 }
@@ -1015,295 +1382,463 @@ impl CompanionApp {
         }
     }
 
-    pub(super) fn poll_ai_sessions_and_push_ui(&mut self) {
-        let effective_cfg = self.effective_ai_sessions_config();
+    pub(super) fn sync_perf_monitor_visibility(&mut self, ctx: &egui::Context) {
+        let display_sleeping = crate::shell::env_sense::screen_locked()
+            || crate::shell::env_sense::display_powered_off();
+        let enabled = !display_sleeping
+            && self.settings.perf_monitor_enabled
+            && !self.settings.disabled_plugins.contains("perf-monitor");
+        let panel_open = enabled
+            && self.renderer.paw_panel.open
+            && self.renderer.paw_panel.active_plugin_id.is_none()
+            && !self.renderer.paw_panel.reminders_page_open
+            && self.renderer.paw_panel.active_tab == crate::config::PawTab::Perf;
+        let capsule_metrics = if enabled && self.settings.paw_anchor_mode.is_docked() {
+            self.settings.capsule_perf_metrics.clone()
+        } else {
+            Vec::new()
+        };
+        let demand = crate::assist::PerfSampleDemand {
+            enabled,
+            panel_open,
+            capsule_metrics,
+            traffic_period_days: self.settings.perf_traffic_period_days,
+        };
+        self.perf_svc.sync_demand(demand);
+        let snap = self.perf_svc.snapshot_arc();
+        crate::ui::paw_panel::set_active_perf_snapshot(ctx, snap);
+    }
 
-        // Retry starting on next frame if lane was busy during rapid OFF -> ON toggle,
-        // or stop cleanly if disabled via any path.
+    pub(super) fn poll_ai_sessions_and_push_ui(&mut self, now: i64, locked: bool) {
+        use crate::assist::ai_sessions::SessionNoticeKind as Kind;
+
+        let effective_cfg = self.effective_ai_sessions_config();
         if effective_cfg.enabled != self.ai_sessions_svc.is_running() {
             self.ai_sessions_svc.sync(&effective_cfg);
         }
-
-        // Drain async session jump outcomes from the background SHELL_OPEN worker.
         while let Ok((tid, res)) = self.ai_session_jump_rx.try_recv() {
-            match res {
-                Ok(()) => {}
-                Err(msg) => {
-                    self.renderer
-                        .paw_panel
-                        .set_ai_session_jump_feedback(tid, msg);
-                }
+            if let Err(msg) = res {
+                self.renderer.paw_panel.set_ai_session_jump_feedback(tid, msg);
             }
-        }
-
-        if !effective_cfg.enabled {
-            self.renderer.paw_panel.set_ai_sessions_snapshot(None);
-            self.settings_ui.ai_sessions_snap = Default::default();
-            return;
         }
 
         let snap = self.ai_sessions_svc.snapshot();
-        self.renderer
-            .paw_panel
-            .set_ai_sessions_snapshot(Some(std::sync::Arc::clone(&snap)));
         self.settings_ui.ai_sessions_snap = std::sync::Arc::clone(&snap);
+        self.renderer.paw_panel.set_ai_sessions_snapshot(
+            (effective_cfg.enabled && !locked).then(|| std::sync::Arc::clone(&snap)),
+        );
+        self.renderer.paw_panel.ai_notices.reconcile(&effective_cfg, &snap, now, locked);
+        let mut queue_changed = false;
+        for transition in self.ai_sessions_svc.drain_transitions() {
+            let provider = transition.key.provider;
+            let Some(notice) = notice_for_ai_transition(&transition) else { continue; };
+            let session = snap.sessions.iter().find(|s| s.key == transition.key);
+            if !effective_cfg.show_non_desktop_sessions && session.is_some_and(|s| {
+                matches!(s.origin, crate::assist::ai_sessions::SessionOrigin::Cli | crate::assist::ai_sessions::SessionOrigin::Ide)
+            }) && notice.kind != Kind::Resolved {
+                continue;
+            }
+            let quiet = (locked && !notice.kind.is_pending()) || (!locked && effective_cfg.suppress_when_foreground
+                && crate::shell::ai_session_jump::is_ai_session_foreground(
+                    provider.id_str(),
+                    Some(transition.project_name.as_str()).filter(|p| !p.is_empty()),
+                    session.and_then(|s| s.cwd.as_deref()),
+                ));
+            if quiet && notice.kind != Kind::Resolved {
+                continue;
+            }
+            let key = notice.exact_key(&transition.key).unwrap_or_else(|| {
+                format!("ai-notice:{}:{}:{}", transition.key.canonical_id(), notice.kind as u8, transition.timestamp_ts)
+            });
+            if !effective_cfg.permits_notice(provider, notice.kind) {
+                continue;
+            }
+            let hide_sensitive = locked
+                || self.main_fullscreen_hidden
+                || self.top_paw_stage.is_fullscreen_hidden();
+            let item = make_ai_session_notify_item(key.clone(), &transition, notice.kind, session);
+            let inserted = self.renderer.paw_panel.ai_notices.receive(
+                key,
+                &transition,
+                notice,
+                session,
+                crate::ui::paw_panel::AiNoticeVisibility {
+                    preview: !hide_sensitive && effective_cfg.permits_preview(provider),
+                    explicit_summary: !hide_sensitive && effective_cfg.permits_explicit_summary(),
+                },
+                now,
+            );
+            if !inserted || locked {
+                continue;
+            }
 
-        let transitions = self.ai_sessions_svc.drain_transitions();
-        if !transitions.is_empty() {
-            for tr in &transitions {
-                let session_cwd = snap
-                    .sessions
-                    .iter()
-                    .find(|s| s.key == tr.key)
-                    .and_then(|s| s.cwd.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let project_opt = {
-                    let p = tr.project_name.trim();
-                    (!p.is_empty()).then_some(p)
-                };
-                let provider_in_foreground = if effective_cfg.suppress_when_foreground {
-                    crate::shell::ai_session_jump::is_ai_session_foreground(
-                        tr.key.provider.id_str(),
-                        project_opt,
-                        session_cwd,
-                    )
-                } else {
-                    false
-                };
-                if let Some(item) =
-                    build_ai_session_notify_item(tr, &effective_cfg, provider_in_foreground)
-                {
-                    let meta_key = (
-                        tr.key.provider.id_str().to_string(),
-                        tr.key.thread_id.clone(),
-                    );
-                    let cached_cwd = session_cwd
-                        .map(str::to_string)
-                        .or_else(|| project_opt.map(str::to_string));
-                    let cached_title = {
-                        let t = tr.title.trim();
-                        (!t.is_empty()).then(|| t.to_string())
-                    };
-                    if self.ai_session_transition_meta.len() >= 64
-                        && !self.ai_session_transition_meta.contains_key(&meta_key)
-                    {
-                        if let Some(evict_key) =
-                            self.ai_session_transition_meta.keys().next().cloned()
-                        {
-                            self.ai_session_transition_meta.remove(&evict_key);
-                        }
-                    }
-                    self.ai_session_transition_meta
-                        .insert(meta_key, (cached_cwd, cached_title));
-                    self.push_notify_item(item);
+            let meta_key = (provider.id_str().to_string(), transition.key.thread_id.clone());
+            if self.ai_session_transition_meta.len() >= 64
+                && !self.ai_session_transition_meta.contains_key(&meta_key)
+            {
+                if let Some(evict_key) = self.ai_session_transition_meta.keys().next().cloned() {
+                    self.ai_session_transition_meta.remove(&evict_key);
                 }
             }
+            if !transition.key.thread_id.starts_with("wpn-") {
+                let cwd = session.and_then(|s| s.cwd.clone());
+                let title = (!transition.title.trim().is_empty()).then_some(transition.title);
+                self.ai_session_transition_meta.insert(meta_key, (cwd, title));
+            }
+            let keep_current = self.notify_queue.active().is_some_and(|active| {
+                active.item.category == NotifyCategory::AiSession
+                    && self.renderer.paw_panel.ai_notices.holds_banner(&active.item.dedup_key)
+            });
+            queue_changed |= self.notify_queue.push_with_active_held(item, keep_current);
+        }
+
+        let cards = &self.renderer.paw_panel.ai_notices;
+        queue_changed |= self.notify_queue.retain_category(NotifyCategory::AiSession, |key| {
+            !locked && (!key.starts_with("ai-notice:") || cards.can_present(key))
+        });
+        if queue_changed {
+            self.sync_bubble_from_queue();
         }
     }
 }
 
-/// 将单条 AI 会话阶段跃迁转换为统一桌面提醒队列条目（纯函数，含前台抑制与开关过滤）。
-pub(crate) fn build_ai_session_notify_item(
+fn notice_for_ai_transition(
     tr: &crate::assist::ai_sessions::SessionTransition,
-    cfg: &crate::assist::ai_sessions::AiSessionsConfig,
-    provider_in_foreground: bool,
-) -> Option<NotifyItem> {
-    use crate::assist::ai_sessions::{build_deep_link_uri, SessionPhase};
+) -> Option<crate::assist::ai_sessions::SessionNotice> {
+    use crate::assist::ai_sessions::{SessionNotice, SessionNoticeKind as Kind, SessionPhase};
+    tr.notice.clone().or_else(|| {
+        let kind = match tr.to {
+            SessionPhase::Blocked => Kind::Waiting,
+            SessionPhase::Completed => Kind::Completed,
+            _ => return None,
+        };
+        Some(SessionNotice::new(kind, None, None))
+    })
+}
 
-    if !cfg.enabled {
-        return None;
-    }
-    if cfg.suppress_when_foreground && provider_in_foreground {
-        return None;
-    }
-
-    let provider = tr.key.provider.id_str();
-    let provider_label = tr.key.provider.label();
-    let thread_id = tr.key.thread_id.as_str();
-    let bucket = tr.timestamp_ts / 5;
-    let title_part = tr.title.trim();
-    let project_part = tr.project_name.trim();
-    let can_deep_link = build_deep_link_uri(&tr.key).is_some();
-    let can_focus_window = tr.key.provider.supports_window_focus()
-        && crate::shell::ai_session_jump::validate_session_thread_id(thread_id);
-
-    let (action_label, action) = if can_deep_link || can_focus_window {
-        (
-            Some("回到会话".into()),
-            NotifyAction::OpenAiSession {
-                provider: provider.to_string(),
-                thread_id: tr.key.thread_id.clone(),
-            },
-        )
+fn make_ai_session_notify_item(
+    key: String,
+    tr: &crate::assist::ai_sessions::SessionTransition,
+    kind: crate::assist::ai_sessions::SessionNoticeKind,
+    session: Option<&crate::assist::ai_sessions::AgentSession>,
+) -> NotifyItem {
+    use crate::assist::ai_sessions::{build_deep_link_uri, SessionNoticeKind as Kind, SessionOrigin};
+    let provider = tr.key.provider;
+    let label = tr.key.label();
+    let pending = kind.is_pending();
+    let body = if kind == Kind::Completed && !tr.key.thread_id.starts_with("wpn-") {
+        tr.title.trim().chars().take(100).collect()
     } else {
-        (Some("查看会话".into()), NotifyAction::OpenAiQuota)
+        String::new()
     };
-
-    match tr.to {
-        SessionPhase::Blocked if cfg.notify_on_blocked => {
-            let reason_part = tr
-                .reason
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let body = match (title_part.is_empty(), reason_part, project_part.is_empty()) {
-                (false, Some(reason), _) => format!("{title_part} · {reason}"),
-                (true, Some(reason), _) => reason.to_string(),
-                (false, None, false) => format!("{title_part} · {project_part}"),
-                (false, None, true) => title_part.to_string(),
-                (true, None, false) => project_part.to_string(),
-                (true, None, true) => String::new(),
-            };
-            let mut item = NotifyItem::simple(
-                format!("ai-session:blocked:{provider}:{thread_id}:{bucket}"),
-                NotifyCategory::AiSession,
-                NotifyPriority::High,
-                format!("{provider_label} 等待操作"),
-                body,
-                14.0,
-            );
-            item.cooldown_secs = 3.0;
-            item.can_snooze = false;
-            item.action_label = action_label;
-            item.action = action;
-            Some(item)
-        }
-        SessionPhase::Completed if cfg.notify_on_complete => {
-            let body = if !project_part.is_empty() && !title_part.is_empty() {
-                format!("{title_part} · {project_part}")
-            } else if !title_part.is_empty() {
-                title_part.to_string()
-            } else {
-                project_part.to_string()
-            };
-            let mut item = NotifyItem::simple(
-                format!("ai-session:done:{provider}:{thread_id}:{bucket}"),
-                NotifyCategory::AiSession,
-                NotifyPriority::Normal,
-                format!("{provider_label} 任务已完成"),
-                body,
-                12.0,
-            );
-            item.cooldown_secs = 3.0;
-            item.can_snooze = false;
-            item.action_label = action_label;
-            item.action = action;
-            Some(item)
-        }
-        _ => None,
+    let mut item = NotifyItem::simple(
+        key,
+        NotifyCategory::AiSession,
+        if pending { NotifyPriority::High } else { NotifyPriority::Normal },
+        format!("{label} {}", kind.label()),
+        body,
+        if pending { 14.0 } else { 12.0 },
+    );
+    item.cooldown_secs = 3.0;
+    item.can_snooze = false;
+    let exact = session.is_some_and(|s| s.origin == SessionOrigin::Desktop && s.can_jump)
+        && build_deep_link_uri(&tr.key).is_some();
+    if exact || provider.supports_window_focus() {
+        item.action_label = Some(if exact {
+            "回到原对话".into()
+        } else if provider == crate::assist::ai_sessions::AgentProvider::Cline {
+            "打开编辑器".into()
+        } else {
+            format!("打开 {label}")
+        });
+        item.action = NotifyAction::OpenAiSession {
+            provider: provider.id_str().to_owned(),
+            thread_id: tr.key.thread_id.clone(),
+        };
+    } else {
+        item.action_label = Some("查看会话列表".into());
+        item.action = NotifyAction::OpenAiQuota;
     }
+    item
 }
 
 #[cfg(test)]
 mod ai_session_notify_tests {
     use super::*;
     use crate::assist::ai_sessions::{
-        AgentProvider, AiSessionsConfig, SessionKey, SessionPhase, SessionTransition,
+        AgentProvider, AiSessionsConfig, SessionKey, SessionNoticeKind as Kind, SessionPhase,
+        SessionTransition,
     };
 
-    fn sample_transition(to: SessionPhase, reason: Option<&str>) -> SessionTransition {
-        SessionTransition {
-            key: SessionKey::new(AgentProvider::Codex, "thr_test_001"),
-            title: "重构提醒路由".into(),
+    #[test]
+    fn a_question_uses_the_attention_policy_and_keeps_details_out_of_the_shared_queue() {
+        let transition = SessionTransition {
+            key: SessionKey::new(AgentProvider::ClaudeCode, "session-1"),
+            title: "私有会话".into(),
             project_name: "pawkit".into(),
             from: SessionPhase::Running,
-            to,
-            reason: reason.map(str::to_string),
-            timestamp_ts: 1_700_000_012,
-        }
+            to: SessionPhase::Blocked,
+            reason: Some("原端问题正文".into()),
+            notice: None,
+            timestamp_ts: 100,
+        };
+        let mut cfg = AiSessionsConfig { enabled: true, ..Default::default() };
+        assert_eq!(notice_for_ai_transition(&transition).unwrap().kind, Kind::Waiting);
+        let item = make_ai_session_notify_item("test".into(), &transition, Kind::Question, None);
+        assert_eq!(item.category, NotifyCategory::AiSession);
+        assert_eq!(item.priority, NotifyPriority::High);
+        assert_eq!(item.duration_secs, 14.0);
+        assert_eq!(item.action_label.as_deref(), Some("打开 Claude Code"));
+        assert!(item.body.is_empty());
+        cfg.notice_preferences.insert("claude_code".into(), crate::assist::ai_sessions::ProviderNoticePreference {
+            complete: false, ..Default::default()
+        });
+        assert!(cfg.permits_notice(transition.key.provider, Kind::Question));
+        assert!(!cfg.permits_notice(transition.key.provider, Kind::Completed));
+        assert!(!cfg.permits_preview(transition.key.provider));
     }
 
     #[test]
-    fn build_ai_session_notify_item_handles_completion_blocking_suppression_and_switches() {
-        let mut cfg = AiSessionsConfig {
-            enabled: true,
-            notify_on_complete: true,
-            notify_on_blocked: true,
-            suppress_when_foreground: true,
-            ..Default::default()
-        };
+    fn external_todo_undo_cards_survive_pruning_calendar_undo_confirms_edits_and_notify_isolates_tokens() {
+        use crate::app::CompanionApp;
+        use crate::assist::calendar::{CalendarReminderChoice, CreateLocalEventRequest};
+        use crate::config::{ExternalTodoInput, Settings, TodoItem};
+        use crate::ui::stage_view::StageCommand;
+        use chrono::TimeZone;
 
-        // 1. Completed + not foreground -> Normal priority NotifyItem with "回到会话" action
-        let done_tr = sample_transition(SessionPhase::Completed, None);
-        let done = build_ai_session_notify_item(&done_tr, &cfg, false)
-            .expect("completed transition should emit notification when not in foreground");
-        assert_eq!(done.category, NotifyCategory::AiSession);
-        assert_eq!(done.priority, NotifyPriority::Normal);
-        assert_eq!(done.title, "Codex 任务已完成");
-        assert_eq!(done.body, "重构提醒路由 · pawkit");
-        assert_eq!(done.action_label.as_deref(), Some("回到会话"));
-        assert_eq!(
-            done.action,
-            NotifyAction::OpenAiSession {
-                provider: "codex".into(),
-                thread_id: "thr_test_001".into(),
-            }
+        let _data_dir_guard = crate::config::TestDataDirGuard::new("ai-01-05-09");
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts_and_theme(&ctx);
+        let settings = Settings {
+            weather_enabled: false,
+            calendar_enabled: true,
+            auto_schedule: false,
+            ..Settings::default()
+        };
+        let mut app = CompanionApp::new(&ctx, settings, false).unwrap();
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 8, 14, 0, 0)
+            .single()
+            .unwrap();
+        let today_str = now.format("%Y-%m-%d").to_string();
+
+        // ── AI-01: 已完成到期待办卡正常清除，但外部单条/批量新增撤销卡与强制撤销确认卡绝不被误清 ──
+        let mut due_todo = TodoItem::new("写周报".into(), 0);
+        due_todo.id = "todo-due-demo".into();
+        due_todo.remind_time = Some("13:30".into());
+        due_todo.done_once = true;
+        app.daily.todos.push(due_todo);
+
+        let ext_one = app
+            .daily
+            .add_external_todo_with_schedule(
+                ExternalTodoInput {
+                    title: "核对报价单".into(),
+                    due_date: Some(today_str.clone()),
+                    remind_time: None,
+                },
+                Some("Codex / MCP".into()),
+                Some("mcp"),
+                Some("rk-ai01-single"),
+                now.timestamp(),
+            )
+            .unwrap();
+        let ext_batch = app
+            .daily
+            .add_external_todo_batch_checked(
+                &[
+                    ExternalTodoInput {
+                        title: "整理会议纪要".into(),
+                        due_date: None,
+                        remind_time: None,
+                    },
+                    ExternalTodoInput {
+                        title: "同步排期表".into(),
+                        due_date: None,
+                        remind_time: None,
+                    },
+                ],
+                Some("Codex / MCP".into()),
+                Some("mcp"),
+                Some("rk-ai01-batch"),
+                now.timestamp(),
+            )
+            .unwrap();
+
+        app.push_notify_item(NotifyItem::simple(
+            "todo-due-todo-due-demo",
+            NotifyCategory::Todo,
+            NotifyPriority::Normal,
+            "待办提醒",
+            "写周报",
+            12.0,
+        ));
+        app.push_notify_item(NotifyItem::simple(
+            format!("ext-todo-add:{}", ext_one.id),
+            NotifyCategory::Todo,
+            NotifyPriority::Normal,
+            "来自 Codex / MCP · 已添加待办",
+            "核对报价单",
+            12.0,
+        ));
+        app.push_notify_item(NotifyItem::simple(
+            format!("ext-todo-batch:{}", ext_batch.batch_id),
+            NotifyCategory::Todo,
+            NotifyPriority::Normal,
+            "来自 Codex / MCP · 已批量添加 2 条待办",
+            "整理会议纪要、同步排期表",
+            12.0,
+        ));
+
+        app.prune_completed_todo_notifications(now);
+        let keys_after_prune: Vec<String> = app
+            .notify_queue
+            .debug_items()
+            .into_iter()
+            .map(|it| it.dedup_key.clone())
+            .collect();
+        assert!(
+            !keys_after_prune.contains(&"todo-due-todo-due-demo".to_string()),
+            "已完成的到期待办提醒仍应自动清除"
         );
-        assert_eq!(done.duration_secs, 12.0);
-        assert_eq!(done.cooldown_secs, 3.0);
-
-        // 2. Blocked + not foreground -> High priority NotifyItem including reason
-        let blocked_tr = sample_transition(SessionPhase::Blocked, Some("等待审批执行命令"));
-        let blocked = build_ai_session_notify_item(&blocked_tr, &cfg, false)
-            .expect("blocked transition should emit high-priority notification");
-        assert_eq!(blocked.category, NotifyCategory::AiSession);
-        assert_eq!(blocked.priority, NotifyPriority::High);
-        assert_eq!(blocked.title, "Codex 等待操作");
-        assert_eq!(blocked.body, "重构提醒路由 · 等待审批执行命令");
-        assert_eq!(blocked.action_label.as_deref(), Some("回到会话"));
-        assert_eq!(blocked.duration_secs, 14.0);
-        assert_eq!(blocked.cooldown_secs, 3.0);
-
-        // 2b. Window-focus capable providers (Claude Code, Antigravity, WorkBuddy, etc.) emit "回到会话" -> OpenAiSession
-        let claude_tr = SessionTransition {
-            key: SessionKey::new(AgentProvider::ClaudeCode, "sess-claude-99"),
-            title: "实现自定义透明度".into(),
-            project_name: "pawkit".into(),
-            from: SessionPhase::Running,
-            to: SessionPhase::Completed,
-            reason: None,
-            timestamp_ts: 1_700_000_020,
-        };
-        let claude_done = build_ai_session_notify_item(&claude_tr, &cfg, false)
-            .expect("claude completion should notify");
-        assert_eq!(claude_done.title, "Claude Code 任务已完成");
-        assert_eq!(claude_done.action_label.as_deref(), Some("回到会话"));
-        assert_eq!(
-            claude_done.action,
-            NotifyAction::OpenAiSession {
-                provider: "claude_code".into(),
-                thread_id: "sess-claude-99".into(),
-            }
+        assert!(
+            keys_after_prune.contains(&format!("ext-todo-add:{}", ext_one.id)),
+            "单条外部待办撤销卡不得被周期清理误删: {keys_after_prune:?}"
+        );
+        assert!(
+            keys_after_prune.contains(&format!("ext-todo-batch:{}", ext_batch.batch_id)),
+            "批量外部待办撤销卡不得被周期清理误删: {keys_after_prune:?}"
         );
 
-        // 2c. Providers without deep link or window focus (e.g. Custom / GeminiCli) fall back to "查看会话" -> OpenAiQuota
-        let custom_tr = SessionTransition {
-            key: SessionKey::new(AgentProvider::GeminiCli, "sess-gemini-1"),
-            title: "代码审查".into(),
-            project_name: "pawkit".into(),
-            from: SessionPhase::Running,
-            to: SessionPhase::Completed,
-            reason: None,
-            timestamp_ts: 1_700_000_025,
+        // 点击单条与整批撤销动作均可正常移除对应待办并收起通知卡
+        app.execute_command(
+            now,
+            StageCommand::InvokePluginAction {
+                plugin_id: "pawkit-external".into(),
+                action_id: "undo_todo".into(),
+                payload: Some(ext_one.id.clone()),
+            },
+        );
+        assert!(!app.daily.todos.iter().any(|t| t.id == ext_one.id));
+        app.execute_command(
+            now,
+            StageCommand::InvokePluginAction {
+                plugin_id: "pawkit-external".into(),
+                action_id: "undo_todo_batch".into(),
+                payload: Some(format!("mcp|{}", ext_batch.batch_id)),
+            },
+        );
+        assert!(
+            !app.daily
+                .todos
+                .iter()
+                .any(|t| t.batch_id.as_deref() == Some(&ext_batch.batch_id))
+        );
+
+        // ── AI-05: 手动改期/改名外部日程后点旧卡撤销，先弹确认卡展示当前记录，确认后再移除 ──
+        let cal_created = app
+            .calendar_svc
+            .create_local_event(
+                CreateLocalEventRequest {
+                    title: "发版评审".into(),
+                    date: Some("2026-12-08".into()),
+                    start_time: Some("15:00".into()),
+                    end_time: Some("15:30".into()),
+                    start_rfc3339: None,
+                    end_rfc3339: None,
+                    timezone: None,
+                    all_day: false,
+                    location: String::new(),
+                    remind_before_minutes: Some(10),
+                    origin_key: None,
+                    created_by: Some("Codex / MCP".into()),
+                },
+                10,
+            )
+            .unwrap();
+        app.execute_command(
+            now,
+            StageCommand::UpsertLocalCalendarEvent {
+                uid: Some(cal_created.uid.clone()),
+                title: "发版评审（改至16点）".into(),
+                start_unix: cal_created.start_unix + 3600,
+                end_unix: cal_created.end_unix.map(|e| e + 3600),
+                all_day: false,
+                location: String::new(),
+                reminder_choice: CalendarReminderChoice::BeforeMinutes(10),
+            },
+        );
+        app.execute_command(
+            now,
+            StageCommand::InvokePluginAction {
+                plugin_id: "pawkit-external".into(),
+                action_id: "undo_calendar".into(),
+                payload: Some(cal_created.uid.clone()),
+            },
+        );
+        assert!(
+            app.calendar_svc
+                .snapshot()
+                .events
+                .iter()
+                .any(|e| e.uid == cal_created.uid),
+            "手动改期后首次点击旧撤销卡不得直接删掉用户修改后的日程"
+        );
+        let confirm_key = format!("ext-cal-force-undo:{}", cal_created.uid);
+        let confirm_entry = app
+            .notify_queue
+            .debug_items()
+            .into_iter()
+            .find(|it| it.dedup_key == confirm_key)
+            .expect("应弹出日程强制撤销二次确认卡");
+        assert!(confirm_entry.body.contains("发版评审（改至16点）"));
+
+        app.execute_command(
+            now,
+            StageCommand::InvokePluginAction {
+                plugin_id: "pawkit-external".into(),
+                action_id: "force_undo_calendar".into(),
+                payload: Some(cal_created.uid.clone()),
+            },
+        );
+        assert!(
+            !app.calendar_svc
+                .snapshot()
+                .events
+                .iter()
+                .any(|e| e.uid == cal_created.uid),
+            "二次确认强制撤销后应成功移除该日程"
+        );
+
+        // ── AI-09: 两个不同授权来源发送同分类同 ID 提醒互不覆盖；同一来源发送相同 ID 更新自身 ──
+        let push_source_notify = |app: &mut CompanionApp, token_id: &str, src: &str, body: &str| {
+            let mut item = NotifyItem::simple(
+                format!("notice-api:{token_id}:agent:build-job"),
+                NotifyCategory::Plugin,
+                NotifyPriority::Normal,
+                format!("来自 {src} · 构建提醒"),
+                body.to_string(),
+                12.0,
+            );
+            item.can_snooze = false;
+            app.push_notify_item(item);
         };
-        let custom_done = build_ai_session_notify_item(&custom_tr, &cfg, false)
-            .expect("gemini cli completion should notify");
-        assert_eq!(custom_done.title, "Gemini CLI 任务已完成");
-        assert_eq!(custom_done.action_label.as_deref(), Some("查看会话"));
-        assert_eq!(custom_done.action, NotifyAction::OpenAiQuota);
+        push_source_notify(&mut app, "named:tool-a", "令牌 · tool-a", "A 初次通知");
+        push_source_notify(&mut app, "named:tool-b", "令牌 · tool-b", "B 同名通知");
+        push_source_notify(&mut app, "named:tool-a", "令牌 · tool-a", "A 更新通知");
 
-        // 3. suppress_when_foreground = true + codex_in_foreground = true -> suppressed
-        assert!(build_ai_session_notify_item(&done_tr, &cfg, true).is_none());
-        assert!(build_ai_session_notify_item(&blocked_tr, &cfg, true).is_none());
-
-        // 4. notify_on_complete = false -> suppresses Completed while still emitting Blocked
-        cfg.notify_on_complete = false;
-        assert!(build_ai_session_notify_item(&done_tr, &cfg, false).is_none());
-        assert!(build_ai_session_notify_item(&blocked_tr, &cfg, false).is_some());
-
-        // 5. Disabled master toggle -> suppresses everything
-        cfg.enabled = false;
-        assert!(build_ai_session_notify_item(&blocked_tr, &cfg, false).is_none());
+        let plugin_entries: Vec<_> = app
+            .notify_queue
+            .debug_items()
+            .into_iter()
+            .filter(|it| it.dedup_key.starts_with("notice-api:"))
+            .collect();
+        assert_eq!(
+            plugin_entries.len(),
+            2,
+            "不同来源的同分类同 ID 提醒应分别保留，同一来源同 ID 应原地更新"
+        );
+        assert!(plugin_entries.iter().any(|it| it.body == "A 更新通知"));
+        assert!(plugin_entries.iter().any(|it| it.body == "B 同名通知"));
     }
 }

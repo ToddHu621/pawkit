@@ -321,17 +321,12 @@ impl SittingAction {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EdgeDock {
     Left,
+    #[default]
     Right,
     Bottom,
-}
-
-impl Default for EdgeDock {
-    fn default() -> Self {
-        Self::Right
-    }
 }
 
 impl EdgeDock {

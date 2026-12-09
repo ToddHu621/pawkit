@@ -40,214 +40,177 @@ fn ensure_aim_overlay_class() -> bool {
     })
 }
 
-#[inline]
-fn blend_premul_pixel(
-    buf: &mut [u32],
+struct PixelCanvas<'a> {
+    buf: &'a mut [u32],
     w: i32,
     h: i32,
-    x: i32,
-    y: i32,
-    r: u8,
-    g: u8,
-    b: u8,
-    cov: f32,
-) {
-    if x < 0 || y < 0 || x >= w || y >= h || cov <= 0.002 {
-        return;
-    }
-    let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u32;
-    if a == 0 {
-        return;
-    }
-    let idx = (y * w + x) as usize;
-    let dst = buf[idx];
-    let da = (dst >> 24) & 0xFF;
-    let dr = (dst >> 16) & 0xFF;
-    let dg = (dst >> 8) & 0xFF;
-    let db = dst & 0xFF;
-
-    let sr = ((r as u32) * a + 127) / 255;
-    let sg = ((g as u32) * a + 127) / 255;
-    let sb = ((b as u32) * a + 127) / 255;
-    let inv = 255 - a;
-
-    let out_a = (a + (da * inv + 127) / 255).min(255);
-    let out_r = (sr + (dr * inv + 127) / 255).min(255);
-    let out_g = (sg + (dg * inv + 127) / 255).min(255);
-    let out_b = (sb + (db * inv + 127) / 255).min(255);
-    buf[idx] = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
 }
 
-fn raster_aa_circle_fill(
-    buf: &mut [u32],
-    w: i32,
-    h: i32,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    rgb: [u8; 3],
-    alpha: f32,
-) {
-    let x0 = ((cx - radius - 1.5).floor() as i32).max(0);
-    let y0 = ((cy - radius - 1.5).floor() as i32).max(0);
-    let x1 = ((cx + radius + 1.5).ceil() as i32).min(w - 1);
-    let y1 = ((cy + radius + 1.5).ceil() as i32).min(h - 1);
-    for y in y0..=y1 {
-        let dy = (y as f32 + 0.5) - cy;
-        for x in x0..=x1 {
-            let dx = (x as f32 + 0.5) - cx;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let cov = (radius + 0.65 - dist).clamp(0.0, 1.0) * alpha;
-            if cov > 0.002 {
-                blend_premul_pixel(buf, w, h, x, y, rgb[0], rgb[1], rgb[2], cov);
-            }
+impl PixelCanvas<'_> {
+    #[inline]
+    fn blend_premul_pixel(&mut self, x: i32, y: i32, rgb: [u8; 3], cov: f32) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h || cov <= 0.002 {
+            return;
         }
-    }
-}
-
-fn raster_aa_ring(
-    buf: &mut [u32],
-    w: i32,
-    h: i32,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    stroke_w: f32,
-    rgb: [u8; 3],
-    alpha: f32,
-) {
-    let half_s = stroke_w * 0.5;
-    let x0 = ((cx - radius - half_s - 1.5).floor() as i32).max(0);
-    let y0 = ((cy - radius - half_s - 1.5).floor() as i32).max(0);
-    let x1 = ((cx + radius + half_s + 1.5).ceil() as i32).min(w - 1);
-    let y1 = ((cy + radius + half_s + 1.5).ceil() as i32).min(h - 1);
-    for y in y0..=y1 {
-        let dy = (y as f32 + 0.5) - cy;
-        for x in x0..=x1 {
-            let dx = (x as f32 + 0.5) - cx;
-            let dist = ((dx * dx + dy * dy).sqrt() - radius).abs();
-            let cov = (half_s + 0.65 - dist).clamp(0.0, 1.0) * alpha;
-            if cov > 0.002 {
-                blend_premul_pixel(buf, w, h, x, y, rgb[0], rgb[1], rgb[2], cov);
-            }
+        let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u32;
+        if a == 0 {
+            return;
         }
+        let idx = (y * self.w + x) as usize;
+        let dst = self.buf[idx];
+        let da = (dst >> 24) & 0xFF;
+        let dr = (dst >> 16) & 0xFF;
+        let dg = (dst >> 8) & 0xFF;
+        let db = dst & 0xFF;
+
+        let sr = ((rgb[0] as u32) * a + 127) / 255;
+        let sg = ((rgb[1] as u32) * a + 127) / 255;
+        let sb = ((rgb[2] as u32) * a + 127) / 255;
+        let inv = 255 - a;
+
+        let out_a = (a + (da * inv + 127) / 255).min(255);
+        let out_r = (sr + (dr * inv + 127) / 255).min(255);
+        let out_g = (sg + (dg * inv + 127) / 255).min(255);
+        let out_b = (sb + (db * inv + 127) / 255).min(255);
+        self.buf[idx] = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
     }
-}
 
-fn raster_aa_segment(
-    buf: &mut [u32],
-    w: i32,
-    h: i32,
-    ax: f32,
-    ay: f32,
-    bx: f32,
-    by: f32,
-    stroke_w: f32,
-    rgb: [u8; 3],
-    alpha: f32,
-) {
-    let half_s = stroke_w * 0.5;
-    let vx = bx - ax;
-    let vy = by - ay;
-    let len_sq = vx * vx + vy * vy;
-    let x0 = ((ax.min(bx) - half_s - 1.5).floor() as i32).max(0);
-    let y0 = ((ay.min(by) - half_s - 1.5).floor() as i32).max(0);
-    let x1 = ((ax.max(bx) + half_s + 1.5).ceil() as i32).min(w - 1);
-    let y1 = ((ay.max(by) + half_s + 1.5).ceil() as i32).min(h - 1);
-    for y in y0..=y1 {
-        let py = y as f32 + 0.5;
-        for x in x0..=x1 {
-            let px = x as f32 + 0.5;
-            let t = if len_sq > 1e-4 {
-                (((px - ax) * vx + (py - ay) * vy) / len_sq).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let dx = px - (ax + vx * t);
-            let dy = py - (ay + vy * t);
-            let dist = (dx * dx + dy * dy).sqrt();
-            let cov = (half_s + 0.65 - dist).clamp(0.0, 1.0) * alpha;
-            if cov > 0.002 {
-                blend_premul_pixel(buf, w, h, x, y, rgb[0], rgb[1], rgb[2], cov);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn raster_aa_rounded_rect(
-    buf: &mut [u32],
-    w: i32,
-    h: i32,
-    min_x: f32,
-    min_y: f32,
-    max_x: f32,
-    max_y: f32,
-    radius: f32,
-    fill_rgb: [u8; 3],
-    fill_alpha: f32,
-    stroke_w: f32,
-    stroke_rgb: [u8; 3],
-    stroke_alpha: f32,
-) {
-    if max_x <= min_x || max_y <= min_y {
-        return;
-    }
-    let cx = (min_x + max_x) * 0.5;
-    let cy = (min_y + max_y) * 0.5;
-    let hx = ((max_x - min_x) * 0.5).max(0.5);
-    let hy = ((max_y - min_y) * 0.5).max(0.5);
-    let r = radius.clamp(0.0, hx.min(hy));
-    let bx = hx - r;
-    let by = hy - r;
-    let half_s = stroke_w.max(0.0) * 0.5;
-    let pad = half_s + 2.0;
-
-    let x0 = ((min_x - pad).floor() as i32).max(0);
-    let y0 = ((min_y - pad).floor() as i32).max(0);
-    let x1 = ((max_x + pad).ceil() as i32).min(w - 1);
-    let y1 = ((max_y + pad).ceil() as i32).min(h - 1);
-
-    for y in y0..=y1 {
-        let py = y as f32 + 0.5;
-        let qy = (py - cy).abs() - by;
-        for x in x0..=x1 {
-            let px = x as f32 + 0.5;
-            let qx = (px - cx).abs() - bx;
-            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-            let inside = qx.max(qy).min(0.0);
-            let sdf = outside + inside - r;
-
-            if fill_alpha > 0.002 {
-                let fill_cov = (0.65 - sdf).clamp(0.0, 1.0) * fill_alpha;
-                if fill_cov > 0.002 {
-                    blend_premul_pixel(
-                        buf,
-                        w,
-                        h,
-                        x,
-                        y,
-                        fill_rgb[0],
-                        fill_rgb[1],
-                        fill_rgb[2],
-                        fill_cov,
-                    );
+    fn raster_aa_circle_fill(&mut self, cx: f32, cy: f32, radius: f32, rgb: [u8; 3], alpha: f32) {
+        let x0 = ((cx - radius - 1.5).floor() as i32).max(0);
+        let y0 = ((cy - radius - 1.5).floor() as i32).max(0);
+        let x1 = ((cx + radius + 1.5).ceil() as i32).min(self.w - 1);
+        let y1 = ((cy + radius + 1.5).ceil() as i32).min(self.h - 1);
+        for y in y0..=y1 {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in x0..=x1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (radius + 0.65 - dist).clamp(0.0, 1.0) * alpha;
+                if cov > 0.002 {
+                    self.blend_premul_pixel(x, y, rgb, cov);
                 }
             }
-            if stroke_alpha > 0.002 && stroke_w > 0.0 {
-                let stroke_cov = (half_s + 0.65 - sdf.abs()).clamp(0.0, 1.0) * stroke_alpha;
-                if stroke_cov > 0.002 {
-                    blend_premul_pixel(
-                        buf,
-                        w,
-                        h,
-                        x,
-                        y,
-                        stroke_rgb[0],
-                        stroke_rgb[1],
-                        stroke_rgb[2],
-                        stroke_cov,
-                    );
+        }
+    }
+
+    fn raster_aa_ring(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        stroke_w: f32,
+        rgb: [u8; 3],
+        alpha: f32,
+    ) {
+        let half_s = stroke_w * 0.5;
+        let x0 = ((cx - radius - half_s - 1.5).floor() as i32).max(0);
+        let y0 = ((cy - radius - half_s - 1.5).floor() as i32).max(0);
+        let x1 = ((cx + radius + half_s + 1.5).ceil() as i32).min(self.w - 1);
+        let y1 = ((cy + radius + half_s + 1.5).ceil() as i32).min(self.h - 1);
+        for y in y0..=y1 {
+            let dy = (y as f32 + 0.5) - cy;
+            for x in x0..=x1 {
+                let dx = (x as f32 + 0.5) - cx;
+                let dist = ((dx * dx + dy * dy).sqrt() - radius).abs();
+                let cov = (half_s + 0.65 - dist).clamp(0.0, 1.0) * alpha;
+                if cov > 0.002 {
+                    self.blend_premul_pixel(x, y, rgb, cov);
+                }
+            }
+        }
+    }
+
+    fn raster_aa_segment(
+        &mut self,
+        a: [f32; 2],
+        b: [f32; 2],
+        stroke_w: f32,
+        rgb: [u8; 3],
+        alpha: f32,
+    ) {
+        let [ax, ay] = a;
+        let [bx, by] = b;
+        let half_s = stroke_w * 0.5;
+        let vx = bx - ax;
+        let vy = by - ay;
+        let len_sq = vx * vx + vy * vy;
+        let x0 = ((ax.min(bx) - half_s - 1.5).floor() as i32).max(0);
+        let y0 = ((ay.min(by) - half_s - 1.5).floor() as i32).max(0);
+        let x1 = ((ax.max(bx) + half_s + 1.5).ceil() as i32).min(self.w - 1);
+        let y1 = ((ay.max(by) + half_s + 1.5).ceil() as i32).min(self.h - 1);
+        for y in y0..=y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..=x1 {
+                let px = x as f32 + 0.5;
+                let t = if len_sq > 1e-4 {
+                    (((px - ax) * vx + (py - ay) * vy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = px - (ax + vx * t);
+                let dy = py - (ay + vy * t);
+                let dist = (dx * dx + dy * dy).sqrt();
+                let cov = (half_s + 0.65 - dist).clamp(0.0, 1.0) * alpha;
+                if cov > 0.002 {
+                    self.blend_premul_pixel(x, y, rgb, cov);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn raster_aa_rounded_rect(
+        &mut self,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+        radius: f32,
+        fill_rgb: [u8; 3],
+        fill_alpha: f32,
+        stroke_w: f32,
+        stroke_rgb: [u8; 3],
+        stroke_alpha: f32,
+    ) {
+        if max_x <= min_x || max_y <= min_y {
+            return;
+        }
+        let cx = (min_x + max_x) * 0.5;
+        let cy = (min_y + max_y) * 0.5;
+        let hx = ((max_x - min_x) * 0.5).max(0.5);
+        let hy = ((max_y - min_y) * 0.5).max(0.5);
+        let r = radius.clamp(0.0, hx.min(hy));
+        let bx = hx - r;
+        let by = hy - r;
+        let half_s = stroke_w.max(0.0) * 0.5;
+        let pad = half_s + 2.0;
+
+        let x0 = ((min_x - pad).floor() as i32).max(0);
+        let y0 = ((min_y - pad).floor() as i32).max(0);
+        let x1 = ((max_x + pad).ceil() as i32).min(self.w - 1);
+        let y1 = ((max_y + pad).ceil() as i32).min(self.h - 1);
+
+        for y in y0..=y1 {
+            let py = y as f32 + 0.5;
+            let qy = (py - cy).abs() - by;
+            for x in x0..=x1 {
+                let px = x as f32 + 0.5;
+                let qx = (px - cx).abs() - bx;
+                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+                let inside = qx.max(qy).min(0.0);
+                let sdf = outside + inside - r;
+
+                if fill_alpha > 0.002 {
+                    let fill_cov = (0.65 - sdf).clamp(0.0, 1.0) * fill_alpha;
+                    if fill_cov > 0.002 {
+                        self.blend_premul_pixel(x, y, fill_rgb, fill_cov);
+                    }
+                }
+                if stroke_alpha > 0.002 && stroke_w > 0.0 {
+                    let stroke_cov = (half_s + 0.65 - sdf.abs()).clamp(0.0, 1.0) * stroke_alpha;
+                    if stroke_cov > 0.002 {
+                        self.blend_premul_pixel(x, y, stroke_rgb, stroke_cov);
+                    }
                 }
             }
         }
@@ -524,37 +487,22 @@ impl AimOverlayStage {
             (6.0 * ppp, 0.0)
         };
 
-        raster_aa_ring(
-            slice,
-            stride,
-            h_px,
-            lax,
-            lay,
-            6.2 * ppp,
-            1.8 * ppp,
-            band_rgb,
-            0.92,
-        );
-        raster_aa_segment(
-            slice,
-            stride,
-            h_px,
-            lax + perpx,
-            lay + perpy,
-            lpx,
-            lpy,
+        let mut canvas = PixelCanvas {
+            buf: slice,
+            w: stride,
+            h: h_px,
+        };
+        canvas.raster_aa_ring(lax, lay, 6.2 * ppp, 1.8 * ppp, band_rgb, 0.92);
+        canvas.raster_aa_segment(
+            [lax + perpx, lay + perpy],
+            [lpx, lpy],
             2.2 * ppp,
             band_rgb,
             0.90,
         );
-        raster_aa_segment(
-            slice,
-            stride,
-            h_px,
-            lax - perpx,
-            lay - perpy,
-            lpx,
-            lpy,
+        canvas.raster_aa_segment(
+            [lax - perpx, lay - perpy],
+            [lpx, lpy],
             2.2 * ppp,
             band_rgb,
             0.90,
@@ -582,16 +530,7 @@ impl AimOverlayStage {
                 } else {
                     (3.1 * fade + 1.2) * ppp
                 };
-                raster_aa_circle_fill(
-                    slice,
-                    stride,
-                    h_px,
-                    ltx,
-                    lty,
-                    r,
-                    dot_rgb,
-                    0.85 * fade,
-                );
+                canvas.raster_aa_circle_fill(ltx, lty, r, dot_rgb, 0.85 * fade);
             }
         }
 
@@ -606,10 +545,7 @@ impl AimOverlayStage {
             let lscy = (lst + lsb) * 0.5;
 
             // 外圈柔和薄荷青辉光 + 半透明胶囊停靠目标槽位
-            raster_aa_rounded_rect(
-                slice,
-                stride,
-                h_px,
+            canvas.raster_aa_rounded_rect(
                 lsl - 1.5 * ppp,
                 lst - 1.5 * ppp,
                 lsr + 1.5 * ppp,
@@ -621,10 +557,7 @@ impl AimOverlayStage {
                 [98, 232, 174],
                 0.28,
             );
-            raster_aa_rounded_rect(
-                slice,
-                stride,
-                h_px,
+            canvas.raster_aa_rounded_rect(
                 lsl,
                 lst,
                 lsr,
@@ -636,16 +569,7 @@ impl AimOverlayStage {
                 [142, 246, 198],
                 0.94,
             );
-            raster_aa_circle_fill(
-                slice,
-                stride,
-                h_px,
-                lscx,
-                lscy,
-                3.0 * ppp,
-                [172, 252, 214],
-                0.86,
-            );
+            canvas.raster_aa_circle_fill(lscx, lscy, 3.0 * ppp, [172, 252, 214], 0.86);
 
             // 从轨迹末端平滑过渡 2 颗引导圆点进入任务栏目标槽位中心
             if let Some(&last_pt) = snap.trajectory_pts.last() {
@@ -659,10 +583,7 @@ impl AimOverlayStage {
                         let gy = ley + (lscy - ley) * t;
                         let d_ball = ((gx - lpx).powi(2) + (gy - lpy).powi(2)).sqrt();
                         if d_ball > clear_r {
-                            raster_aa_circle_fill(
-                                slice,
-                                stride,
-                                h_px,
+                            canvas.raster_aa_circle_fill(
                                 gx,
                                 gy,
                                 r_scale * ppp,

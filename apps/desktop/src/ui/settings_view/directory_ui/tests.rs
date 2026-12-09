@@ -1,5 +1,6 @@
 use super::*;
 use crate::assist::mail_otp::{MailConnectionPhase, MailStatusSnapshot};
+use eframe::egui::Rect;
 
 #[test]
 fn office_color_search_opens_the_drawer_and_leaving_the_page_closes_it() {
@@ -96,13 +97,17 @@ fn all_existing_settings_have_one_home_and_every_category_is_reachable() {
             assert_eq!(host.canonical_host(), host, "{:?}", entry.0);
         }
     }
-    assert_eq!(total, 42);
+    assert_eq!(total, 46);
     assert_eq!(detail_count, 0);
     assert_eq!(detail_count, SettingGroup::DETAIL_PAGE_COUNT);
     assert_eq!(SettingGroup::all_detail_groups().len(), SettingGroup::DETAIL_PAGE_COUNT);
     assert_eq!(plain_count, 11);
-    assert_eq!(expand_count, 31);
+    assert_eq!(expand_count, 35);
     assert_eq!(CATEGORIES.len(), 7);
+    assert_eq!(
+        search_settings("提示音").first().copied(),
+        Some(SettingGroup::IslandSound)
+    );
     assert!(CATEGORIES.iter().all(|category| category.title != "养宠记录"));
     assert_eq!(category_for(2, None), 0);
     for pet_group in [SettingGroup::Profile, SettingGroup::Care, SettingGroup::Food] {
@@ -429,16 +434,18 @@ fn overview_live_preview_mirrors_capsule_widgets_office_desk_and_notch() {
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = Local::now();
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.desktop_skin = DesktopSkinPreset::LiquidGlass;
-    settings.office_mode = true;
-    settings.edge_dock = None;
-    settings.capsule_show_battery = true;
-    settings.capsule_show_clock = true;
-    settings.capsule_show_weather = true;
-    settings.weather_enabled = true;
-    settings.capsule_show_stock = true;
+    let mut settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        desktop_skin: DesktopSkinPreset::LiquidGlass,
+        office_mode: true,
+        edge_dock: None,
+        capsule_show_battery: true,
+        capsule_show_clock: true,
+        capsule_show_weather: true,
+        weather_enabled: true,
+        capsule_show_stock: true,
+        ..Default::default()
+    };
     settings.stock_watch.enabled = true;
     let idx = SecurityId::parse_prefixed("sh000001").expect("valid index id");
     settings.stock_watch.pinned = Some(idx.clone());
@@ -482,14 +489,17 @@ fn overview_live_preview_mirrors_capsule_widgets_office_desk_and_notch() {
             sunset: None,
             sun_times: None,
             forecast: Vec::new(),
+            ..Default::default()
         }),
         ..Default::default()
     };
     let mut daily = DailyState::default();
     let clip_svc = SafeClipboardService::start(false, || {});
     let mail = MailStatusSnapshot::default();
-    let mut book = SettingsBookUi::default();
-    book.stock_snap = std::sync::Arc::new(stock_snap);
+    let mut book = SettingsBookUi {
+        stock_snap: std::sync::Arc::new(stock_snap),
+        ..Default::default()
+    };
     book.request_open(None);
 
     fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
@@ -671,8 +681,10 @@ fn level1_inline_switch_toggles_without_navigating_and_row_text_opens_detail() {
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = Local::now();
-    let mut settings = Settings::default();
-    settings.water_enabled = true;
+    let mut settings = Settings {
+        water_enabled: true,
+        ..Default::default()
+    };
     let mut daily = DailyState::default();
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -834,8 +846,8 @@ fn v4_zero_detail_pages_and_all_42_topics_flatten_cleanly() {
         }
     }
     assert_eq!(
-        flattened_count, 42,
-        "全部 42 个主题都应收平到一级纯行或原地展开行"
+        flattened_count, 46,
+        "全部 46 个主题都应收平到一级纯行或原地展开行"
     );
 
     // 保留既有测试对 active_tab 编号的兼容断言
@@ -843,6 +855,16 @@ fn v4_zero_detail_pages_and_all_42_topics_flatten_cleanly() {
     assert_eq!(book.active_tab, 10);
     assert_eq!(book.detail(), None);
     assert!(book.is_group_expanded(SettingGroup::Ai));
+
+    book.request_open_section(SettingsSection::AiSessions);
+    assert_eq!(book.active_tab, 10);
+    assert_eq!(book.detail(), None);
+    assert!(book.is_group_expanded(SettingGroup::AiSessions));
+
+    book.request_open_section(SettingsSection::McpControl);
+    assert_eq!(book.active_tab, 11);
+    assert_eq!(book.detail(), None);
+    assert!(book.is_group_expanded(SettingGroup::McpControl));
 
     book.request_open_section(SettingsSection::Plugins);
     assert_eq!(book.active_tab, 12);
@@ -1050,8 +1072,10 @@ fn expand_control_row_middle_blank_area_toggles_expansion_while_dropdown_does_no
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = Local::now();
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
+    let mut settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        ..Default::default()
+    };
     let mut daily = DailyState::default();
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -1192,14 +1216,16 @@ fn overview_hero_stage_renders_all_eight_captions_live_data_drag_and_zero_overfl
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = Local::now();
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_top_shape = PawTopShape::Capsule;
-    settings.office_mode = true;
-    settings.edge_dock = None;
-    settings.capsule_show_weather = true;
-    settings.weather_enabled = true;
-    settings.capsule_show_stock = true;
+    let mut settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_top_shape: PawTopShape::Capsule,
+        office_mode: true,
+        edge_dock: None,
+        capsule_show_weather: true,
+        weather_enabled: true,
+        capsule_show_stock: true,
+        ..Default::default()
+    };
     settings.stock_watch.enabled = true;
     let idx = SecurityId::parse_prefixed("sh000001").expect("valid index id");
     settings.stock_watch.pinned = Some(idx.clone());
@@ -1243,14 +1269,17 @@ fn overview_hero_stage_renders_all_eight_captions_live_data_drag_and_zero_overfl
             sunset: None,
             sun_times: None,
             forecast: Vec::new(),
+            ..Default::default()
         }),
         ..Default::default()
     };
     let mut daily = DailyState::default();
     let clip_svc = SafeClipboardService::start(false, || {});
     let mail = MailStatusSnapshot::default();
-    let mut book = SettingsBookUi::default();
-    book.stock_snap = std::sync::Arc::new(stock_snap);
+    let mut book = SettingsBookUi {
+        stock_snap: std::sync::Arc::new(stock_snap),
+        ..Default::default()
+    };
     book.request_open(None);
 
     fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
@@ -1592,8 +1621,10 @@ fn settings_update_red_dot_and_about_panel_flow_work_end_to_end() {
     assert_eq!(search_settings("检查更新")[0], SettingGroup::About);
     assert_eq!(search_settings("版本与恢复")[0], SettingGroup::About);
 
-    let mut book = SettingsBookUi::default();
-    book.open = true;
+    let mut book = SettingsBookUi {
+        open: true,
+        ..Default::default()
+    };
     book.navigate_to(CATEGORIES[6].legacy_page, None);
     book.expand_group(SettingGroup::About);
     book.update_snap = UpdateUiSnapshot {
@@ -1605,6 +1636,7 @@ fn settings_update_red_dot_and_about_panel_flow_work_end_to_end() {
             notes: "新增应用内更新检查".into(),
             asset_name: "Pawkit-Setup-v9.9.9-x64.exe".into(),
             asset_url: "https://github.com/ToddHu621/pawkit/releases/download/v9.9.9/Pawkit-Setup-v9.9.9-x64.exe".into(),
+            mirror_asset_url: None,
             sums_url: "https://github.com/ToddHu621/pawkit/releases/download/v9.9.9/SHA256SUMS.txt".into(),
             asset_size_bytes: Some(19_400_000),
             expected_sha256: Some("8acbbabf17b05a45ecc067580a6789213c729414e821d316628c4bb50c799d94".into()),
@@ -1684,4 +1716,501 @@ fn settings_update_red_dot_and_about_panel_flow_work_end_to_end() {
     let texts_ignored = render_texts(&mut book, &mut settings, &mut daily);
     assert!(!texts_ignored.iter().any(|t| t.contains("有新版本 v9.9.9")));
     assert!(texts_ignored.iter().any(|t| t == "已忽略红点"));
+}
+
+#[test]
+fn perf_monitor_lives_in_messages_and_devices_and_missing_monitor_emits_zero_overview_alerts() {
+    use crate::assist::mail_otp::MailStatusSnapshot;
+    use crate::assist::safe_clipboard::SafeClipboardService;
+    use crate::care::WeatherPairSnapshot;
+    use crate::config::{DailyState, PawAnchorMode, Settings};
+    use crate::ui::settings_view::navigation::{category_for, page_for, search_settings, SettingGroup, CATEGORIES};
+    use crate::ui::settings_view::{SettingsBookUi, SettingsSection};
+    use chrono::Local;
+    use eframe::egui::{self, Pos2, Rect, Vec2};
+
+    let hits = search_settings("系统性能");
+    assert!(
+        hits.contains(&SettingGroup::PerfMonitor),
+        "搜索「系统性能」应命中 SettingGroup::PerfMonitor: {hits:?}"
+    );
+    let cat_idx = category_for(
+        page_for(SettingGroup::PerfMonitor),
+        Some(SettingGroup::PerfMonitor),
+    );
+    assert_eq!(CATEGORIES[cat_idx].title, "消息与设备");
+
+    let ctx = egui::Context::default();
+    crate::ui::theme::install_fonts_and_theme(&ctx);
+    let mut book = SettingsBookUi::default();
+    let mut settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_top_monitor: Some(9),
+        paw_top_display_id: Some("DISCONNECTED_DISPLAY_9".into()),
+        ..Default::default()
+    };
+    let mut daily = DailyState::default();
+    let weather = WeatherPairSnapshot::default();
+    let clip_svc = SafeClipboardService::start(false, || {});
+    let mail = MailStatusSnapshot::default();
+    let now = Local::now();
+
+    // 1. 概览页不得因旧显示器不可用弹出异常横幅或红点
+    book.request_open(None);
+    let mut overview_texts = Vec::new();
+    let out_ov = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(860.0, 680.0))),
+            ..Default::default()
+        },
+        |c| {
+            let _ = book.show_if_open(
+                c,
+                now,
+                &mut settings,
+                &mut daily,
+                &weather,
+                &clip_svc,
+                &mail,
+                &[],
+                false,
+                false,
+            );
+        },
+    );
+    fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    walk(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in &out_ov.shapes {
+        walk(&s.shape, &mut overview_texts);
+    }
+    assert!(
+        !overview_texts.iter().any(|t| t.contains("百宝袋暂时显示在主屏")),
+        "失效显示器应静默回退主屏，不得显示异常提醒横幅: {overview_texts:?}"
+    );
+
+    // 2. 从性能页设置入口可直达「消息与设备 -> 系统性能」并展开配置项
+    book.request_open_section(SettingsSection::PerfMonitor);
+    assert!(book.is_group_expanded(SettingGroup::PerfMonitor));
+    let mut perf_texts = Vec::new();
+    let out_perf = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(860.0, 680.0))),
+            ..Default::default()
+        },
+        |c| {
+            let _ = book.show_if_open(
+                c,
+                now,
+                &mut settings,
+                &mut daily,
+                &weather,
+                &clip_svc,
+                &mail,
+                &[],
+                false,
+                false,
+            );
+        },
+    );
+    for s in &out_perf.shapes {
+        walk(&s.shape, &mut perf_texts);
+    }
+    assert!(
+        perf_texts.iter().any(|t| t == "系统性能"),
+        "消息与设备页应展示「系统性能」设置行: {perf_texts:?}"
+    );
+    assert!(
+        perf_texts.iter().any(|t| t == "系统性能常驻指标"),
+        "展开系统性能后应显示胶囊常驻指标选择器: {perf_texts:?}"
+    );
+}
+
+#[test]
+fn overview_alert_strip_is_calm_dismissible_and_weather_hides_qweather() {
+    let ctx = egui::Context::default();
+    crate::ui::theme::install_fonts_and_theme(&ctx);
+    let now = Local::now();
+    let mut settings = Settings::default();
+    settings.ai_quota.enabled = true;
+    settings.ai_quota.accounts.push(crate::assist::AiAccount {
+        id: "local-kiro".into(),
+        provider: crate::assist::AiProvider::Kiro,
+        alias: "Kiro".into(),
+        enabled: true,
+        ..Default::default()
+    });
+    let mut daily = DailyState::default();
+    let weather = WeatherPairSnapshot::default();
+    let clip_svc = SafeClipboardService::start(false, || {});
+    let mail = MailStatusSnapshot::default();
+    let mut book = SettingsBookUi::default();
+    book.ai_quota_snap.statuses.insert(
+        "local-kiro".into(),
+        crate::assist::ai_quota::AiAccountStatus::Error("未检测到 Kiro 登录缓存文件".into()),
+    );
+
+    let mut flags = SettingsSyncFlags::default();
+    let data = SettingsContent {
+        now,
+        settings: &mut settings,
+        daily: &mut daily,
+        weather: &weather,
+        clip_svc: &clip_svc,
+        mail: &mail,
+        devices: &[],
+        autostart: false,
+        compat_running: false,
+        flags: &mut flags,
+    };
+    let alerts = book.collect_actionable_alerts(&data);
+    assert_eq!(alerts.len(), 1);
+    assert!(!alerts[0].is_error, "未检测到本地登录缓存应降级为温和提示而非报错红框");
+    assert_eq!(alerts[0].title, "AI 额度「Kiro」待登录");
+    let alert_key = alerts[0].key.clone();
+
+    // 渲染概览页确认无「去修复」大按钮、无侧栏红色数字 1，且能正常展示温和提示条
+    book.request_open(None);
+    let pal = SettingsPalette::cream_light();
+    let mut ov_texts = Vec::new();
+    let out_ov = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 660.0))),
+            ..Default::default()
+        },
+        |c| {
+            let mut flags_ov = SettingsSyncFlags::default();
+            let mut content = SettingsContent {
+                now,
+                settings: &mut settings,
+                daily: &mut daily,
+                weather: &weather,
+                clip_svc: &clip_svc,
+                mail: &mail,
+                devices: &[],
+                autostart: false,
+                compat_running: false,
+                flags: &mut flags_ov,
+            };
+            egui::CentralPanel::default().show(c, |ui| {
+                book.render_directory(ui, egui::Id::new("test_ov_search"), false, &pal, &mut content);
+            });
+        },
+    );
+    fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    walk(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in &out_ov.shapes {
+        walk(&s.shape, &mut ov_texts);
+    }
+    assert!(
+        ov_texts.iter().any(|t| t == "AI 额度「Kiro」待登录"),
+        "概览页应展示温和的精简状态提示行: {ov_texts:?}"
+    );
+    assert!(
+        !ov_texts.iter().any(|t| t == "去修复"),
+        "不应再展示突兀的「去修复」大按钮: {ov_texts:?}"
+    );
+    assert!(
+        !ov_texts.iter().any(|t| t == "1"),
+        "左侧导航栏「概览与外观」不应再展示刺眼的红色数字角标: {ov_texts:?}"
+    );
+
+    // 暂隐该提示后不再出现
+    book.dismissed_alert_keys.insert(alert_key);
+    let mut flags2 = SettingsSyncFlags::default();
+    let data2 = SettingsContent {
+        now,
+        settings: &mut settings,
+        daily: &mut daily,
+        weather: &weather,
+        clip_svc: &clip_svc,
+        mail: &mail,
+        devices: &[],
+        autostart: false,
+        compat_running: false,
+        flags: &mut flags2,
+    };
+    assert!(book.collect_actionable_alerts(&data2).is_empty());
+
+    // 天气设置页不再展示和风天气与数据源切换
+    book.request_open_section(SettingsSection::Weather);
+    let mut w_texts = Vec::new();
+    let out_w = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(860.0, 680.0))),
+            ..Default::default()
+        },
+        |c| {
+            let mut flags_w = SettingsSyncFlags::default();
+            let mut content = SettingsContent {
+                now,
+                settings: &mut settings,
+                daily: &mut daily,
+                weather: &weather,
+                clip_svc: &clip_svc,
+                mail: &mail,
+                devices: &[],
+                autostart: false,
+                compat_running: false,
+                flags: &mut flags_w,
+            };
+            egui::CentralPanel::default().show(c, |ui| {
+                book.render_directory(ui, egui::Id::new("test_w_search"), false, &pal, &mut content);
+            });
+        },
+    );
+    for s in &out_w.shapes {
+        walk(&s.shape, &mut w_texts);
+    }
+    assert!(
+        w_texts.iter().any(|t| t == "工作城市"),
+        "天气设置页应正常渲染城市设置区块: {w_texts:?}"
+    );
+    assert!(
+        !w_texts.iter().any(|t| t.contains("和风天气") || t.contains("天气数据源")),
+        "天气设置页不应再出现和风天气或数据源切换控件: {w_texts:?}"
+    );
+}
+
+#[test]
+fn ai_sessions_mcp_and_cli_ia_split_and_zero_overflow() {
+    use crate::ui::settings_window::SETTINGS_MIN_SIZE;
+
+    // 1. Verify category placement: Ai + AiSessions adjacent in Cat 3 ("常用工具");
+    //    PluginManager + McpControl + NoticeApi in Cat 6 ("扩展与开发者").
+    let cat3_groups = CATEGORIES[3].sections[0].1;
+    let ai_idx = cat3_groups
+        .iter()
+        .position(|&g| g == SettingGroup::Ai)
+        .expect("Cat 3 must contain SettingGroup::Ai");
+    let sess_idx = cat3_groups
+        .iter()
+        .position(|&g| g == SettingGroup::AiSessions)
+        .expect("Cat 3 must contain SettingGroup::AiSessions");
+    assert_eq!(
+        sess_idx,
+        ai_idx + 1,
+        "AI 会话提醒应紧挨在 AI 账号与额度下方"
+    );
+
+    let ext_section = CATEGORIES[6]
+        .sections
+        .iter()
+        .find(|(name, _)| *name == "扩展与开发者")
+        .expect("Cat 6 must have 扩展与开发者 section");
+    assert_eq!(
+        ext_section.1,
+        &[
+            SettingGroup::PluginManager,
+            SettingGroup::McpControl,
+            SettingGroup::NoticeApi,
+        ]
+    );
+
+    // 2. Verify search ranking & category routing.
+    assert_eq!(
+        search_settings("MCP").first().copied(),
+        Some(SettingGroup::McpControl)
+    );
+    assert_eq!(
+        search_settings("pawkit-ctl").first().copied(),
+        Some(SettingGroup::NoticeApi)
+    );
+    assert_eq!(
+        search_settings("AI 会话提醒").first().copied(),
+        Some(SettingGroup::AiSessions)
+    );
+    assert_eq!(
+        category_for(page_for(SettingGroup::AiSessions), Some(SettingGroup::AiSessions)),
+        3
+    );
+    assert_eq!(
+        category_for(page_for(SettingGroup::McpControl), Some(SettingGroup::McpControl)),
+        6
+    );
+    assert_eq!(
+        category_for(page_for(SettingGroup::NoticeApi), Some(SettingGroup::NoticeApi)),
+        6
+    );
+
+    // 3. Render Cat 3 (Ai + AiSessions enabled & expanded) and Cat 6 (McpControl + NoticeApi
+    //    enabled & expanded) at SETTINGS_MIN_SIZE with zero horizontal text overflow.
+    fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::epaint::Shape::Text(ts) => {
+                let r = ts.visual_bounding_rect();
+                if !ts.galley.text().is_empty() && r.is_finite() {
+                    out.push((ts.galley.text().to_string(), r));
+                }
+            }
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let ctx = egui::Context::default();
+    crate::ui::theme::install_fonts_and_theme(&ctx);
+    let now = Local::now();
+    let mut settings = Settings {
+        mcp_enabled: true,
+        notice_api_enabled: true,
+        ..Default::default()
+    };
+    crate::app::plugins::set_plugin_enabled_in_settings(&mut settings, "ai-quota", true);
+    crate::app::plugins::set_plugin_enabled_in_settings(&mut settings, "ai-sessions", true);
+    let mut daily = DailyState::default();
+    let weather = WeatherPairSnapshot::default();
+    let clip_svc = SafeClipboardService::start(false, || {});
+    let mail = MailStatusSnapshot::default();
+
+    let w = SETTINGS_MIN_SIZE[0];
+    let h = 2600.0;
+    let pal = SettingsPalette::cream_light();
+
+    // Cat 3: Ai + AiSessions expanded
+    let mut book = SettingsBookUi::default();
+    book.request_open(Some(CATEGORIES[3].legacy_page));
+    book.expand_group(SettingGroup::Ai);
+    book.expand_group(SettingGroup::AiSessions);
+    let mut cat3_shapes = Vec::new();
+    for _ in 0..2 {
+        let mut flags = SettingsSyncFlags::default();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            },
+            |c| {
+                let mut content = SettingsContent {
+                    now,
+                    settings: &mut settings,
+                    daily: &mut daily,
+                    weather: &weather,
+                    clip_svc: &clip_svc,
+                    mail: &mail,
+                    devices: &[],
+                    autostart: false,
+                    compat_running: false,
+                    flags: &mut flags,
+                };
+                egui::CentralPanel::default().show(c, |ui| {
+                    book.render_directory(
+                        ui,
+                        egui::Id::new("test_cat3_ai_split"),
+                        false,
+                        &pal,
+                        &mut content,
+                    );
+                });
+            },
+        );
+        cat3_shapes = out.shapes;
+    }
+    let mut cat3_texts = Vec::new();
+    for cs in &cat3_shapes {
+        collect_texts(&cs.shape, &mut cat3_texts);
+    }
+    for (text, r) in &cat3_texts {
+        assert!(
+            r.max.x <= w + 2.0,
+            "Cat 3 展开 Ai+AiSessions 水平溢出: text={text:?} max_x={:.1} > w={w}",
+            r.max.x
+        );
+    }
+    assert!(
+        cat3_texts.iter().any(|(t, _)| t.contains("AI 控制（MCP）›")),
+        "AI 账号与额度底部应保留前往 AI 控制（MCP）的轻跳转入口"
+    );
+    assert!(
+        cat3_texts.iter().any(|(t, _)| t == "AI 会话提醒"),
+        "常用工具页应渲染独立的 AI 会话提醒行"
+    );
+
+    // Cat 6: McpControl + NoticeApi expanded
+    let mut book6 = SettingsBookUi::default();
+    book6.request_open(Some(CATEGORIES[6].legacy_page));
+    book6.expand_group(SettingGroup::McpControl);
+    book6.expand_group(SettingGroup::NoticeApi);
+    let mut cat6_shapes = Vec::new();
+    for _ in 0..2 {
+        let mut flags = SettingsSyncFlags::default();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            },
+            |c| {
+                let mut content = SettingsContent {
+                    now,
+                    settings: &mut settings,
+                    daily: &mut daily,
+                    weather: &weather,
+                    clip_svc: &clip_svc,
+                    mail: &mail,
+                    devices: &[],
+                    autostart: false,
+                    compat_running: false,
+                    flags: &mut flags,
+                };
+                egui::CentralPanel::default().show(c, |ui| {
+                    book6.render_directory(
+                        ui,
+                        egui::Id::new("test_cat6_mcp_cli"),
+                        false,
+                        &pal,
+                        &mut content,
+                    );
+                });
+            },
+        );
+        cat6_shapes = out.shapes;
+    }
+    let mut cat6_texts = Vec::new();
+    for cs in &cat6_shapes {
+        collect_texts(&cs.shape, &mut cat6_texts);
+    }
+    for (text, r) in &cat6_texts {
+        assert!(
+            r.max.x <= w + 2.0,
+            "Cat 6 展开 McpControl+NoticeApi 水平溢出: text={text:?} max_x={:.1} > w={w}",
+            r.max.x
+        );
+    }
+    assert!(
+        cat6_texts.iter().any(|(t, _)| t == "AI 控制（MCP）"),
+        "通用与扩展应渲染独立的 AI 控制（MCP）行"
+    );
+    assert!(
+        cat6_texts.iter().any(|(t, _)| t == "CLI 与本机接口"),
+        "通用与扩展应渲染升级后的 CLI 与本机接口行"
+    );
+    assert!(
+        cat6_texts.iter().any(|(t, _)| t.contains("pawkit-ctl")),
+        "CLI 与本机接口展开后应展示 pawkit-ctl 命令行工具行"
+    );
+    assert!(
+        cat6_texts.iter().any(|(t, _)| t.contains("复制 Codex HTTP 配置")),
+        "AI 控制（MCP）展开后应展示 Codex HTTP 配置复制按钮"
+    );
 }

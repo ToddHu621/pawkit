@@ -979,35 +979,40 @@ fn build_agents(provider: CalDavProvider, base: &url::Url) -> Vec<ureq::Agent> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DavContext<'a> {
+    agents: &'a [ureq::Agent],
+    cfg: &'a CalDavAccountConfig,
+    base: &'a url::Url,
+    password: &'a str,
+    net_counter: Option<&'a AtomicU64>,
+}
+
 fn dav_request_raw(
-    agents: &[ureq::Agent],
+    ctx: DavContext<'_>,
     method: &str,
     url_str: &str,
     depth: &str,
     body: &str,
-    cfg: &CalDavAccountConfig,
-    base: &url::Url,
-    password: &str,
-    net_counter: Option<&AtomicU64>,
 ) -> Result<(String, String), CalDavError> {
     let mut last_transport_err: Option<CalDavError> = None;
-    for agent in agents {
+    for agent in ctx.agents {
         let mut target =
             url::Url::parse(url_str).map_err(|_| CalDavError::other("日历地址无效"))?;
         let mut transport_failed = false;
         for attempt in 0..4 {
-            let local_base = is_loopback_url(base);
-            if !same_service(cfg.provider, &target, base)
+            let local_base = is_loopback_url(ctx.base);
+            if !same_service(ctx.cfg.provider, &target, ctx.base)
                 || !target.username().is_empty()
                 || target.password().is_some()
                 || !(target.scheme() == "https" || (target.scheme() == "http" && local_base))
             {
                 return Err(CalDavError::other("日历服务器返回了不可信的重定向地址，已中止"));
             }
-            if let Some(counter) = net_counter {
+            if let Some(counter) = ctx.net_counter {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
-            let auth = basic_auth_header(cfg.username.trim(), password);
+            let auth = basic_auth_header(ctx.cfg.username.trim(), ctx.password);
             let res = agent
                 .request(method, target.as_str())
                 .set("Authorization", &auth)
@@ -1024,7 +1029,7 @@ fn dav_request_raw(
                         .map_err(|_| CalDavError::other("日历重定向地址无效"))?;
                 }
                 Ok(resp) if resp.status() >= 300 => {
-                    return Err(CalDavError::from_status(cfg.provider, resp.status()).at_url(&target));
+                    return Err(CalDavError::from_status(ctx.cfg.provider, resp.status()).at_url(&target));
                 }
                 Ok(resp) => {
                     let mut text = String::new();
@@ -1038,7 +1043,7 @@ fn dav_request_raw(
                     return Ok((text, target.to_string()));
                 }
                 Err(ureq::Error::Status(code, _)) => {
-                    return Err(CalDavError::from_status(cfg.provider, code).at_url(&target));
+                    return Err(CalDavError::from_status(ctx.cfg.provider, code).at_url(&target));
                 }
                 Err(ureq::Error::Transport(t)) => {
                     last_transport_err = Some(CalDavError::transport(&t));
@@ -1055,18 +1060,13 @@ fn dav_request_raw(
 }
 
 fn dav_multistatus(
-    agents: &[ureq::Agent],
+    ctx: DavContext<'_>,
     method: &str,
     url_str: &str,
     depth: &str,
     body: &str,
-    cfg: &CalDavAccountConfig,
-    base: &url::Url,
-    password: &str,
-    net_counter: Option<&AtomicU64>,
 ) -> Result<(String, String), CalDavError> {
-    let (xml, final_url) =
-        dav_request_raw(agents, method, url_str, depth, body, cfg, base, password, net_counter)?;
+    let (xml, final_url) = dav_request_raw(ctx, method, url_str, depth, body)?;
     let valid_root = roxmltree::Document::parse(&xml)
         .is_ok_and(|doc| tag_is(doc.root_element(), DAV_NS, "multistatus"));
     if !valid_root {
@@ -1085,43 +1085,21 @@ fn ensure_trailing_slash(url: &str) -> String {
     }
 }
 
-fn discover_calendars(
-    agents: &[ureq::Agent],
-    cfg: &CalDavAccountConfig,
-    base: &url::Url,
-    password: &str,
-    net_counter: Option<&AtomicU64>,
-) -> Result<Vec<String>, CalDavError> {
-    let entry = ensure_trailing_slash(base.as_str());
-    let is_root = base.path() == "/" || base.path().is_empty();
+fn discover_calendars(ctx: DavContext<'_>) -> Result<Vec<String>, CalDavError> {
+    let entry = ensure_trailing_slash(ctx.base.as_str());
+    let is_root = ctx.base.path() == "/" || ctx.base.path().is_empty();
 
-    if let Some(found) = discover_from(agents, cfg, base, &entry, "1", password, net_counter)? {
+    if let Some(found) = discover_from(ctx, &entry, "1")? {
         return Ok(found);
     }
     if is_root {
-        if let Ok(well_known) = base.join(".well-known/caldav") {
-            if let Some(found) = discover_from(
-                agents,
-                cfg,
-                base,
-                well_known.as_str(),
-                "0",
-                password,
-                net_counter,
-            )? {
+        if let Ok(well_known) = ctx.base.join(".well-known/caldav") {
+            if let Some(found) = discover_from(ctx, well_known.as_str(), "0")? {
                 return Ok(found);
             }
         }
-        if let Ok(cals) = base.join("calendars/") {
-            if let Some(found) = discover_from(
-                agents,
-                cfg,
-                base,
-                cals.as_str(),
-                "1",
-                password,
-                net_counter,
-            )? {
+        if let Ok(cals) = ctx.base.join("calendars/") {
+            if let Some(found) = discover_from(ctx, cals.as_str(), "1")? {
                 return Ok(found);
             }
         }
@@ -1132,13 +1110,9 @@ fn discover_calendars(
 }
 
 fn discover_from(
-    agents: &[ureq::Agent],
-    cfg: &CalDavAccountConfig,
-    base: &url::Url,
+    ctx: DavContext<'_>,
     start: &str,
     initial_depth: &str,
-    password: &str,
-    net_counter: Option<&AtomicU64>,
 ) -> Result<Option<Vec<String>>, CalDavError> {
     let mut queue: VecDeque<(String, &'static str)> =
         VecDeque::from([(start.to_string(), if initial_depth == "0" { "0" } else { "1" })]);
@@ -1153,17 +1127,7 @@ fn discover_from(
         if !visited.insert(next.clone()) {
             continue;
         }
-        let (xml, final_url) = match dav_multistatus(
-            agents,
-            "PROPFIND",
-            &next,
-            depth,
-            PROPFIND_BODY,
-            cfg,
-            base,
-            password,
-            net_counter,
-        ) {
+        let (xml, final_url) = match dav_multistatus(ctx, "PROPFIND", &next, depth, PROPFIND_BODY) {
             Ok(resp) => resp,
             Err(err) => {
                 let is_initial =
@@ -1266,50 +1230,26 @@ fn build_multiget_body(hrefs: &[String]) -> String {
 }
 
 fn fetch_collection_events(
-    agents: &[ureq::Agent],
-    cfg: &CalDavAccountConfig,
-    base: &url::Url,
+    ctx: DavContext<'_>,
     collection_href: &str,
-    password: &str,
     lo: chrono::DateTime<Utc>,
     hi: chrono::DateTime<Utc>,
-    net_counter: Option<&AtomicU64>,
 ) -> Result<Vec<CalendarEvent>, CalDavError> {
     let start_str = lo.format("%Y%m%dT%H%M%SZ").to_string();
     let end_str = hi.format("%Y%m%dT%H%M%SZ").to_string();
     let query_body = build_report_query_body(&start_str, &end_str);
 
-    let (mut xml, final_href) = dav_multistatus(
-        agents,
-        "REPORT",
-        collection_href,
-        "1",
-        &query_body,
-        cfg,
-        base,
-        password,
-        net_counter,
-    )?;
+    let (mut xml, final_href) = dav_multistatus(ctx, "REPORT", collection_href, "1", &query_body)?;
 
     let mut has_data = !extract_calendar_data(&xml).is_empty();
     if !has_data {
         if let Some(code @ (401 | 403)) = extract_report_error_status(&xml) {
-            return Err(CalDavError::from_status(cfg.provider, code));
+            return Err(CalDavError::from_status(ctx.cfg.provider, code));
         }
         let refs = extract_multiget_hrefs(&xml, &final_href)?;
         if !refs.is_empty() {
             let multiget_body = build_multiget_body(&refs);
-            let (mg_xml, _) = dav_multistatus(
-                agents,
-                "REPORT",
-                &final_href,
-                "1",
-                &multiget_body,
-                cfg,
-                base,
-                password,
-                net_counter,
-            )?;
+            let (mg_xml, _) = dav_multistatus(ctx, "REPORT", &final_href, "1", &multiget_body)?;
             xml = mg_xml;
             has_data = !extract_calendar_data(&xml).is_empty();
         }
@@ -1317,7 +1257,7 @@ fn fetch_collection_events(
 
     if !has_data {
         if let Some(code) = extract_report_error_status(&xml) {
-            return Err(CalDavError::from_status(cfg.provider, code));
+            return Err(CalDavError::from_status(ctx.cfg.provider, code));
         }
         return Ok(Vec::new());
     }
@@ -1353,7 +1293,15 @@ pub fn fetch_events(
     let lo = now - ChronoDuration::days(7);
     let hi = now + ChronoDuration::days(60);
 
-    let calendars = discover_calendars(&agents, cfg, &base, password, net_counter)?;
+    let ctx = DavContext {
+        agents: &agents,
+        cfg,
+        base: &base,
+        password,
+        net_counter,
+    };
+
+    let calendars = discover_calendars(ctx)?;
     let primary_href = calendars.first().cloned();
 
     let mut events = Vec::new();
@@ -1362,16 +1310,7 @@ pub fn fetch_events(
     let mut first_error: Option<CalDavError> = None;
 
     for cal_href in &calendars {
-        match fetch_collection_events(
-            &agents,
-            cfg,
-            &base,
-            cal_href,
-            password,
-            lo,
-            hi,
-            net_counter,
-        ) {
+        match fetch_collection_events(ctx, cal_href, lo, hi) {
             Ok(list) => {
                 any_ok = true;
                 for ev in list {

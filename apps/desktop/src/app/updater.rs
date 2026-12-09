@@ -136,6 +136,7 @@ pub struct UpdateReleaseInfo {
     pub notes: String,
     pub asset_name: String,
     pub asset_url: String,
+    pub mirror_asset_url: Option<String>,
     pub sums_url: String,
     pub asset_size_bytes: Option<u64>,
     pub expected_sha256: Option<String>,
@@ -151,6 +152,7 @@ pub struct DownloadedUpdate {
     pub path: PathBuf,
     pub sha256: String,
     pub install_kind: InstallKind,
+    pub auto_staged: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -237,8 +239,8 @@ const SHA256_K: [u32; 64] = [
 
 fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (slot, chunk) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
-        *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (slot, &chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+        *slot = u32::from_be_bytes(chunk);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -315,12 +317,10 @@ impl StreamingSha256 {
             self.buf_len = 0;
             data = &data[need..];
         }
-        let mut chunks = data.chunks_exact(64);
-        for chunk in chunks.by_ref() {
-            let block: &[u8; 64] = chunk.try_into().expect("chunks_exact(64)");
+        let (chunks, rem) = data.as_chunks::<64>();
+        for block in chunks {
             sha256_compress(&mut self.state, block);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.buf[..rem.len()].copy_from_slice(rem);
             self.buf_len = rem.len();
@@ -445,6 +445,7 @@ pub(crate) fn is_allowed_update_url(url: &str, allow_loopback_http: bool) -> boo
         || host.eq_ignore_ascii_case("api.github.com")
         || host.eq_ignore_ascii_case("objects.githubusercontent.com")
         || host.eq_ignore_ascii_case("release-assets.githubusercontent.com")
+        || host.eq_ignore_ascii_case("gitee.com")
 }
 
 // ==================== 网络请求与下载校验实现 ====================
@@ -490,6 +491,214 @@ fn read_bounded_utf8(resp: ureq::Response, max_bytes: usize) -> Result<String, S
     String::from_utf8(buf).map_err(|_| "服务器返回了非 UTF-8 响应".into())
 }
 
+fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        return Some(loc.to_owned());
+    }
+    let (scheme, rest) = if let Some(r) = base_url.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        let r = base_url.strip_prefix("http://")?;
+        ("http", r)
+    };
+    if let Some(after_slashes) = loc.strip_prefix("//") {
+        return Some(format!("{scheme}://{after_slashes}"));
+    }
+    if loc.starts_with('/') {
+        let authority = rest.split('/').next()?;
+        if authority.is_empty() {
+            return None;
+        }
+        return Some(format!("{scheme}://{authority}{loc}"));
+    }
+    None
+}
+
+enum ValidatedGetErr {
+    DisallowedRedirect,
+    TooManyRedirects,
+    Status(u16),
+    Transport(String),
+}
+
+/// 禁用 ureq 自动重定向，手动逐跳校验每个 `Location` 目标域名仍在官方白名单内，杜绝重定向绕过。
+fn call_get_with_validated_redirects(
+    agent: &ureq::Agent,
+    start_url: &str,
+    accept: Option<&str>,
+    max_redirects: usize,
+    allow_loopback_http: bool,
+) -> Result<ureq::Response, ValidatedGetErr> {
+    let mut current = start_url.to_owned();
+    for hop in 0..=max_redirects {
+        if !is_allowed_update_url(&current, allow_loopback_http) {
+            return Err(ValidatedGetErr::DisallowedRedirect);
+        }
+        let mut req = agent.get(&current).set("User-Agent", "Pawkit-Desktop");
+        if let Some(acc) = accept {
+            req = req.set("Accept", acc);
+        }
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, r)) => r,
+            Err(ureq::Error::Status(code, _)) => return Err(ValidatedGetErr::Status(code)),
+            Err(ureq::Error::Transport(e)) => {
+                return Err(ValidatedGetErr::Transport(e.to_string()));
+            }
+        };
+        if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
+            if hop >= max_redirects {
+                return Err(ValidatedGetErr::TooManyRedirects);
+            }
+            let Some(loc) = resp.header("Location") else {
+                return Err(ValidatedGetErr::Status(resp.status()));
+            };
+            let Some(next) = resolve_redirect_url(&current, loc) else {
+                return Err(ValidatedGetErr::DisallowedRedirect);
+            };
+            if !is_allowed_update_url(&next, allow_loopback_http) {
+                return Err(ValidatedGetErr::DisallowedRedirect);
+            }
+            current = next;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err(ValidatedGetErr::TooManyRedirects)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthenticodeStatus {
+    Verified,
+    Unsigned,
+    Invalid(i32),
+    Unavailable,
+}
+
+/// 在 Windows 上通过 `wintrust.dll::WinVerifyTrust` 校验安装包 Authenticode 签名：
+/// - 若存在被篡改、无效或已吊销签名（`Invalid`），严格 fail-closed 拦截执行；
+/// - 社区 MIT 未签名发行版（`Unsigned`）仍以强 SHA-256 指纹兜底放行。
+#[cfg(windows)]
+fn verify_authenticode_signature(path: &Path) -> AuthenticodeStatus {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{s, w, GUID};
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_NONE: u32 = 0;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const WTD_SAFER_FLAG: u32 = 0x0000_0100;
+    const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100_u32 as i32;
+    const TRUST_E_SUBJECT_FORM_UNKNOWN: i32 = 0x800B_0003_u32 as i32;
+    const TRUST_E_PROVIDER_UNKNOWN: i32 = 0x800B_0001_u32 as i32;
+    const WINTRUST_ACTION_GENERIC_VERIFY_V2: GUID =
+        GUID::from_u128(0x00AA_C56B_CD44_11D0_8CC2_00C0_4FC2_95EE);
+
+    #[repr(C)]
+    struct WintrustFileInfo {
+        cb_struct: u32,
+        pcwsz_file_path: *const u16,
+        h_file: *mut c_void,
+        pg_known_subject: *const GUID,
+    }
+
+    #[repr(C)]
+    struct WintrustData {
+        cb_struct: u32,
+        p_policy_callback_data: *mut c_void,
+        p_sip_client_data: *mut c_void,
+        dw_ui_choice: u32,
+        fdw_revocation_checks: u32,
+        dw_union_choice: u32,
+        p_file: *mut WintrustFileInfo,
+        dw_state_action: u32,
+        h_wvt_state_data: *mut c_void,
+        pwsz_url_reference: *const u16,
+        dw_prov_flags: u32,
+        dw_ui_context: u32,
+        p_signature_settings: *mut c_void,
+    }
+
+    type WinVerifyTrustFn =
+        unsafe extern "system" fn(*mut c_void, *mut GUID, *mut c_void) -> i32;
+
+    struct DllGuard(HMODULE);
+    impl Drop for DllGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+
+    unsafe {
+        let Ok(hmod) = LoadLibraryW(w!("wintrust.dll")) else {
+            return AuthenticodeStatus::Unavailable;
+        };
+        let _dll = DllGuard(hmod);
+        let Some(proc) = GetProcAddress(hmod, s!("WinVerifyTrust")) else {
+            return AuthenticodeStatus::Unavailable;
+        };
+        let win_verify_trust: WinVerifyTrustFn = std::mem::transmute(proc);
+
+        let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut file_info = WintrustFileInfo {
+            cb_struct: std::mem::size_of::<WintrustFileInfo>() as u32,
+            pcwsz_file_path: path_w.as_ptr(),
+            h_file: std::ptr::null_mut(),
+            pg_known_subject: std::ptr::null(),
+        };
+        let mut data = WintrustData {
+            cb_struct: std::mem::size_of::<WintrustData>() as u32,
+            p_policy_callback_data: std::ptr::null_mut(),
+            p_sip_client_data: std::ptr::null_mut(),
+            dw_ui_choice: WTD_UI_NONE,
+            fdw_revocation_checks: WTD_REVOKE_NONE,
+            dw_union_choice: WTD_CHOICE_FILE,
+            p_file: &mut file_info,
+            dw_state_action: WTD_STATEACTION_VERIFY,
+            h_wvt_state_data: std::ptr::null_mut(),
+            pwsz_url_reference: std::ptr::null(),
+            dw_prov_flags: WTD_SAFER_FLAG,
+            dw_ui_context: 0,
+            p_signature_settings: std::ptr::null_mut(),
+        };
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let invalid_hwnd = (-1isize) as *mut c_void;
+        let status = win_verify_trust(
+            invalid_hwnd,
+            &mut action,
+            (&mut data as *mut WintrustData).cast(),
+        );
+        data.dw_state_action = WTD_STATEACTION_CLOSE;
+        let _ = win_verify_trust(
+            invalid_hwnd,
+            &mut action,
+            (&mut data as *mut WintrustData).cast(),
+        );
+        match status {
+            0 => AuthenticodeStatus::Verified,
+            TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN => {
+                AuthenticodeStatus::Unsigned
+            }
+            other => AuthenticodeStatus::Invalid(other),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn verify_authenticode_signature(_path: &Path) -> AuthenticodeStatus {
+    AuthenticodeStatus::Unavailable
+}
+
 fn fetch_text_with_fallback(
     url: &str,
     allow_loopback_http: bool,
@@ -498,20 +707,27 @@ fn fetch_text_with_fallback(
     if !is_allowed_update_url(url, allow_loopback_http) {
         return Err("拒绝访问非白名单更新地址".into());
     }
-    let agents = build_http_agents(url, allow_loopback_http && is_loopback_url(url), 5);
+    let agents = build_http_agents(url, allow_loopback_http && is_loopback_url(url), 0);
     let mut last_err = String::from("未能连接到 GitHub 更新服务器");
     for agent in agents {
-        match agent
-            .get(url)
-            .set("User-Agent", "Pawkit-Desktop")
-            .set("Accept", "application/vnd.github+json, text/plain;q=0.9")
-            .call()
-        {
+        match call_get_with_validated_redirects(
+            &agent,
+            url,
+            Some("application/vnd.github+json, text/plain;q=0.9"),
+            5,
+            allow_loopback_http,
+        ) {
             Ok(resp) => return read_bounded_utf8(resp, max_bytes),
-            Err(ureq::Error::Status(code, _)) => {
+            Err(ValidatedGetErr::DisallowedRedirect) => {
+                return Err("更新服务器重定向至非白名单地址，已拦截".into());
+            }
+            Err(ValidatedGetErr::TooManyRedirects) => {
+                last_err = "更新服务器重定向次数过多".into();
+            }
+            Err(ValidatedGetErr::Status(code)) => {
                 last_err = format!("更新服务器返回 HTTP {code}");
             }
-            Err(ureq::Error::Transport(e)) => {
+            Err(ValidatedGetErr::Transport(e)) => {
                 last_err = format!("网络连接失败：{e}");
             }
         }
@@ -542,7 +758,7 @@ fn probe_latest_tag_via_redirect(
                 }
                 return Ok(None);
             }
-            Err(ureq::Error::Status(code, resp)) if matches!(code, 301 | 302 | 303 | 307 | 308) => {
+            Err(ureq::Error::Status(301 | 302 | 303 | 307 | 308, resp)) => {
                 if let Some(loc) = resp.header("Location") {
                     if let Some(ver) = parse_tag_from_redirect_location(loc) {
                         return Ok(Some(ver));
@@ -567,16 +783,26 @@ struct UpdateEndpoints {
     api_base_url: String,
     download_base_url: String,
     releases_base_url: String,
+    mirror_manifest_url: Option<String>,
+    mirror_download_base_url: Option<String>,
     allow_loopback_http: bool,
 }
 
 impl UpdateEndpoints {
     fn production() -> Self {
+        let env_url = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && is_allowed_update_url(s, false))
+        };
         Self {
             latest_redirect_url: REPO_LATEST_REDIRECT_URL.to_owned(),
             api_base_url: REPO_API_BASE_URL.to_owned(),
             download_base_url: REPO_DOWNLOAD_BASE_URL.to_owned(),
             releases_base_url: REPO_RELEASES_URL.to_owned(),
+            mirror_manifest_url: env_url("PAWKIT_UPDATE_MIRROR_MANIFEST_URL"),
+            mirror_download_base_url: env_url("PAWKIT_UPDATE_MIRROR_DOWNLOAD_BASE_URL"),
             allow_loopback_http: false,
         }
     }
@@ -589,15 +815,88 @@ impl UpdateEndpoints {
             api_base_url: format!("{base}/api/releases"),
             download_base_url: format!("{base}/releases/download"),
             releases_base_url: format!("{base}/releases"),
+            mirror_manifest_url: None,
+            mirror_download_base_url: None,
             allow_loopback_http: true,
         }
     }
 }
 
+fn check_mirror_manifest(
+    current: SemVer,
+    install_kind: InstallKind,
+    manifest_url: &str,
+    download_base_override: Option<&str>,
+    allow_loopback_http: bool,
+) -> Result<CheckOutcome, String> {
+    let raw = fetch_text_with_fallback(manifest_url, allow_loopback_http, MAX_METADATA_BYTES)?;
+    let json: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|_| "解析备用镜像更新清单失败".to_owned())?;
+    let raw_ver = json
+        .get("version")
+        .or_else(|| json.get("tag"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "备用镜像更新清单缺少版本号".to_owned())?;
+    let latest_ver =
+        SemVer::parse(raw_ver).ok_or_else(|| format!("备用镜像版本号格式无效：{raw_ver}"))?;
+    if latest_ver <= current {
+        return Ok(CheckOutcome::UpToDate);
+    }
+    let version = latest_ver.version_string();
+    let tag = latest_ver.tag_string();
+    let asset_name = install_kind.expected_asset_name(&version);
+    let asset_entry = json.get("assets").and_then(|a| a.get(&asset_name));
+    let expected_sha256 = asset_entry
+        .and_then(|e| e.get("sha256"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_sha256_hex(s))
+        .ok_or_else(|| format!("备用镜像清单缺少 {asset_name} 的有效 SHA-256 校验值"))?;
+    let asset_size_bytes = asset_entry.and_then(|e| e.get("size")).and_then(|s| s.as_u64());
+    let asset_url = asset_entry
+        .and_then(|e| e.get("url"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| is_allowed_update_url(s, allow_loopback_http))
+        .map(str::to_owned)
+        .or_else(|| {
+            download_base_override.map(|base| {
+                format!("{}/{tag}/{asset_name}", base.trim_end_matches('/'))
+            })
+        })
+        .ok_or_else(|| "备用镜像清单未提供白名单下载地址".to_owned())?;
+    let release_url = json
+        .get("release_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|u| is_allowed_update_url(u, allow_loopback_http))
+        .map(str::to_owned)
+        .unwrap_or_else(|| REPO_RELEASES_URL.to_owned());
+    let notes = json
+        .get("notes")
+        .and_then(|v| v.as_str())
+        .map(sanitize_release_notes)
+        .unwrap_or_default();
+
+    Ok(CheckOutcome::Available(Box::new(UpdateReleaseInfo {
+        version,
+        tag,
+        release_url,
+        notes,
+        asset_name,
+        asset_url: asset_url.clone(),
+        mirror_asset_url: None,
+        sums_url: manifest_url.to_owned(),
+        asset_size_bytes,
+        expected_sha256: Some(expected_sha256),
+        install_kind,
+    })))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CheckOutcome {
     UpToDate,
-    Available(UpdateReleaseInfo),
+    Available(Box<UpdateReleaseInfo>),
 }
 
 fn check_for_update_with(
@@ -614,21 +913,36 @@ fn check_for_update_with(
         Ok(Some(v)) => v,
         Ok(None) | Err(_) => {
             let api_url = format!("{}/latest", endpoints.api_base_url.trim_end_matches('/'));
-            let text = fetch_text_with_fallback(
+            match fetch_text_with_fallback(
                 &api_url,
                 endpoints.allow_loopback_http,
                 MAX_METADATA_BYTES,
-            )?;
-            let json: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|_| "解析 GitHub 最新版本信息失败".to_owned())?;
-            let tag_str = json
-                .get("tag_name")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "GitHub Release 缺少版本号标签".to_owned())?;
-            let parsed = SemVer::parse(tag_str)
-                .ok_or_else(|| format!("远端版本标签格式不受支持：{tag_str}"))?;
-            api_json_cache = Some(json);
-            parsed
+            ) {
+                Ok(text) => {
+                    let json: serde_json::Value = serde_json::from_str(&text)
+                        .map_err(|_| "解析 GitHub 最新版本信息失败".to_owned())?;
+                    let tag_str = json
+                        .get("tag_name")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "GitHub Release 缺少版本号标签".to_owned())?;
+                    let parsed = SemVer::parse(tag_str)
+                        .ok_or_else(|| format!("远端版本标签格式不受支持：{tag_str}"))?;
+                    api_json_cache = Some(json);
+                    parsed
+                }
+                Err(primary_err) => {
+                    if let Some(mirror_manifest) = &endpoints.mirror_manifest_url {
+                        return check_mirror_manifest(
+                            current,
+                            install_kind,
+                            mirror_manifest,
+                            endpoints.mirror_download_base_url.as_deref(),
+                            endpoints.allow_loopback_http,
+                        );
+                    }
+                    return Err(primary_err);
+                }
+            }
         }
     };
 
@@ -690,18 +1004,25 @@ fn check_for_update_with(
     .ok()
     .and_then(|sums| parse_sha256_for_asset(&sums, &asset_name));
 
-    Ok(CheckOutcome::Available(UpdateReleaseInfo {
+    let mirror_asset_url = endpoints
+        .mirror_download_base_url
+        .as_deref()
+        .map(|base| format!("{}/{tag}/{asset_name}", base.trim_end_matches('/')))
+        .filter(|u| is_allowed_update_url(u, endpoints.allow_loopback_http));
+
+    Ok(CheckOutcome::Available(Box::new(UpdateReleaseInfo {
         version,
         tag,
         release_url,
         notes,
         asset_name,
         asset_url,
+        mirror_asset_url,
         sums_url,
         asset_size_bytes,
         expected_sha256,
         install_kind,
-    }))
+    })))
 }
 
 pub fn update_cache_dir() -> PathBuf {
@@ -725,10 +1046,65 @@ impl DownloadProgress {
     }
 }
 
+/// 校验更新专用暂存目录内部不含符号链接或目录联接（允许 `%TEMP%` / `%LOCALAPPDATA%` 等父目录经 NTFS Junction 重定向）。
+pub(crate) fn validate_staging_dir_entries(dest_dir: &Path) -> Result<(), String> {
+    if dest_dir.exists() {
+        let meta = std::fs::symlink_metadata(dest_dir)
+            .map_err(|e| format!("检查更新暂存目录元数据失败：{e}"))?;
+        if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
+            return Err("更新暂存目录本身不能是符号链接或目录联接".into());
+        }
+        if let Ok(entries) = std::fs::read_dir(dest_dir) {
+            for entry in entries.flatten() {
+                if let Ok(em) = std::fs::symlink_metadata(entry.path()) {
+                    if em.file_type().is_symlink() || is_windows_reparse_point(&em) {
+                        return Err("更新暂存目录内部检测到不安全的链接项，已中止下载".into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<bool, String> {
+    if !is_valid_sha256_hex(expected_hex) {
+        return Ok(false);
+    }
+    let mut file = File::open(path).map_err(|e| format!("打开已下载更新包失败：{e}"))?;
+    let mut hasher = StreamingSha256::new();
+    let mut buf = [0u8; DOWNLOAD_CHUNK_BYTES];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取更新包校验失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex() == expected_hex)
+}
+
 fn download_and_verify_update_to(
     info: &UpdateReleaseInfo,
     dest_dir: &Path,
     allow_loopback_http: bool,
+    auto_staged: bool,
     progress: Option<&DownloadProgress>,
 ) -> Result<DownloadedUpdate, String> {
     if !is_allowed_update_url(&info.asset_url, allow_loopback_http)
@@ -740,7 +1116,8 @@ fn download_and_verify_update_to(
         return Err("更新包文件名异常，已拦截".into());
     }
 
-    // 强校验前置：必须拿到 64 位合法 SHA-256 指纹，绝不执行未经校验的二进制
+    // 强校验前置：必须拿到 64 位合法 SHA-256 指纹，绝不执行未经校验的二进制；
+    // 若已从主源（GitHub）获得校验指纹，后续回退到镜像下载时仍严格复用此指纹，绝不被镜像替换。
     let expected_sha256 = match info.expected_sha256.as_deref().filter(|s| is_valid_sha256_hex(s)) {
         Some(h) => h.to_owned(),
         None => {
@@ -756,6 +1133,7 @@ fn download_and_verify_update_to(
     };
 
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建更新暂存目录失败：{e}"))?;
+    validate_staging_dir_entries(dest_dir)?;
     let seq = UPDATE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let part_path = dest_dir.join(format!(
         "{}.part-{}-{seq}",
@@ -764,116 +1142,135 @@ fn download_and_verify_update_to(
     ));
     let final_path = dest_dir.join(&info.asset_name);
 
-    let agents = build_http_agents(
-        &info.asset_url,
-        allow_loopback_http && is_loopback_url(&info.asset_url),
-        5,
-    );
-    let mut last_err = String::from("未能连接到安装包下载服务器");
-    let mut computed_hash: Option<String> = None;
-
-    for agent in agents {
-        if progress.is_some_and(|p| p.cancel.load(Ordering::Acquire)) {
-            let _ = std::fs::remove_file(&part_path);
-            return Err("已取消下载".into());
+    let mut candidate_urls: Vec<&str> = vec![info.asset_url.as_str()];
+    if let Some(mirror) = info.mirror_asset_url.as_deref() {
+        if mirror != info.asset_url && is_allowed_update_url(mirror, allow_loopback_http) {
+            candidate_urls.push(mirror);
         }
-        if let Some(p) = progress {
-            p.received.store(0, Ordering::Release);
-            p.phase.store(PHASE_DOWNLOADING, Ordering::Release);
-            p.notify();
-        }
-        let resp = match agent
-            .get(&info.asset_url)
-            .set("User-Agent", "Pawkit-Desktop")
-            .call()
-        {
-            Ok(r) => r,
-            Err(ureq::Error::Status(code, _)) => {
-                last_err = format!("下载服务器返回 HTTP {code}");
-                continue;
-            }
-            Err(ureq::Error::Transport(e)) => {
-                last_err = format!("网络连接中断：{e}");
-                continue;
-            }
-        };
-
-        if let Some(cl) = resp
-            .header("Content-Length")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-        {
-            if cl > MAX_UPDATE_ASSET_BYTES {
-                return Err(format!(
-                    "更新包体积超过安全上限（{} MiB）",
-                    MAX_UPDATE_ASSET_BYTES / (1024 * 1024)
-                ));
-            }
-            if let Some(p) = progress.filter(|_| cl > 0) {
-                p.total.store(cl, Ordering::Release);
-                p.notify();
-            }
-        }
-
-        let mut file =
-            File::create(&part_path).map_err(|e| format!("创建更新临时文件失败：{e}"))?;
-        let mut reader = resp.into_reader();
-        let mut buf = [0u8; DOWNLOAD_CHUNK_BYTES];
-        let mut hasher = StreamingSha256::new();
-        let mut received: u64 = 0;
-        let mut stream_err: Option<String> = None;
-
-        loop {
-            if progress.is_some_and(|p| p.cancel.load(Ordering::Acquire)) {
-                stream_err = Some("已取消下载".into());
-                break;
-            }
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    received = received.saturating_add(n as u64);
-                    if received > MAX_UPDATE_ASSET_BYTES {
-                        stream_err = Some("更新包数据超出安全上限".into());
-                        break;
-                    }
-                    if let Err(e) = file.write_all(&buf[..n]) {
-                        stream_err = Some(format!("写入更新文件失败：{e}"));
-                        break;
-                    }
-                    hasher.update(&buf[..n]);
-                    if let Some(p) = progress {
-                        p.received.store(received, Ordering::Release);
-                        p.notify();
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    stream_err = Some(format!("下载流中断：{e}"));
-                    break;
-                }
-            }
-        }
-
-        let _ = file.sync_all();
-        drop(file);
-
-        if let Some(err) = stream_err {
-            let _ = std::fs::remove_file(&part_path);
-            if err == "已取消下载" {
-                return Err(err);
-            }
-            last_err = err;
-            continue;
-        }
-        if received == 0 {
-            let _ = std::fs::remove_file(&part_path);
-            last_err = "服务器返回空安装包".into();
-            continue;
-        }
-        computed_hash = Some(hasher.finalize_hex());
-        break;
     }
 
-    let Some(actual_sha256) = computed_hash else {
+    let mut last_err = String::from("未能连接到安装包下载服务器");
+    let mut computed_hash: Option<(String, u64)> = None;
+
+    'urls: for target_url in candidate_urls {
+        let agents = build_http_agents(
+            target_url,
+            allow_loopback_http && is_loopback_url(target_url),
+            0,
+        );
+        for agent in agents {
+            if progress.is_some_and(|p| p.cancel.load(Ordering::Acquire)) {
+                let _ = std::fs::remove_file(&part_path);
+                return Err("已取消下载".into());
+            }
+            if let Some(p) = progress {
+                p.received.store(0, Ordering::Release);
+                p.phase.store(PHASE_DOWNLOADING, Ordering::Release);
+                p.notify();
+            }
+            let resp = match call_get_with_validated_redirects(
+                &agent,
+                target_url,
+                None,
+                5,
+                allow_loopback_http,
+            ) {
+                Ok(r) => r,
+                Err(ValidatedGetErr::DisallowedRedirect) => {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err("更新下载重定向至非白名单地址，已拦截".into());
+                }
+                Err(ValidatedGetErr::TooManyRedirects) => {
+                    last_err = "下载服务器重定向次数过多".into();
+                    continue;
+                }
+                Err(ValidatedGetErr::Status(code)) => {
+                    last_err = format!("下载服务器返回 HTTP {code}");
+                    continue;
+                }
+                Err(ValidatedGetErr::Transport(e)) => {
+                    last_err = format!("网络连接中断：{e}");
+                    continue;
+                }
+            };
+
+            if let Some(cl) = resp
+                .header("Content-Length")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+            {
+                if cl > MAX_UPDATE_ASSET_BYTES {
+                    return Err(format!(
+                        "更新包体积超过安全上限（{} MiB）",
+                        MAX_UPDATE_ASSET_BYTES / (1024 * 1024)
+                    ));
+                }
+                if let Some(p) = progress.filter(|_| cl > 0) {
+                    p.total.store(cl, Ordering::Release);
+                    p.notify();
+                }
+            }
+
+            let mut file =
+                File::create(&part_path).map_err(|e| format!("创建更新临时文件失败：{e}"))?;
+            let mut reader = resp.into_reader();
+            let mut buf = [0u8; DOWNLOAD_CHUNK_BYTES];
+            let mut hasher = StreamingSha256::new();
+            let mut received: u64 = 0;
+            let mut stream_err: Option<String> = None;
+
+            loop {
+                if progress.is_some_and(|p| p.cancel.load(Ordering::Acquire)) {
+                    stream_err = Some("已取消下载".into());
+                    break;
+                }
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        received = received.saturating_add(n as u64);
+                        if received > MAX_UPDATE_ASSET_BYTES {
+                            stream_err = Some("更新包数据超出安全上限".into());
+                            break;
+                        }
+                        if let Err(e) = file.write_all(&buf[..n]) {
+                            stream_err = Some(format!("写入更新文件失败：{e}"));
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                        if let Some(p) = progress {
+                            p.received.store(received, Ordering::Release);
+                            p.notify();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        stream_err = Some(format!("下载流中断：{e}"));
+                        break;
+                    }
+                }
+            }
+
+            let _ = file.sync_all();
+            drop(file);
+
+            if let Some(err) = stream_err {
+                let _ = std::fs::remove_file(&part_path);
+                if err == "已取消下载" {
+                    return Err(err);
+                }
+                last_err = err;
+                continue;
+            }
+            if received == 0 {
+                let _ = std::fs::remove_file(&part_path);
+                last_err = "服务器返回空安装包".into();
+                continue;
+            }
+            computed_hash = Some((hasher.finalize_hex(), received));
+            break 'urls;
+        }
+    }
+
+    let Some((actual_sha256, actual_bytes)) = computed_hash else {
         let _ = std::fs::remove_file(&part_path);
         return Err(last_err);
     };
@@ -881,6 +1278,13 @@ fn download_and_verify_update_to(
     if let Some(p) = progress {
         p.phase.store(PHASE_VERIFYING, Ordering::Release);
         p.notify();
+    }
+
+    if let Some(expected_size) = info.asset_size_bytes.filter(|&s| s > 0) {
+        if actual_bytes != expected_size {
+            let _ = std::fs::remove_file(&part_path);
+            return Err("安装包文件体积与官方清单不一致，已自动删除临时文件".into());
+        }
     }
 
     if actual_sha256 != expected_sha256 {
@@ -902,11 +1306,16 @@ fn download_and_verify_update_to(
         path: final_path,
         sha256: actual_sha256,
         install_kind: info.install_kind,
+        auto_staged,
     })
 }
 
 /// 启动已通过 SHA-256 校验的安装程序（安装版）或定位到已校验压缩包（便携版）。
 pub fn launch_verified_update(ready: &DownloadedUpdate) -> Result<String, String> {
+    launch_verified_update_mode(ready, false)
+}
+
+fn launch_verified_update_mode(ready: &DownloadedUpdate, silent: bool) -> Result<String, String> {
     if !ready.path.is_file() {
         return Err("已下载的更新文件不存在，请重新下载".into());
     }
@@ -919,12 +1328,30 @@ pub fn launch_verified_update(ready: &DownloadedUpdate) -> Result<String, String
     if actual_name != expected_name {
         return Err("更新文件名校验失败，已取消启动".into());
     }
+    if !verify_file_sha256(&ready.path, &ready.sha256)? {
+        let _ = std::fs::remove_file(&ready.path);
+        return Err("已暂存更新包 SHA-256 复验未通过，已自动删除并取消启动".into());
+    }
     match ready.install_kind {
         InstallKind::Installed => {
-            std::process::Command::new(&ready.path)
-                .spawn()
+            if let AuthenticodeStatus::Invalid(code) = verify_authenticode_signature(&ready.path) {
+                let _ = std::fs::remove_file(&ready.path);
+                return Err(format!(
+                    "安装包 Authenticode 签名异常（0x{:08X}），已自动删除并取消启动",
+                    code as u32
+                ));
+            }
+            let mut cmd = std::process::Command::new(&ready.path);
+            if silent {
+                cmd.arg("/S");
+            }
+            cmd.spawn()
                 .map_err(|e| format!("启动安装程序失败：{e}"))?;
-            Ok("已启动新版安装向导，覆盖升级将自动保留你的所有个人数据".into())
+            Ok(if silent {
+                "已触发静默升级，下次启动小兜即为新版本".into()
+            } else {
+                "已启动新版安装向导，覆盖升级将自动保留你的所有个人数据".into()
+            })
         }
         InstallKind::Portable => {
             crate::assist::open_file_or_reveal(&ready.path, true);
@@ -960,6 +1387,7 @@ struct ActiveDownloadJob {
     total: Arc<AtomicU64>,
     phase: Arc<AtomicU8>,
     cancel: Arc<AtomicBool>,
+    auto_staged: bool,
     rx: Receiver<Result<DownloadedUpdate, String>>,
 }
 
@@ -969,6 +1397,8 @@ pub struct AppUpdateManager {
     last_auto_check_at: Option<Instant>,
     check_rx: Option<(bool, Receiver<Result<CheckOutcome, String>>)>,
     download_job: Option<ActiveDownloadJob>,
+    auto_download_attempted_ver: Option<String>,
+    last_auto_install_enabled: bool,
     snapshot: UpdateUiSnapshot,
 }
 
@@ -981,6 +1411,8 @@ impl Default for AppUpdateManager {
             last_auto_check_at: None,
             check_rx: None,
             download_job: None,
+            auto_download_attempted_ver: None,
+            last_auto_install_enabled: false,
             snapshot: UpdateUiSnapshot {
                 phase: UpdateUiPhase::Idle,
                 install_kind,
@@ -1032,6 +1464,10 @@ impl AppUpdateManager {
     }
 
     pub fn start_download(&mut self, ctx: &egui::Context) {
+        self.start_download_inner(ctx, false);
+    }
+
+    fn start_download_inner(&mut self, ctx: &egui::Context, auto_staged: bool) {
         if self.download_job.is_some() {
             return;
         }
@@ -1061,8 +1497,13 @@ impl AppUpdateManager {
         let spawned = std::thread::Builder::new()
             .name("pawkit-update-download".into())
             .spawn(move || {
-                let res =
-                    download_and_verify_update_to(&worker_info, &dest_dir, false, Some(&progress));
+                let res = download_and_verify_update_to(
+                    &worker_info,
+                    &dest_dir,
+                    false,
+                    auto_staged,
+                    Some(&progress),
+                );
                 let _ = tx.send(res);
                 progress.notify();
             });
@@ -1081,16 +1522,19 @@ impl AppUpdateManager {
                     total,
                     phase,
                     cancel,
+                    auto_staged,
                     rx,
                 });
                 ctx.request_repaint();
             }
             Err(e) => {
-                self.snapshot.phase = UpdateUiPhase::Failed {
-                    message: format!("无法启动下载线程：{e}"),
-                    release_url: info.release_url.clone(),
-                    retry_info: Some(info),
-                };
+                if !auto_staged {
+                    self.snapshot.phase = UpdateUiPhase::Failed {
+                        message: format!("无法启动下载线程：{e}"),
+                        release_url: info.release_url.clone(),
+                        retry_info: Some(info),
+                    };
+                }
             }
         }
     }
@@ -1101,6 +1545,21 @@ impl AppUpdateManager {
         }
     }
 
+    pub fn discard_auto_staged(&mut self) {
+        if let Some(job) = &self.download_job {
+            if job.auto_staged {
+                job.cancel.store(true, Ordering::Release);
+            }
+        }
+        if let UpdateUiPhase::ReadyToInstall(ready) = &self.snapshot.phase {
+            if ready.auto_staged {
+                let _ = std::fs::remove_file(&ready.path);
+                self.snapshot.phase = UpdateUiPhase::Idle;
+                self.auto_download_attempted_ver = None;
+            }
+        }
+    }
+
     pub fn launch_ready_update(&mut self) -> Result<String, String> {
         let UpdateUiPhase::ReadyToInstall(ready) = &self.snapshot.phase else {
             return Err("当前没有已就绪的更新安装包".into());
@@ -1108,10 +1567,33 @@ impl AppUpdateManager {
         launch_verified_update(ready)
     }
 
-    /// 每帧非阻塞推进状态机：处理延迟自动检查、轮询后台检查/下载结果与实时进度。
-    pub fn tick(&mut self, ctx: &egui::Context, auto_check_enabled: bool) {
+    /// 托盘退出时若已有校验通过的安装版更新包，则拉起 NSIS 静默升级（`/S`）。
+    pub fn install_staged_on_exit(&mut self) -> Result<bool, String> {
+        let UpdateUiPhase::ReadyToInstall(ready) = &self.snapshot.phase else {
+            return Ok(false);
+        };
+        if ready.install_kind != InstallKind::Installed {
+            return Ok(false);
+        }
+        launch_verified_update_mode(ready, true)?;
+        Ok(true)
+    }
+
+    /// 每帧非阻塞推进状态机：处理延迟自动检查、可选后台静默下载与实时进度。
+    pub fn tick(
+        &mut self,
+        ctx: &egui::Context,
+        auto_check_enabled: bool,
+        auto_install_on_exit: bool,
+        ignored_version: &str,
+    ) {
+        if self.last_auto_install_enabled && !auto_install_on_exit {
+            self.discard_auto_staged();
+        }
+        self.last_auto_install_enabled = auto_install_on_exit;
+
         // 1. 后台自动检查（测试进程严格禁用，避免触网）
-        if auto_check_enabled
+        if (auto_check_enabled || auto_install_on_exit)
             && !is_test_binary()
             && self.check_rx.is_none()
             && self.download_job.is_none()
@@ -1143,7 +1625,7 @@ impl AppUpdateManager {
                             };
                         }
                         Ok(CheckOutcome::Available(info)) => {
-                            self.snapshot.phase = UpdateUiPhase::Available(info);
+                            self.snapshot.phase = UpdateUiPhase::Available(*info);
                         }
                         Err(err) => {
                             if manual {
@@ -1172,6 +1654,22 @@ impl AppUpdateManager {
             }
         }
 
+        // 2b. 若用户启用了「后台静默下载、退出时安装」，发现未忽略的安装版新版本后自动静默拉取校验
+        if auto_install_on_exit
+            && !is_test_binary()
+            && self.download_job.is_none()
+            && self.snapshot.has_unignored_update(ignored_version)
+        {
+            if let UpdateUiPhase::Available(info) = &self.snapshot.phase {
+                if info.install_kind == InstallKind::Installed
+                    && self.auto_download_attempted_ver.as_deref() != Some(info.version.as_str())
+                {
+                    self.auto_download_attempted_ver = Some(info.version.clone());
+                    self.start_download_inner(ctx, true);
+                }
+            }
+        }
+
         // 3. 轮询下载与 SHA-256 校验任务
         if let Some(job) = &self.download_job {
             match job.rx.try_recv() {
@@ -1185,21 +1683,30 @@ impl AppUpdateManager {
                             self.snapshot.phase = UpdateUiPhase::Available(finished.info);
                         }
                         Err(err) => {
-                            self.snapshot.phase = UpdateUiPhase::Failed {
-                                message: err,
-                                release_url: finished.info.release_url.clone(),
-                                retry_info: Some(finished.info),
-                            };
+                            if finished.auto_staged {
+                                // 静默下载失败不弹错误打扰，回落到 Available 供手动下载
+                                self.snapshot.phase = UpdateUiPhase::Available(finished.info);
+                            } else {
+                                self.snapshot.phase = UpdateUiPhase::Failed {
+                                    message: err,
+                                    release_url: finished.info.release_url.clone(),
+                                    retry_info: Some(finished.info),
+                                };
+                            }
                         }
                     }
                     ctx.request_repaint();
                 }
                 Err(TryRecvError::Disconnected) => {
                     let finished = self.download_job.take().expect("download job active");
-                    self.snapshot.phase = UpdateUiPhase::Failed {
-                        message: "下载线程异常中断".into(),
-                        release_url: finished.info.release_url.clone(),
-                        retry_info: Some(finished.info),
+                    self.snapshot.phase = if finished.auto_staged {
+                        UpdateUiPhase::Available(finished.info)
+                    } else {
+                        UpdateUiPhase::Failed {
+                            message: "下载线程异常中断".into(),
+                            release_url: finished.info.release_url.clone(),
+                            retry_info: Some(finished.info),
+                        }
                     };
                 }
                 Err(TryRecvError::Empty) => {
@@ -1316,6 +1823,14 @@ mod tests {
             "https://release-assets.githubusercontent.com/abc/setup.exe",
             false
         ));
+        assert!(is_allowed_update_url(
+            "https://gitee.com/toddhu/pawkit/raw/main/updates/latest.json",
+            false
+        ));
+        assert!(!is_allowed_update_url(
+            "http://gitee.com/toddhu/pawkit/raw/main/updates/latest.json",
+            false
+        ));
         assert!(!is_allowed_update_url(
             "http://github.com/ToddHu621/pawkit/releases/latest",
             false
@@ -1336,6 +1851,7 @@ mod tests {
             notes: String::new(),
             asset_name: "Pawkit-Setup-v0.2.2-x64.exe".into(),
             asset_url: format!("{REPO_DOWNLOAD_BASE_URL}/v0.2.2/Pawkit-Setup-v0.2.2-x64.exe"),
+            mirror_asset_url: None,
             sums_url: format!("{REPO_DOWNLOAD_BASE_URL}/v0.2.2/SHA256SUMS.txt"),
             asset_size_bytes: Some(1234),
             expected_sha256: None,
@@ -1448,7 +1964,7 @@ mod tests {
         let temp_dir =
             std::env::temp_dir().join(format!("pawkit-updater-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
-        let ready = download_and_verify_update_to(&info, &temp_dir, true, None)
+        let ready = download_and_verify_update_to(&info, &temp_dir, true, false, None)
             .expect("verified download succeeds");
         assert_eq!(ready.sha256, good_sha);
         assert_eq!(std::fs::read(&ready.path).unwrap(), payload);
@@ -1458,7 +1974,7 @@ mod tests {
         tampered.expected_sha256 = None;
         tampered.sums_url = format!("{base}/releases/download/v9.9.9/BAD_SHA256SUMS.txt");
         let bad_dir = temp_dir.join("tamper");
-        let err = download_and_verify_update_to(&tampered, &bad_dir, true, None)
+        let err = download_and_verify_update_to(&tampered, &bad_dir, true, false, None)
             .expect_err("tampered download must fail");
         assert!(err.contains("SHA-256"));
         let remaining: Vec<_> = std::fs::read_dir(&bad_dir)
@@ -1469,5 +1985,144 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_dir);
         drop(server);
+    }
+
+    #[test]
+    fn mirror_fallback_enforces_primary_sha256_and_manifest_fallback_works() {
+        let payload = b"mirror-verified-setup-binary-v9.9.8-ok!".to_vec();
+        let good_sha = crate::app::petpacks::sha256_hex(&payload);
+        let manifest = serde_json::json!({
+            "version": "9.9.8",
+            "notes": "- 镜像线路测试",
+            "assets": {
+                "Pawkit-Setup-v9.9.8-x64.exe": {
+                    "size": payload.len(),
+                    "sha256": good_sha
+                }
+            }
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let manifest_srv = manifest.clone();
+        let payload_srv = payload.clone();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_line = String::new();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let _ = reader.read_line(&mut req_line);
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                match path {
+                    "/mirror/latest.json" => {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            manifest_srv.len(),
+                            manifest_srv
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    "/mirror/download/v9.9.8/Pawkit-Setup-v9.9.8-x64.exe" => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&payload_srv);
+                    }
+                    _ => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+
+        // 1. GitHub 主源 503 时自动降级读取备用镜像 manifest
+        let mut endpoints = UpdateEndpoints::for_local_test(&base);
+        endpoints.mirror_manifest_url = Some(format!("{base}/mirror/latest.json"));
+        endpoints.mirror_download_base_url = Some(format!("{base}/mirror/download"));
+        let CheckOutcome::Available(mut info) = check_for_update_with(
+            SemVer {
+                major: 0,
+                minor: 2,
+                patch: 3,
+            },
+            InstallKind::Installed,
+            &endpoints,
+        )
+        .expect("mirror manifest check succeeds") else {
+            panic!("expected Available from mirror");
+        };
+        assert_eq!(info.version, "9.9.8");
+        assert_eq!(info.expected_sha256.as_deref(), Some(good_sha.as_str()));
+
+        // 2. 主源下载 503 时回退到 mirror_asset_url，仍严格校验主源锁定的 SHA-256
+        info.mirror_asset_url = Some(info.asset_url.clone());
+        info.asset_url = format!("{base}/primary/503/Pawkit-Setup-v9.9.8-x64.exe");
+        let temp_dir =
+            std::env::temp_dir().join(format!("pawkit-updater-mirror-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let ready = download_and_verify_update_to(&info, &temp_dir, true, true, None)
+            .expect("mirror asset fallback succeeds");
+        assert!(ready.auto_staged);
+        assert!(ready.path.is_file());
+
+        // 3. 关闭后台静默安装开关时自动清理暂存包
+        let mut mgr = AppUpdateManager {
+            snapshot: UpdateUiSnapshot {
+                phase: UpdateUiPhase::ReadyToInstall(ready.clone()),
+                install_kind: InstallKind::Installed,
+            },
+            last_auto_install_enabled: true,
+            ..Default::default()
+        };
+        mgr.discard_auto_staged();
+        assert_eq!(mgr.snapshot.phase, UpdateUiPhase::Idle);
+        assert!(!ready.path.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(server);
+    }
+
+    #[test]
+    fn validated_redirects_block_non_allowlisted_host_and_resolve_relative_paths() {
+        assert_eq!(
+            resolve_redirect_url("https://github.com/a/b", "/c/d.exe").as_deref(),
+            Some("https://github.com/c/d.exe")
+        );
+        assert_eq!(
+            resolve_redirect_url("https://github.com/a", "//objects.githubusercontent.com/x")
+                .as_deref(),
+            Some("https://objects.githubusercontent.com/x")
+        );
+        assert!(resolve_redirect_url("https://github.com/a", "relative/path").is_none());
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_line = String::new();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let _ = reader.read_line(&mut req_line);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/malicious.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let err = fetch_text_with_fallback(&format!("{base}/redirect-evil"), true, 4096)
+            .expect_err("redirect to evil host must be blocked");
+        assert!(
+            err.contains("非白名单"),
+            "unexpected redirect rejection error: {err}"
+        );
+        let _ = server.join();
     }
 }

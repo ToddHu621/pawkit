@@ -101,6 +101,14 @@ pub(crate) enum ImeMode {
     English,
 }
 
+/// 收起态胶囊原生常驻「中 / 英 + 大写/数字锁定」轻量只读状态灯快照。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InputLampState {
+    pub ime: Option<ImeMode>,
+    pub caps_lock: bool,
+    pub num_lock: bool,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PrivacyUsage {

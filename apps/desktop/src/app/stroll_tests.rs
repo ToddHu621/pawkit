@@ -212,3 +212,56 @@ fn desktop_prop_routes_inward_for_a_short_step_or_performs_in_place() {
     assert_eq!(pet.prop_station_x(Activity::Play), PLAY_STATION_X);
     assert_eq!(pet.prop_station_x(Activity::Drink), WATER_STATION_X);
 }
+
+#[test]
+fn autonomous_non_prop_activities_respect_desktop_stroll_limits() {
+    // Cat seated near the right edge of the screen with `stroll_limits.hi` tighter than
+    // legacy hardcoded resting spots (445 / 500 / 590 / 610).
+    let (lo, hi) = (-600.0, 380.0);
+    for activity in [
+        Activity::FrontSit,
+        Activity::Crouch,
+        Activity::GroundSleep,
+        Activity::Roll,
+    ] {
+        for seed in 0..16 {
+            let mut pet = seated_at(seed, 300.0);
+            pet.set_stroll_limits(Some((lo, hi)));
+            pet.request(activity);
+            assert!(
+                (lo..=hi).contains(&pet.target_x),
+                "{activity:?} targeted {} outside ({lo}..={hi})",
+                pet.target_x
+            );
+            for _ in 0..1200 {
+                pet.advance(1.0 / 60.0);
+                assert!(
+                    pet.x >= lo - 0.01 && pet.x <= hi + 0.01,
+                    "{activity:?} walked to {} outside ({lo}..={hi})",
+                    pet.x
+                );
+            }
+        }
+    }
+
+    // Shrinking limits mid-walk toward a non-prop resting pose clamps ahead targets or brakes immediately.
+    let mut pet = seated_at(1, 200.0);
+    pet.set_stroll_limits(Some((0.0, 700.0)));
+    pet.request(Activity::Roll);
+    assert_eq!(pet.target_x, 610.0);
+    for _ in 0..240 {
+        pet.advance(1.0 / 60.0);
+        if pet.phase == Phase::Walking && pet.x > 300.0 {
+            break;
+        }
+    }
+    assert_eq!(pet.phase, Phase::Walking);
+    let clamped_ahead = pet.x + 45.0;
+    pet.set_stroll_limits(Some((0.0, clamped_ahead)));
+    assert_eq!(pet.target_x, clamped_ahead);
+    let at_change = pet.x;
+    pet.set_stroll_limits(Some((0.0, at_change - 10.0)));
+    assert_eq!(pet.phase, Phase::Arriving);
+    assert_eq!(pet.x, at_change);
+    assert_eq!(pet.speed, 0.0);
+}

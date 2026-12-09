@@ -424,10 +424,8 @@ mod imp {
                         _marker: std::marker::PhantomData,
                     };
                     on_row(&row);
-                } else if step == SQLITE_DONE {
-                    return true;
                 } else {
-                    return false;
+                    return step == SQLITE_DONE;
                 }
             }
         }

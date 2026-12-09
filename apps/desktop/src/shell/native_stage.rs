@@ -6,7 +6,9 @@ mod fallback;
 mod geometry;
 mod hit_test;
 mod monitors;
+pub mod panel_keyboard;
 mod paw_layout;
+pub mod share_sheet;
 mod taskbar_dock;
 #[cfg(windows)]
 mod win_stage;
@@ -14,10 +16,12 @@ mod win_stage;
 use eframe::egui::Rect;
 #[cfg(not(windows))]
 pub use fallback::{
-    global_cursor_screen_px, is_escape_pressed, is_primary_mouse_down, is_secondary_mouse_down,
-    last_external_foreground_hwnd, set_desktop_gaze_watch, set_drawer_open_watch,
-    take_drawer_escape, take_foreground_changed, take_outside_drawer_dismiss, AimOverlayStage,
-    NativeStage, TopPawStage,
+    focus_process_window_by_title, global_cursor_screen_px, is_escape_pressed,
+    is_primary_mouse_down, is_secondary_mouse_down, last_external_foreground_hwnd,
+    notify_taskbar_created, set_desktop_gaze_watch, set_drawer_open_watch,
+    set_pin_across_virtual_desktops, set_top_paw_click_through, take_drawer_escape,
+    take_foreground_changed, take_outside_drawer_dismiss, AimOverlayStage, NativeStage,
+    TopPawStage,
 };
 pub use geometry::{
     clamp_stage_rect_to_work_area, classify_drag_edge_preview, desktop_stroll_limits,
@@ -46,11 +50,16 @@ pub use taskbar_dock::{
 };
 #[cfg(windows)]
 pub use win_stage::{
-    global_cursor_screen_px, is_escape_pressed, is_primary_mouse_down, is_secondary_mouse_down,
-    last_external_foreground_hwnd, set_desktop_gaze_watch, set_drawer_open_watch,
-    take_drawer_escape, take_foreground_changed, take_outside_drawer_dismiss, AimOverlayStage,
-    NativeStage, TopPawStage,
+    focus_process_window_by_title, global_cursor_screen_px, is_escape_pressed,
+    is_primary_mouse_down, is_secondary_mouse_down, last_external_foreground_hwnd,
+    notify_taskbar_created, set_desktop_gaze_watch, set_drawer_open_watch,
+    set_pin_across_virtual_desktops, set_top_paw_click_through, take_drawer_escape,
+    take_foreground_changed, take_outside_drawer_dismiss, AimOverlayStage, NativeStage,
+    TopPawStage,
 };
+
+/// 桌面主舞台同步后的 `(resolved_origin_px, viewport, work_area_px, size_changed)`。
+pub type DesktopViewportSync = ([f32; 2], StageViewport, (i32, i32, i32, i32), bool);
 
 /// 计算与显示器物理刷新率严格整数倍对齐的最佳动态帧率（支持最高 240Hz，彻底消除 60Hz 在 120Hz/144Hz/165Hz/240Hz 高刷屏上的 2-3 帧撕裂抖动）。
 #[inline]

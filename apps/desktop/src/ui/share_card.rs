@@ -399,6 +399,7 @@ fn fill_round_rect(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, r: i32, 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stroke_round_rect(
     img: &mut RgbaImage,
     x: i32,
@@ -513,11 +514,46 @@ fn blend_px(img: &mut RgbaImage, x: i32, y: i32, src: [u8; 4]) {
 /// 将生成的 RGBA 手账图以标准 32-bit `CF_DIB` 写入 Windows 剪贴板（标记为不进文本历史）。
 #[cfg(windows)]
 fn copy_rgba_to_windows_clipboard(img: &RgbaImage) -> bool {
+    use windows::Win32::System::DataExchange::OpenClipboard;
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            // 避免在 UI 线程阻塞 sleep：若剪贴板正被其他应用短暂占用，转交短生命周期后台线程重试写入。
+            let cloned = img.clone();
+            let _ = std::thread::Builder::new()
+                .name("pawkit-card-clip".into())
+                .spawn(move || {
+                    for _ in 0..5 {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        if copy_rgba_to_windows_clipboard_once(&cloned) {
+                            break;
+                        }
+                    }
+                });
+            return true;
+        }
+        write_rgba_to_opened_clipboard(img)
+    }
+}
+
+#[cfg(windows)]
+fn copy_rgba_to_windows_clipboard_once(img: &RgbaImage) -> bool {
+    use windows::Win32::System::DataExchange::OpenClipboard;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        write_rgba_to_opened_clipboard(img)
+    }
+}
+
+#[cfg(windows)]
+unsafe fn write_rgba_to_opened_clipboard(img: &RgbaImage) -> bool {
     use windows::core::w;
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
@@ -530,18 +566,7 @@ fn copy_rgba_to_windows_clipboard(img: &RgbaImage) -> bool {
     let pixels_size = w * h * 4;
     let total_size = header_size + pixels_size;
 
-    unsafe {
-        let mut opened = false;
-        for _ in 0..5 {
-            if OpenClipboard(None).is_ok() {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-        if !opened {
-            return false;
-        }
+    {
         let _ = EmptyClipboard();
         let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total_size) else {
             let _ = CloseClipboard();
@@ -620,12 +645,14 @@ mod tests {
     #[test]
     fn share_card_renders_crisp_high_dpi_canvas() {
         let settings = Settings::default();
-        let mut daily = DailyState::default();
-        daily.water_cups = 5;
-        daily.pet_strokes = 28;
-        daily.focus_minutes = 50;
-        daily.focus_sessions = 2;
-        daily.stretch_breaks = 3;
+        let daily = DailyState {
+            water_cups: 5,
+            pet_strokes: 28,
+            focus_minutes: 50,
+            focus_sessions: 2,
+            stretch_breaks: 3,
+            ..DailyState::default()
+        };
         let dummy = vec![0u8; 256 * 256 * 4];
         let img = render_companion_card_rgba(&settings, &daily, None, &dummy).unwrap();
         assert_eq!(img.dimensions(), (CARD_W, CARD_H));

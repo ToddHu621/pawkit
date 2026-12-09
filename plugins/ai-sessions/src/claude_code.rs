@@ -11,6 +11,7 @@ use crate::model::{
 };
 use pawkit_core::jsonl_tail::{tail_jsonl_incremental, TailCursor, TailOptions};
 use serde_json::Value;
+use crate::notice::{SessionNotice, SessionNoticeKind as Kind};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -42,6 +43,7 @@ struct ClaudeFileState {
 struct ClaudeSessionRecord {
     session: AgentSession,
     has_explicit_title: bool,
+    pending_requests: HashSet<String>,
 }
 
 impl ClaudeSessionRecord {
@@ -70,6 +72,7 @@ impl ClaudeSessionRecord {
                 is_stale_running: false,
             },
             has_explicit_title: false,
+            pending_requests: HashSet::new(),
         }
     }
 
@@ -111,8 +114,9 @@ impl ClaudeSessionRecord {
 #[derive(Debug)]
 enum ClaudeEventKind {
     Running,
-    Blocked(String),
-    Completed,
+    Blocked(SessionNotice),
+    Completed(Option<SessionNotice>),
+    Resolved(Vec<SessionNotice>),
     Activity,
 }
 
@@ -314,9 +318,11 @@ impl ClaudeCodeSessionEngine {
             let prev_updated = rec.session.updated_at_ts;
             let prev_reason = rec.session.blocked_reason.clone();
             let prev_stale = rec.session.is_stale_running;
+            let mut notice = None;
 
             match ev.kind {
                 ClaudeEventKind::Running => {
+                    rec.pending_requests.clear();
                     rec.session.phase = SessionPhase::Running;
                     rec.session.blocked_reason = None;
                     rec.session.is_stale_running = false;
@@ -324,20 +330,43 @@ impl ClaudeCodeSessionEngine {
                         rec.session.updated_at_ts = ev.ts;
                     }
                 }
-                ClaudeEventKind::Blocked(reason) => {
+                ClaudeEventKind::Blocked(data) => {
+                    if let Some(request) = &data.request_id {
+                        rec.pending_requests.insert(request.clone());
+                    }
                     rec.session.phase = SessionPhase::Blocked;
-                    rec.session.blocked_reason = Some(reason);
+                    rec.session.blocked_reason = Some(data.kind.label().into());
+                    notice = Some(data);
                     rec.session.is_stale_running = false;
                     if ev.ts > rec.session.updated_at_ts {
                         rec.session.updated_at_ts = ev.ts;
                     }
                 }
-                ClaudeEventKind::Completed => {
+                ClaudeEventKind::Completed(data) => {
+                    rec.pending_requests.clear();
+                    notice = data;
                     rec.session.phase = SessionPhase::Completed;
                     rec.session.blocked_reason = None;
                     rec.session.is_stale_running = false;
                     if ev.ts > rec.session.updated_at_ts {
                         rec.session.updated_at_ts = ev.ts;
+                    }
+                }
+                ClaudeEventKind::Resolved(requests) => {
+                    for request in requests {
+                        if let Some(id) = &request.request_id {
+                            rec.pending_requests.remove(id);
+                        }
+                        if !is_cold {
+                            out.transitions.push(SessionTransition::observe(
+                                &rec.session, prev_phase, ev.ts, Some(request),
+                            ));
+                        }
+                    }
+                    if rec.pending_requests.is_empty() && rec.session.phase == SessionPhase::Blocked {
+                        rec.session.phase = SessionPhase::Running;
+                        rec.session.blocked_reason = None;
+                        rec.session.updated_at_ts = rec.session.updated_at_ts.max(ev.ts);
                     }
                 }
                 ClaudeEventKind::Activity => {
@@ -374,16 +403,8 @@ impl ClaudeCodeSessionEngine {
                     && new_phase == SessionPhase::Completed;
                 let notify_blocked =
                     prev_phase != SessionPhase::Blocked && new_phase == SessionPhase::Blocked;
-                if notify_complete || notify_blocked {
-                    out.transitions.push(SessionTransition {
-                        key: rec.session.key.clone(),
-                        title: rec.session.title.clone(),
-                        project_name: rec.session.project_name.clone(),
-                        from: prev_phase,
-                        to: new_phase,
-                        reason: rec.session.blocked_reason.clone(),
-                        timestamp_ts: ev.ts,
-                    });
+                if notify_complete || notify_blocked || notice.as_ref().is_some_and(SessionNotice::has_identity) {
+                    out.transitions.push(SessionTransition::observe(&rec.session, prev_phase, ev.ts, notice));
                 }
             }
         }
@@ -483,6 +504,19 @@ fn parse_claude_line(line: &str, file_stem: &str, fallback_ts: i64) -> Option<Pa
                     kind: ClaudeEventKind::Activity,
                 });
             }
+            let resolved: Vec<_> = v.pointer("/message/content").and_then(Value::as_array)
+                .into_iter().flatten()
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
+                .filter_map(|item| item.get("tool_use_id").and_then(Value::as_str))
+                .filter(|id| validate_thread_id(id))
+                .map(|id| SessionNotice::new(Kind::Resolved, None, Some(id)))
+                .collect();
+            if !resolved.is_empty() {
+                return Some(ParsedClaudeLine {
+                    session_id, is_sidechain, cwd, title_hint: None, ts,
+                    kind: ClaudeEventKind::Resolved(resolved),
+                });
+            }
             let title_hint = slug_hint.or_else(|| extract_user_prompt_hint(&v));
             Some(ParsedClaudeLine {
                 session_id,
@@ -498,14 +532,15 @@ fn parse_claude_line(line: &str, file_stem: &str, fallback_ts: i64) -> Option<Pa
             let stop_reason = msg.get("stop_reason").and_then(|x| x.as_str()).unwrap_or("");
             let content = msg.get("content");
 
-            if let Some(reason) = detect_interactive_tool_block(content) {
+            let prompt_id = v.get("promptId").or_else(|| v.get("prompt_id")).and_then(Value::as_str);
+            if let Some(notice) = detect_interactive_tool_block(content, prompt_id) {
                 return Some(ParsedClaudeLine {
                     session_id,
                     is_sidechain,
                     cwd,
                     title_hint: slug_hint,
                     ts,
-                    kind: ClaudeEventKind::Blocked(reason),
+                    kind: ClaudeEventKind::Blocked(notice),
                 });
             }
 
@@ -528,7 +563,19 @@ fn parse_claude_line(line: &str, file_stem: &str, fallback_ts: i64) -> Option<Pa
                 });
 
             let kind = if stop_reason == "end_turn" && !has_tool_use {
-                ClaudeEventKind::Completed
+                let id = prompt_id.or_else(|| msg.get("id").and_then(Value::as_str));
+                let raw_text = content
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|item| item.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ClaudeEventKind::Completed(Some(
+                    SessionNotice::new(Kind::Completed, id, None)
+                        .with_completed_reply(Some(&raw_text)),
+                ))
             } else {
                 ClaudeEventKind::Activity
             };
@@ -554,7 +601,7 @@ fn parse_claude_line(line: &str, file_stem: &str, fallback_ts: i64) -> Option<Pa
                     cwd,
                     title_hint: slug_hint,
                     ts,
-                    kind: ClaudeEventKind::Completed,
+                    kind: ClaudeEventKind::Completed(None),
                 })
             } else {
                 None
@@ -589,25 +636,19 @@ fn contains_task_notification_tag(v: &Value) -> bool {
         .is_some_and(check_str)
 }
 
-fn detect_interactive_tool_block(content: Option<&Value>) -> Option<String> {
+fn detect_interactive_tool_block(content: Option<&Value>, turn: Option<&str>) -> Option<SessionNotice> {
     let arr = content?.as_array()?;
     for item in arr {
         if item.get("type").and_then(|t| t.as_str()) != Some("tool_use") {
             continue;
         }
         let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let id = item.get("id").and_then(Value::as_str);
         if name.eq_ignore_ascii_case("AskUserQuestion") {
-            let q = item
-                .pointer("/input/questions/0/question")
-                .and_then(|x| x.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| truncate_title(s, 72))
-                .unwrap_or_else(|| "等待你回答问题".to_string());
-            return Some(q);
+            return Some(SessionNotice::question(turn, id, item.get("input").unwrap_or(item)));
         }
         if name.eq_ignore_ascii_case("ExitPlanMode") {
-            return Some("等待审批执行计划".to_string());
+            return Some(SessionNotice::new(Kind::Approval, turn, id));
         }
     }
     None
@@ -650,7 +691,7 @@ fn truncate_title(raw: &str, max_chars: usize) -> String {
 fn collect_recent_claude_files(root: &Path, cutoff_ts: i64, limit: usize) -> Vec<(PathBuf, i64)> {
     let mut all: Vec<(PathBuf, i64, u32)> = Vec::new();
     walk_claude_dir(root, cutoff_ts, MAX_DIR_SCAN_FILES, 0, &mut all);
-    all.sort_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+    all.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
     all.truncate(limit);
     all.into_iter().map(|(p, ts, _)| (p, ts)).collect()
 }
@@ -779,7 +820,7 @@ mod tests {
         assert_eq!(blocked_out.transitions.len(), 1);
         assert_eq!(blocked_out.transitions[0].to, SessionPhase::Blocked);
         assert_eq!(
-            blocked_out.transitions[0].reason.as_deref(),
+            blocked_out.transitions[0].notice.as_ref().unwrap().text.as_deref(),
             Some("选择浅色还是深色？")
         );
 

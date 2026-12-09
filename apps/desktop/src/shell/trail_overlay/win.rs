@@ -45,6 +45,14 @@ impl SceneDisplay {
     }
 }
 
+pub(super) struct SyncFrame {
+    pub(super) style: TrailStyle,
+    pub(super) dark: bool,
+    pub(super) reduced: bool,
+    pub(super) locked: bool,
+    pub(super) now: f64,
+}
+
 impl NativeTrails {
     pub(super) fn set_waker(&mut self, ctx: &eframe::egui::Context) {
         if self.ctx.is_none() {
@@ -55,12 +63,15 @@ impl NativeTrails {
         &mut self,
         hosts: &mut HashMap<TrailHost, HostScene>,
         last: &mut Option<TrailHost>,
-        style: TrailStyle,
-        dark: bool,
-        reduced: bool,
-        locked: bool,
-        now: f64,
+        frame: SyncFrame,
     ) -> bool {
+        let SyncFrame {
+            style,
+            dark,
+            reduced,
+            locked,
+            now,
+        } = frame;
         if hosts.is_empty() {
             self.hooks = None;
             self.checked = None;

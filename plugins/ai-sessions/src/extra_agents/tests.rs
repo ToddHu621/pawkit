@@ -257,7 +257,7 @@ fn cline_ide_workbuddy_cursor_gemini_and_windsurf_pb_quiescence_work() {
         let mut f = OpenOptions::new().append(true).open(&cur_file).unwrap();
         writeln!(
             f,
-            "{{\"role\":\"assistant\",\"timestamp\":{},\"content\":\"配色方案已输出\"}}",
+            "{{\"role\":\"assistant\",\"timestamp\":{},\"stop_reason\":\"end_turn\",\"content\":\"配色方案已输出\"}}",
             now + 2
         )
         .unwrap();
@@ -286,11 +286,9 @@ fn cline_ide_workbuddy_cursor_gemini_and_windsurf_pb_quiescence_work() {
         .iter()
         .any(|s| s.key.provider == AgentProvider::Windsurf && s.phase == SessionPhase::Running));
 
-    // 12 秒静默后 Windsurf `.pb` 跃迁为 Completed
+    // Binary log inactivity alone never proves a completed turn.
     let live2 = engine.scan(&roots, now + 15, false);
-    assert_eq!(live2.transitions.len(), 1);
-    assert_eq!(live2.transitions[0].key.provider, AgentProvider::Windsurf);
-    assert_eq!(live2.transitions[0].to, SessionPhase::Completed);
+    assert!(live2.transitions.is_empty());
     assert!(!engine.has_pending_quiescence());
 }
 

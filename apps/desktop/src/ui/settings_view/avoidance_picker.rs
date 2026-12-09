@@ -86,6 +86,31 @@ impl AvoidancePicker {
             &mut settings.paw_top_avoid_browsers,
             pal,
         );
+        changed |= setting_switch_row(
+            ui,
+            "paw-avoid-full-hide",
+            "避让时完全隐藏（关闭则缩成细指示条）",
+            "默认缩为极细 4pt 指示条（播歌时化作极简进度线）；开启后完全隐藏，鼠标贴顶即唤回",
+            &mut settings.paw_avoid_full_hide,
+            pal,
+        );
+        card_divider(ui, pal);
+        changed |= setting_switch_row(
+            ui,
+            "paw-click-through-mode",
+            "游戏 / 绘图防误触穿透模式",
+            "收起态完全不响应鼠标悬停与点击（穿透到底层窗口），仅保留视觉展示，可通过快捷键或托盘展开",
+            &mut settings.paw_click_through_mode,
+            pal,
+        );
+        changed |= setting_switch_row(
+            ui,
+            "paw-hotkey-enabled",
+            "全局快捷键唤起百宝袋（Ctrl+Alt+P）",
+            "按快捷键展开后支持 ←/→ 切页与 Esc 关闭，关闭时自动将键盘焦点归还原窗口",
+            &mut settings.paw_hotkey_enabled,
+            pal,
+        );
         card_divider(ui, pal);
         setting_control_row(ui, "指定应用", "打开这些应用时也可自动收起百宝袋", pal, |ui| {
             if themed_chip_button(ui, "添加应用", false, pal).clicked() {

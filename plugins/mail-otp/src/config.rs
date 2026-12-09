@@ -33,8 +33,9 @@ pub fn plugin_meta() -> pawkit_core::PluginMeta {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MailProvider {
+    #[default]
     Qq,
     Mail163,
     Mail126,
@@ -46,12 +47,6 @@ pub enum MailProvider {
     ICloud,
     Gmail,
     Custom,
-}
-
-impl Default for MailProvider {
-    fn default() -> Self {
-        Self::Qq
-    }
 }
 
 impl MailProvider {

@@ -12,9 +12,11 @@ mod claude_cache;
 mod http;
 mod local_jsonl;
 mod model;
+pub mod pricing;
 mod providers;
 mod secrets;
 mod service;
+pub mod wsl;
 
 #[cfg(test)]
 mod tests;
@@ -23,8 +25,8 @@ pub use alerts::{QuotaAlert, QuotaAlertHistory};
 pub use model::{
     format_compact_tokens, format_money, format_reset_countdown, generate_unique_id, plugin_meta,
     AiAccent, AiAccount, AiAccountSnapshot, AiAccountStatus, AiDisplayMode, AiLocalTokenSummary,
-    AiProvider, AiProviderGroup, AiQuotaConfig, AiQuotaStateSnapshot, AiQuotaWindow, AiRegion,
-    AiWalletSummary, RelayFlavor,
+    AiModelTokenUsage, AiProvider, AiProviderGroup, AiQuotaConfig, AiQuotaStateSnapshot,
+    AiQuotaWindow, AiRegion, AiWalletSummary, RelayFlavor,
 };
 pub use providers::{discover_local_accounts, normalize_relay_site_url};
 pub use secrets::{

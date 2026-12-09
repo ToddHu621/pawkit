@@ -371,7 +371,7 @@ fn office_left_letter_rows_share_keystrokes_between_both_paws() {
     for scene_scale in [1.0, 0.85] {
         for x in [50.0, 157.0, 264.0] {
             let layout = DeskLayout::fit(bounds(314.0, 300.0), x, 260.0, scene_scale).unwrap();
-            for [screen_left, screen_right] in [[b'E', b'W'], [b'D', b'S'], [b'C', b'X']] {
+            for [screen_left, screen_right] in [*b"EW", *b"DS", *b"CX"] {
                 let mut desk = OfficeDesk::default();
                 desk.set_input(OfficeFrame {
                     keys: [screen_left, screen_right].map(|code| ActiveKey {
@@ -543,10 +543,12 @@ fn office_mouse_paw_waits_for_a_new_mouse_event_after_typing() {
 fn office_mouse_and_far_key_do_not_overextend_the_paws() {
     let layout = DeskLayout::fit(bounds(314.0, 300.0), 180.0, 260.0, 1.0).unwrap();
     let now = Instant::now();
-    let mut desk = OfficeDesk::default();
-    desk.input = OfficeFrame {
-        keys: vec![ActiveKey { code: 0x70, pressed_at: now, held: true }], // F1 is at the opposite end.
-        mouse_buttons: [true, false, false], pointer_active: true, ..Default::default()
+    let mut desk = OfficeDesk {
+        input: OfficeFrame {
+            keys: vec![ActiveKey { code: 0x70, pressed_at: now, held: true }], // F1 is at the opposite end.
+            mouse_buttons: [true, false, false], pointer_active: true, ..Default::default()
+        },
+        ..Default::default()
     };
     desk.advance(layout, 0.01, true);
     assert_eq!(desk.paws[MOUSE_PAW].strike, Some(Strike::ClickMouse(0)));
@@ -597,7 +599,7 @@ fn a_busy_paw_finishes_one_stroke_then_uses_only_the_latest_held_key() {
     let layout = DeskLayout::fit(bounds(500.0, 400.0), 250.0, 300.0, 1.0).unwrap();
     let mut desk = OfficeDesk::default();
     let side = office_key(b'J').unwrap().typing_paw();
-    for (offset, code) in [b'J', b'I', b'K'].into_iter().enumerate() {
+    for (offset, &code) in b"JIK".iter().enumerate() {
         desk.input.keys.push(ActiveKey {
             code, pressed_at: now + std::time::Duration::from_millis(10 * offset as u64), held: true,
         });
@@ -716,7 +718,7 @@ fn office_typing_head_eases_in_and_bridges_short_pauses() {
     assert_eq!(desk.head_dip, 1.0);
     assert!(!desk.advance(layout, dt, false), "a settled held key needs no continuous repaint");
 
-    for (i, code) in [b'J', b'R', b'K'].into_iter().enumerate() {
+    for (i, &code) in b"JRK".iter().enumerate() {
         desk.input.keys.clear();
         for _ in 0..10 { assert!(desk.advance(layout, dt, false)); }
         assert_eq!(desk.head_dip, 1.0, "brief gaps must not raise the head");

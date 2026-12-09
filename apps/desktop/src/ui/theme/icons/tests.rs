@@ -105,9 +105,20 @@ fn paw_cushion_presets_paint_same_hue_soft_edge_without_dark_outer_stroke() {
                 egui::Shape::Mesh(m) => {
                     mesh_count += 1;
                     assert!(
-                        m.vertices.len() >= 1 + 48 * 6,
-                        "{preset:?} 球面网格细分度不足: {}",
+                        m.vertices.len() > 64 * 7,
+                        "{preset:?} 球面网格细分度与羽化裙边不足: {}",
                         m.vertices.len()
+                    );
+                    let outer_ring = &m.vertices[m.vertices.len() - 64..];
+                    assert!(
+                        outer_ring.iter().all(|v| v.color == Color32::TRANSPARENT),
+                        "{preset:?} 球面网格最外环必须为全透明 AA 羽化裙边（杜绝 12/6 点毛刺）"
+                    );
+                    assert!(
+                        outer_ring
+                            .iter()
+                            .all(|v| (v.pos - center).length() > sphere_r + 0.1),
+                        "{preset:?} 球面羽化裙边半径应位于 sphere_r 外侧"
                     );
                     assert!(
                         m.vertices

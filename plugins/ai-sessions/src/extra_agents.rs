@@ -588,7 +588,7 @@ impl ExtraAgentsEngine {
             out.state_changed = true;
         }
 
-        if is_cold || args.phase == SessionPhase::Aborted {
+        if is_cold {
             return;
         }
         let fresh_uncertain_complete = prev_phase == SessionPhase::Uncertain
@@ -597,16 +597,13 @@ impl ExtraAgentsEngine {
             (completed_from_work || fresh_uncertain_complete) && args.phase == SessionPhase::Completed;
         let notify_blocked =
             prev_phase != SessionPhase::Blocked && args.phase == SessionPhase::Blocked;
-        if notify_complete || notify_blocked {
-            out.transitions.push(SessionTransition {
-                key: sess.key.clone(),
-                title: sess.title.clone(),
-                project_name: sess.project_name.clone(),
-                from: prev_phase,
-                to: args.phase,
-                reason: sess.blocked_reason.clone(),
-                timestamp_ts: effective_updated_ts,
-            });
+        let explicit_notice = args.notice.as_ref().is_some_and(|n| {
+            n.has_identity()
+                || n.kind == crate::notice::SessionNoticeKind::Resolved
+                || (phase_changed && args.phase == SessionPhase::Aborted)
+        });
+        if notify_complete || notify_blocked || explicit_notice {
+            out.transitions.push(SessionTransition::observe(sess, prev_phase, effective_updated_ts, args.notice));
         }
     }
 
@@ -649,6 +646,7 @@ struct UpsertArgs {
     cwd: Option<String>,
     phase: SessionPhase,
     blocked_reason: Option<String>,
+    notice: Option<crate::notice::SessionNotice>,
     started_ts: i64,
     updated_ts: i64,
 }

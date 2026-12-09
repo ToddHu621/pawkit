@@ -32,6 +32,61 @@ impl CompanionApp {
                     self.save_settings_with_feedback();
                 }
             }
+            StageCommand::SetMusicPinnedSource(src) => {
+                let next = src.filter(|s| !s.trim().is_empty());
+                self.settings.music_pinned_app = next.clone();
+                self.media_svc.set_source_policy(
+                    self.settings.music_pinned_app.clone(),
+                    self.settings.music_ignored_apps.clone(),
+                );
+                self.save_settings_with_feedback();
+                if let Some(s) = next {
+                    self.say_bubble("已切换并锁定播放器", &s, None, None, 2.4);
+                } else {
+                    self.say_bubble("已恢复自动跟随播放器", "", None, None, 2.2);
+                }
+            }
+            StageCommand::ToggleMusicIgnoredSource(src) => {
+                let trimmed = src.trim().to_string();
+                if !trimmed.is_empty() {
+                    let removed = if let Some(pos) = self
+                        .settings
+                        .music_ignored_apps
+                        .iter()
+                        .position(|s| s.eq_ignore_ascii_case(&trimmed))
+                    {
+                        self.settings.music_ignored_apps.remove(pos);
+                        true
+                    } else {
+                        self.settings.music_ignored_apps.push(trimmed.clone());
+                        if self
+                            .settings
+                            .music_pinned_app
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case(&trimmed))
+                        {
+                            self.settings.music_pinned_app = None;
+                        }
+                        false
+                    };
+                    self.media_svc.set_source_policy(
+                        self.settings.music_pinned_app.clone(),
+                        self.settings.music_ignored_apps.clone(),
+                    );
+                    self.save_settings_with_feedback();
+                    self.say_bubble(
+                        if removed {
+                            "已恢复显示该媒体来源"
+                        } else {
+                            "已忽略该媒体来源（可在设置恢复）"
+                        },
+                        &trimmed,
+                        None,
+                        None,
+                        2.6,
+                    );
+                }
+            }
             StageCommand::OpenMessenger(target_opt) => {
                 if self.flash_svc.dismiss_preview(target_opt) {
                     self.messenger_preview_banner = None;
@@ -130,6 +185,13 @@ impl CompanionApp {
                 self.egui_ctx.request_repaint();
             }
             StageCommand::MediaControl(cmd) => {
+                if matches!(
+                    cmd,
+                    pawkit_core::media::MediaTransport::Next
+                        | pawkit_core::media::MediaTransport::Prev
+                ) {
+                    self.lyrics_svc.clear_for_track_skip();
+                }
                 self.media_svc.control(cmd);
             }
             StageCommand::RefreshWeather => {
@@ -184,22 +246,24 @@ impl CompanionApp {
                 end_unix,
                 all_day,
                 location,
-                reminder_mins,
+                reminder_choice,
             } => {
-                if !self.settings.calendar_enabled {
+                if !self.settings.calendar_enabled
+                    || self.settings.disabled_plugins.contains("calendar")
+                {
                     self.settings.calendar_enabled = true;
                     plugins::sync_builtin_disabled_entry(&mut self.settings, "calendar", true);
                     self.sync_lyrics_and_calendar_configs_if_changed();
                     self.save_settings_with_feedback();
                 }
-                match self.calendar_svc.upsert_local_event(
+                match self.calendar_svc.upsert_local_event_with_choice(
                     uid,
                     title,
                     start_unix,
                     end_unix,
                     all_day,
                     location,
-                    reminder_mins,
+                    reminder_choice,
                 ) {
                     Ok(_) => {
                         self.egui_ctx.request_repaint();
@@ -240,23 +304,156 @@ impl CompanionApp {
                     Ok(_) => {
                         let snap = self.notice_server.snapshot(self.settings.notice_api_port);
                         crate::shell::notice_server::set_ui_snapshot(&self.egui_ctx, snap);
-                        self.say_bubble("已重置 Notice API 令牌", "请更新外部脚本中的 token", None, None, 4.0);
+                        self.say_bubble("已重置 Notice API 令牌", "请更新外部程序中的主令牌", None, None, 4.0);
                     }
                     Err(err) => {
                         self.say_bubble("重置令牌失败", err, None, None, 4.5);
                     }
                 }
             }
+            StageCommand::RegenerateScriptNotifyToken => {
+                match self.notice_server.regenerate_script_notify_token() {
+                    Ok(_) => {
+                        let snap = self.notice_server.snapshot(self.settings.notice_api_port);
+                        crate::shell::notice_server::set_ui_snapshot(&self.egui_ctx, snap);
+                        self.say_bubble("已重置脚本通知令牌", "请更新构建或自动化脚本中的 token", None, None, 4.0);
+                    }
+                    Err(err) => {
+                        self.say_bubble("重置脚本令牌失败", err, None, None, 4.5);
+                    }
+                }
+            }
+            StageCommand::RegenerateMcpToken => {
+                match self.notice_server.regenerate_mcp_token() {
+                    Ok(_) => {
+                        let snap = self.notice_server.snapshot(self.settings.notice_api_port);
+                        crate::shell::notice_server::set_ui_snapshot(&self.egui_ctx, snap);
+                        self.say_bubble("已重置 MCP 令牌", "请更新 Codex 等客户端中的环境变量或配置", None, None, 4.0);
+                    }
+                    Err(err) => {
+                        self.say_bubble("重置 MCP 令牌失败", err, None, None, 4.5);
+                    }
+                }
+            }
+            StageCommand::CreateNamedApiToken {
+                name,
+                allow_notify,
+                allow_calendar_create,
+                allow_todo_add,
+                allow_todo_manage,
+            } => {
+                match self.notice_server.create_named_token(
+                    &name,
+                    allow_notify,
+                    allow_calendar_create,
+                    allow_todo_add,
+                    allow_todo_manage,
+                ) {
+                    Ok(rec) => {
+                        let snap = self.notice_server.snapshot(self.settings.notice_api_port);
+                        crate::shell::notice_server::set_ui_snapshot(&self.egui_ctx, snap);
+                        self.say_bubble(
+                            "已创建命名分权令牌",
+                            format!("令牌「{}」已保存并受本机账户权限保护", rec.name),
+                            None,
+                            None,
+                            4.0,
+                        );
+                    }
+                    Err(err) => {
+                        self.say_bubble("创建命名令牌失败", err, None, None, 4.5);
+                    }
+                }
+            }
+            StageCommand::SetNamedApiTokenPaused { name, paused } => {
+                match self.notice_server.set_named_token_paused(&name, paused) {
+                    Ok(()) => {
+                        let snap = self.notice_server.snapshot(self.settings.notice_api_port);
+                        crate::shell::notice_server::set_ui_snapshot(&self.egui_ctx, snap);
+                        let title = if paused { "已暂停命名令牌" } else { "已恢复命名令牌" };
+                        self.say_bubble(title, format!("令牌「{name}」已实时生效"), None, None, 3.0);
+                    }
+                    Err(err) => {
+                        self.say_bubble("更新令牌状态失败", err, None, None, 4.0);
+                    }
+                }
+            }
+            StageCommand::UpdateNamedApiTokenCaps {
+                name,
+                allow_notify,
+                allow_calendar_create,
+                allow_todo_add,
+                allow_todo_manage,
+            } => {
+                match self.notice_server.update_named_token_caps(
+                    &name,
+                    allow_notify,
+                    allow_calendar_create,
+                    allow_todo_add,
+                    allow_todo_manage,
+                ) {
+                    Ok(()) => {
+                        let snap = self.notice_server.snapshot(self.settings.notice_api_port);
+                        crate::shell::notice_server::set_ui_snapshot(&self.egui_ctx, snap);
+                    }
+                    Err(err) => {
+                        self.say_bubble("更新令牌权限失败", err, None, None, 4.0);
+                    }
+                }
+            }
+            StageCommand::RegenerateNamedApiToken(name) => {
+                match self.notice_server.regenerate_named_token(&name) {
+                    Ok(_) => {
+                        let snap = self.notice_server.snapshot(self.settings.notice_api_port);
+                        crate::shell::notice_server::set_ui_snapshot(&self.egui_ctx, snap);
+                        self.say_bubble("已重置命名令牌", format!("令牌「{name}」已生成新密钥"), None, None, 3.5);
+                    }
+                    Err(err) => {
+                        self.say_bubble("重置命名令牌失败", err, None, None, 4.0);
+                    }
+                }
+            }
+            StageCommand::RevokeNamedApiToken(name) => {
+                match self.notice_server.revoke_named_token(&name) {
+                    Ok(()) => {
+                        let snap = self.notice_server.snapshot(self.settings.notice_api_port);
+                        crate::shell::notice_server::set_ui_snapshot(&self.egui_ctx, snap);
+                        self.say_bubble("已撤销命名令牌", format!("令牌「{name}」已彻底移除，不影响其他令牌"), None, None, 3.5);
+                    }
+                    Err(err) => {
+                        self.say_bubble("撤销命名令牌失败", err, None, None, 4.0);
+                    }
+                }
+            }
+            StageCommand::TestMcpConnection => {
+                let snap = self.notice_server.snapshot(self.settings.notice_api_port);
+                if !self.settings.mcp_enabled {
+                    self.say_bubble("MCP 尚未开启", "请先打开「启用 MCP 让 AI 控制小兜」开关", None, None, 3.5);
+                } else if !snap.running {
+                    let msg = snap.error.unwrap_or_else(|| "本地回环服务未监听".into());
+                    self.say_bubble("MCP 连通测试失败", msg, None, None, 4.0);
+                } else {
+                    let today = now.format("%Y-%m-%d").to_string();
+                    let wd = crate::assist::calendar::zh_weekday(chrono::Datelike::weekday(&now));
+                    self.say_bubble(
+                        "MCP 服务就绪（只读检测）",
+                        format!("监听 http://{}/mcp · 本机日期 {}（{}）", snap.bind_addr, today, wd),
+                        None,
+                        None,
+                        4.5,
+                    );
+                }
+            }
             StageCommand::ExportConfigBackup => {
                 if self.config_export_rx.is_none() {
                     let ctx_wake = self.egui_ctx.clone();
-                    let default_name = format!("pawkit-config-{}.json", now.format("%Y-%m-%d"));
+                    let default_name = format!("pawkit-backup-{}.zip", now.format("%Y-%m-%d"));
                     self.config_export_rx = crate::assist::spawn_save_single_file(
-                        "导出小兜配置",
+                        "导出小兜配置备份（含自定义主题）",
                         default_name,
-                        "json",
-                        "小兜配置文件 (*.json)",
-                        "*.json",
+                        "zip",
+                        "小兜配置备份包 (*.zip)",
+                        "*.zip",
                         move || ctx_wake.request_repaint(),
                     );
                 }
@@ -265,9 +462,24 @@ impl CompanionApp {
                 if self.config_import_rx.is_none() {
                     let ctx_wake = self.egui_ctx.clone();
                     self.config_import_rx = crate::assist::spawn_pick_single_file(
-                        "导入小兜配置",
-                        "小兜配置文件 (*.json)",
-                        "*.json",
+                        "导入小兜配置备份",
+                        "小兜配置备份 (*.zip;*.json)",
+                        "*.zip;*.json",
+                        move || ctx_wake.request_repaint(),
+                    );
+                }
+            }
+            StageCommand::ExportDiagnosticsZip => {
+                if self.diagnostics_export_rx.is_none() {
+                    let ctx_wake = self.egui_ctx.clone();
+                    let default_name =
+                        format!("pawkit-diagnostics-{}.zip", now.format("%Y-%m-%d"));
+                    self.diagnostics_export_rx = crate::assist::spawn_save_single_file(
+                        "导出小兜诊断包",
+                        default_name,
+                        "zip",
+                        "诊断压缩包 (*.zip)",
+                        "*.zip",
                         move || ctx_wake.request_repaint(),
                     );
                 }
@@ -305,6 +517,229 @@ impl CompanionApp {
                 action_id,
                 payload,
             } => {
+                if plugin_id == "pawkit-external" {
+                    let now_unix = now.timestamp();
+                    match (action_id.as_str(), payload.as_deref()) {
+                        ("undo_todo", Some(todo_id)) => {
+                            match self.daily.undo_external_todo_by_id(todo_id, now_unix) {
+                                Ok(crate::config::UndoExternalTodoOutcome::Removed {
+                                    text, ..
+                                }) => {
+                                    let add_key = format!("ext-todo-add:{todo_id}");
+                                    self.notify_queue.clear_key(&add_key);
+                                    self.renderer.paw_panel.forget_retained_notice(&add_key);
+                                    self.sync_bubble_from_queue();
+                                    self.say_bubble(
+                                        "已撤销外部待办",
+                                        format!("已移除「{text}」"),
+                                        None,
+                                        None,
+                                        3.5,
+                                    );
+                                    self.egui_ctx.request_repaint();
+                                }
+                                Ok(crate::config::UndoExternalTodoOutcome::UserModified {
+                                    text,
+                                }) => {
+                                    let mut confirm_item = crate::care::notify_queue::NotifyItem::simple(
+                                        format!("ext-todo-force-undo:{todo_id}"),
+                                        crate::care::notify_queue::NotifyCategory::Todo,
+                                        crate::care::notify_queue::NotifyPriority::Normal,
+                                        "待办已手动修改 · 请确认是否强制撤销",
+                                        format!("「{text}」已被手动编辑，仍要删除请点击确认"),
+                                        12.0,
+                                    );
+                                    confirm_item.can_snooze = false;
+                                    confirm_item.action_label = Some("确认强制撤销".into());
+                                    confirm_item.action =
+                                        crate::care::notify_queue::NotifyAction::PluginAction {
+                                            plugin_id: "pawkit-external".into(),
+                                            action_id: "force_undo_todo".into(),
+                                            payload: Some(todo_id.to_owned()),
+                                        };
+                                    self.push_notify_item(confirm_item);
+                                }
+                                Ok(crate::config::UndoExternalTodoOutcome::NotFound) => {
+                                    self.say_bubble("该条待办已不存在", "", None, None, 2.5);
+                                }
+                                Err(err) => {
+                                    self.say_bubble("撤销待办失败", err, None, None, 4.0);
+                                }
+                            }
+                        }
+                        ("force_undo_todo", Some(todo_id)) => {
+                            match self.daily.force_undo_external_todo_by_id(todo_id, now_unix) {
+                                Ok(crate::config::UndoExternalTodoOutcome::Removed {
+                                    text, ..
+                                }) => {
+                                    for key in [
+                                        format!("ext-todo-add:{todo_id}"),
+                                        format!("ext-todo-force-undo:{todo_id}"),
+                                    ] {
+                                        self.notify_queue.clear_key(&key);
+                                        self.renderer.paw_panel.forget_retained_notice(&key);
+                                    }
+                                    self.sync_bubble_from_queue();
+                                    self.say_bubble(
+                                        "已强制撤销外部待办",
+                                        format!("已移除「{text}」"),
+                                        None,
+                                        None,
+                                        3.5,
+                                    );
+                                    self.egui_ctx.request_repaint();
+                                }
+                                Ok(_) => {
+                                    self.say_bubble("该条待办已不存在", "", None, None, 2.5);
+                                }
+                                Err(err) => {
+                                    self.say_bubble("强制撤销失败", err, None, None, 4.0);
+                                }
+                            }
+                        }
+                        ("undo_todo_batch", Some(spec)) => {
+                            if let Some((token_id, batch_id)) = spec.split_once('|') {
+                                match self
+                                    .daily
+                                    .undo_external_todo_batch_checked(batch_id, token_id, now_unix)
+                                {
+                                    Ok(out) => {
+                                        let batch_key = format!("ext-todo-batch:{batch_id}");
+                                        self.notify_queue.clear_key(&batch_key);
+                                        self.renderer.paw_panel.forget_retained_notice(&batch_key);
+                                        self.sync_bubble_from_queue();
+                                        let removed = out.removed_ids.len();
+                                        let skipped = out.skipped_user_modified_ids.len();
+                                        let body = if skipped > 0 {
+                                            format!("已移除 {removed} 条，保留 {skipped} 条已手改待办")
+                                        } else {
+                                            format!("已移除该批次共 {removed} 条待办")
+                                        };
+                                        self.say_bubble("已撤销批量待办", body, None, None, 4.0);
+                                        self.egui_ctx.request_repaint();
+                                    }
+                                    Err(err) => {
+                                        self.say_bubble("撤销批量待办失败", err.message(), None, None, 4.0);
+                                    }
+                                }
+                            }
+                        }
+                        ("undo_calendar", Some(uid)) => {
+                            match self.calendar_svc.undo_external_local_event(
+                                uid,
+                                false,
+                                self.settings.calendar_remind_mins,
+                            ) {
+                                Ok(crate::assist::calendar::UndoLocalCalendarOutcome::Removed {
+                                    title,
+                                    ..
+                                }) => {
+                                    let add_key = format!("ext-cal-add:{uid}");
+                                    self.notify_queue.clear_key(&add_key);
+                                    self.renderer.paw_panel.forget_retained_notice(&add_key);
+                                    let prefix = format!("cal:{uid}|");
+                                    if let Some(active_key) = self
+                                        .notify_queue
+                                        .active()
+                                        .map(|a| a.item.dedup_key.clone())
+                                        .filter(|k| k.starts_with(&prefix))
+                                    {
+                                        self.notify_queue.clear_key(&active_key);
+                                    }
+                                    self.sync_bubble_from_queue();
+                                    self.say_bubble(
+                                        "已撤销外部日程",
+                                        format!("已移除「{title}」"),
+                                        None,
+                                        None,
+                                        3.5,
+                                    );
+                                    self.egui_ctx.request_repaint();
+                                }
+                                Ok(
+                                    crate::assist::calendar::UndoLocalCalendarOutcome::UserModified {
+                                        title,
+                                        summary,
+                                        ..
+                                    },
+                                ) => {
+                                    let mut confirm_item =
+                                        crate::care::notify_queue::NotifyItem::simple(
+                                            format!("ext-cal-force-undo:{uid}"),
+                                            crate::care::notify_queue::NotifyCategory::CalendarMeeting,
+                                            crate::care::notify_queue::NotifyPriority::Normal,
+                                            "日程已手动修改 · 请确认是否强制撤销",
+                                            format!(
+                                                "当前为「{title} · {summary}」，仍要删除请点击确认"
+                                            ),
+                                            12.0,
+                                        );
+                                    confirm_item.can_snooze = false;
+                                    confirm_item.action_label = Some("确认强制撤销".into());
+                                    confirm_item.action =
+                                        crate::care::notify_queue::NotifyAction::PluginAction {
+                                            plugin_id: "pawkit-external".into(),
+                                            action_id: "force_undo_calendar".into(),
+                                            payload: Some(uid.to_owned()),
+                                        };
+                                    self.push_notify_item(confirm_item);
+                                }
+                                Ok(crate::assist::calendar::UndoLocalCalendarOutcome::NotFound) => {
+                                    self.say_bubble("该条日程已不存在", "", None, None, 2.5);
+                                }
+                                Err(err) => {
+                                    self.say_bubble("撤销日程失败", err, None, None, 4.0);
+                                }
+                            }
+                        }
+                        ("force_undo_calendar", Some(uid)) => {
+                            match self.calendar_svc.undo_external_local_event(
+                                uid,
+                                true,
+                                self.settings.calendar_remind_mins,
+                            ) {
+                                Ok(crate::assist::calendar::UndoLocalCalendarOutcome::Removed {
+                                    title,
+                                    ..
+                                }) => {
+                                    for key in [
+                                        format!("ext-cal-add:{uid}"),
+                                        format!("ext-cal-force-undo:{uid}"),
+                                    ] {
+                                        self.notify_queue.clear_key(&key);
+                                        self.renderer.paw_panel.forget_retained_notice(&key);
+                                    }
+                                    let prefix = format!("cal:{uid}|");
+                                    if let Some(active_key) = self
+                                        .notify_queue
+                                        .active()
+                                        .map(|a| a.item.dedup_key.clone())
+                                        .filter(|k| k.starts_with(&prefix))
+                                    {
+                                        self.notify_queue.clear_key(&active_key);
+                                    }
+                                    self.sync_bubble_from_queue();
+                                    self.say_bubble(
+                                        "已强制撤销外部日程",
+                                        format!("已移除「{title}」"),
+                                        None,
+                                        None,
+                                        3.5,
+                                    );
+                                    self.egui_ctx.request_repaint();
+                                }
+                                Ok(_) => {
+                                    self.say_bubble("该条日程已不存在", "", None, None, 2.5);
+                                }
+                                Err(err) => {
+                                    self.say_bubble("强制撤销日程失败", err, None, None, 4.0);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 if let Some(output) = self.plugin_registry.dispatch_action(
                     &plugin_id,
                     &action_id,

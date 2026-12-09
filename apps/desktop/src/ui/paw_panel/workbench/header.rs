@@ -9,14 +9,54 @@ use super::header_controls::{
     toolbox_plugin_manager_button, weather_refresh_button, TOOLBOX_HEADER_BLUE,
 };
 use super::{workbench_settings_command, WorkbenchHeaderZones};
+use crate::ui::i18n::{active_locale, format_short_date, l, l_loc, AppLocale};
 use chrono::Datelike;
+
+fn localize_toolbox_header_title(title: &'static str, loc: AppLocale) -> &'static str {
+    if !loc.is_english() {
+        return title;
+    }
+    match title {
+        "小工具" => "Toolbox",
+        "插件管理" => "Plugins",
+        "编辑纪念日" => "Edit Event",
+        "新增纪念日" => "New Event",
+        "纪念日" => "Countdowns",
+        "敲木鱼" => "Wooden Fish",
+        "便签" => "Notes",
+        "薪资设置" => "Pay Settings",
+        "每秒收入" => "Live Pay",
+        "秒表" => "Stopwatch",
+        "调音规则" => "Audio Rules",
+        "应用音量" => "App Volume",
+        "区域截图" => "Screenshot",
+        "截图设置" => "Shot Settings",
+        "窗口图钉" => "Window Pin",
+        "图钉设置" => "Pin Settings",
+        _ => title,
+    }
+}
+
+fn localize_toolbox_pill_label(label: &'static str, loc: AppLocale) -> &'static str {
+    if !loc.is_english() {
+        return label;
+    }
+    match label {
+        "百宝袋显示" => "Pin Pill",
+        "完成" => "Done",
+        "规则" => "Rules",
+        "设置" => "Settings",
+        _ => label,
+    }
+}
 
 fn stock_header_status_badge(
     snap: Option<&crate::assist::stock_watch::StockStateSnapshot>,
+    loc: AppLocale,
 ) -> (&'static str, bool) {
     use crate::assist::stock_watch::{DataFreshness, TradingSession};
     let Some(snap) = snap else {
-        return ("休市", false);
+        return (l_loc(loc, "休市", "Closed"), false);
     };
     let has_live = snap
         .quotes
@@ -28,23 +68,23 @@ fn stock_header_status_badge(
         .any(|q| q.freshness == DataFreshness::Error)
         || (snap.last_error.is_some() && !has_live);
     if has_err {
-        return ("连接异常", true);
+        return (l_loc(loc, "连接异常", "Offline"), true);
     }
     let has_stale = snap
         .quotes
         .values()
         .any(|q| q.freshness == DataFreshness::Stale);
     if has_stale {
-        return ("缓存", true);
+        return (l_loc(loc, "缓存", "Cached"), true);
     }
     match snap.session {
-        TradingSession::PreMarket => ("盘前", false),
-        TradingSession::Morning | TradingSession::Afternoon => ("交易中", false),
-        TradingSession::MiddayBreak => ("午休", false),
+        TradingSession::PreMarket => (l_loc(loc, "盘前", "Pre"), false),
+        TradingSession::Morning | TradingSession::Afternoon => (l_loc(loc, "交易中", "Live"), false),
+        TradingSession::MiddayBreak => (l_loc(loc, "午休", "Break"), false),
         TradingSession::Closed
         | TradingSession::Weekend
         | TradingSession::Holiday
-        | TradingSession::Unknown => ("休市", false),
+        | TradingSession::Unknown => (l_loc(loc, "休市", "Closed"), false),
     }
 }
 
@@ -69,6 +109,11 @@ fn paint_header_stamp(
     let ppp = painter.ctx().pixels_per_point().max(0.5);
     let origin = Pos2::new((x * ppp).round() / ppp, baseline - galley_baseline_y(&galley));
     painter.galley(origin, galley, ink);
+}
+
+struct HeaderRightActionsResult {
+    min_x: f32,
+    hovered_notice: Option<(PawBagPendingItem, Rect)>,
 }
 
 struct HeaderLeftIdentityResult {
@@ -127,17 +172,32 @@ impl PawPanelState {
         let date_ink = calendar_theme.map_or(skin.text_secondary, |theme| theme.secondary);
         let time_ink = calendar_theme.map_or(skin.text_primary, |theme| theme.primary);
 
-        let weekday_cn = match now.weekday() {
-            chrono::Weekday::Mon => "一",
-            chrono::Weekday::Tue => "二",
-            chrono::Weekday::Wed => "三",
-            chrono::Weekday::Thu => "四",
-            chrono::Weekday::Fri => "五",
-            chrono::Weekday::Sat => "六",
-            chrono::Weekday::Sun => "日",
+        let loc = active_locale(ui.ctx());
+        let date_text = if loc.is_english() {
+            let weekday_en = match now.weekday() {
+                chrono::Weekday::Mon => "Mon",
+                chrono::Weekday::Tue => "Tue",
+                chrono::Weekday::Wed => "Wed",
+                chrono::Weekday::Thu => "Thu",
+                chrono::Weekday::Fri => "Fri",
+                chrono::Weekday::Sat => "Sat",
+                chrono::Weekday::Sun => "Sun",
+            };
+            format!("{weekday_en}, {}", format_short_date(loc, now.date_naive()))
+        } else {
+            let weekday_cn = match now.weekday() {
+                chrono::Weekday::Mon => "一",
+                chrono::Weekday::Tue => "二",
+                chrono::Weekday::Wed => "三",
+                chrono::Weekday::Thu => "四",
+                chrono::Weekday::Fri => "五",
+                chrono::Weekday::Sat => "六",
+                chrono::Weekday::Sun => "日",
+            };
+            format!("{}月{}日 周{}", now.month(), now.day(), weekday_cn)
         };
         let date = ui.painter().layout_no_wrap(
-            format!("{}月{}日 周{}", now.month(), now.day(), weekday_cn),
+            date_text,
             tfont(Surface::Panel, TypeRole::Callout, s),
             date_ink,
         );
@@ -155,7 +215,7 @@ impl PawPanelState {
         let show_bell = false;
         let bell_width = 0.0;
 
-        let right_zone_min_x = self.render_header_right_actions(
+        let right = self.render_header_right_actions(
             ui,
             hdr_rect,
             cy,
@@ -165,7 +225,6 @@ impl PawPanelState {
             tab,
             calendar_theme,
             stamp_right,
-            enabled_tabs,
             body,
             gesture_owns_click,
             &mut controls,
@@ -190,7 +249,7 @@ impl PawPanelState {
             stamp_right,
             show_bell,
             bell_width,
-            right_zone_min_x,
+            right.min_x,
             body,
             style,
             is_top_fixed,
@@ -228,6 +287,7 @@ impl PawPanelState {
         WorkbenchHeaderZones {
             controls,
             paw_orb: left.orb_rect,
+            hovered_notice: right.hovered_notice,
         }
     }
 
@@ -243,13 +303,14 @@ impl PawPanelState {
         tab: PawTab,
         calendar_theme: Option<super::super::calendar_tab::CalendarPageTheme>,
         stamp_right: f32,
-        enabled_tabs: &[PawTab],
         body: &PawPanelBodyData<'_>,
         gesture_owns_click: bool,
         controls: &mut Vec<Rect>,
         close_now: &mut bool,
         out: &mut PawFrameOutput,
-    ) -> f32 {
+    ) -> HeaderRightActionsResult {
+        let loc = active_locale(ui.ctx());
+        let mut hovered_notice: Option<(PawBagPendingItem, Rect)> = None;
         // ==================== 1. 右区（自右向左排布） ====================
         let mut right_cursor = hdr_rect.right();
         if inbox {
@@ -263,7 +324,7 @@ impl PawPanelState {
                     .max_rect(close_rect)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            let close_resp = small_circle_btn(&mut sub, "×", s, "收起");
+            let close_resp = small_circle_btn(&mut sub, "×", s, l_loc(loc, "收起", "Close"));
             controls.push(close_rect.expand(2.0 * s));
             *close_now |= close_resp.clicked();
             right_cursor = close_rect.left() - 4.0 * s;
@@ -293,7 +354,11 @@ impl PawPanelState {
             .interact(pin_rect, ui.id().with("peeko_hdr_pin"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         pin.widget_info(|| {
-            let label = if self.pinned_open { "取消固定" } else { "固定百宝袋" };
+            let label = if self.pinned_open {
+                l_loc(loc, "取消固定", "Unpin")
+            } else {
+                l_loc(loc, "固定百宝袋", "Pin panel")
+            };
             egui::WidgetInfo::selected(egui::WidgetType::Button, true, self.pinned_open, label)
         });
         if pin.clicked() && !gesture_owns_click {
@@ -339,7 +404,7 @@ impl PawPanelState {
                                     "hdr_weather_solar_back",
                                     &mut right_cursor,
                                     cy,
-                                    "← 返回",
+                                    l_loc(loc, "← 返回", "← Back"),
                                     None,
                                     false,
                                     s,
@@ -363,7 +428,7 @@ impl PawPanelState {
                     PawTab::Calendar if self.calendar_composer_open => {
                         let hint_ink = calendar_theme.map_or(skin.text_muted, |t| t.secondary);
                         let hint_g = ui.painter().layout_no_wrap(
-                            "仅保存在本机".to_owned(),
+                            l_loc(loc, "仅保存在本机", "Saved locally").to_owned(),
                             tfont(Surface::Panel, TypeRole::Footnote, s),
                             hint_ink,
                         );
@@ -377,14 +442,14 @@ impl PawPanelState {
                         right_cursor = hint_x - 4.0 * s;
                     }
                     PawTab::Stock => {
-                        if body.settings.stock_watch.enabled {
-                            if matches!(self.stock_state.subview, stock_tab::StockSubview::Add) {
+                        if body.settings.stock_watch.enabled
+                            && matches!(self.stock_state.subview, stock_tab::StockSubview::Add) {
                                 let b_resp = header_action_pill_right(
                                     ui,
                                     "hdr_stock_back",
                                     &mut right_cursor,
                                     cy,
-                                    "← 返回",
+                                    l_loc(loc, "← 返回", "← Back"),
                                     None,
                                     false,
                                     s,
@@ -397,7 +462,6 @@ impl PawPanelState {
                                     out.animating = true;
                                 }
                             }
-                        }
                     }
                     PawTab::Toolbox => match self.toolbox_state.header_right_action() {
                         toolbox_tab::HeaderRightAction::None => {}
@@ -439,8 +503,8 @@ impl PawPanelState {
                                 ("hdr_tb_action", id),
                                 &mut right_cursor,
                                 cy,
-                                label,
-                                min_label,
+                                localize_toolbox_pill_label(label, loc),
+                                min_label.map(|m| localize_toolbox_pill_label(m, loc)),
                                 selected,
                                 Some(TOOLBOX_HEADER_BLUE),
                                 false,
@@ -457,9 +521,10 @@ impl PawPanelState {
                 }
             }
 
-            // 1d. 展开态顶栏同步保留未读提醒图标（微信/企微/钉钉/QQ 等），展开后依然触手可及、一键直达
+            // 1d. 展开态顶栏同步保留未读提醒图标：悬停极简预览，聊天软件左键直达/右键忽略，其余提醒点击直接收起到胶囊态展示提醒
             if body.settings.paw_treasure_bag_events && !body.bag.items.is_empty() {
                 let mut clicked_notice: Option<PawBagPendingItem> = None;
+                let mut right_clicked_messenger: Option<PawBagPendingItem> = None;
                 let max_icons = body.bag.items.len().min(4);
                 let icon_sz = 20.0 * s;
                 let min_x_guard = (hdr_rect.left() + 148.0 * s).max(stamp_right + 8.5 * s);
@@ -509,15 +574,23 @@ impl PawPanelState {
                         item.is_messenger(),
                     );
                     controls.push(btn_rect.expand(2.0 * s));
+                    if resp.hovered() {
+                        hovered_notice = Some((item.clone(), btn_rect));
+                    }
                     if !gesture_owns_click && resp.clicked() {
                         clicked_notice = Some(item.clone());
+                    } else if !gesture_owns_click
+                        && resp.secondary_clicked()
+                        && matches!(item.action, PawBagAction::OpenMessenger(_))
+                    {
+                        right_clicked_messenger = Some(item.clone());
                     }
                     right_cursor = btn_rect.left() - 2.5 * s;
                 }
-                if let Some(item) = clicked_notice {
-                    if item.icon == PawBagIcon::Todo {
-                        self.switch_tab(PawTab::Todo, enabled_tabs, out);
-                    } else if matches!(item.action, PawBagAction::OpenMessenger(_)) {
+                if let Some(item) = right_clicked_messenger {
+                    self.execute_ignore_messenger(&item, out);
+                } else if let Some(item) = clicked_notice {
+                    if matches!(item.action, PawBagAction::OpenMessenger(_)) {
                         self.execute_bag_action(
                             item.action,
                             body.settings.paw_default_tab,
@@ -526,18 +599,17 @@ impl PawPanelState {
                             out,
                         );
                     } else {
-                        self.execute_reminder_item(
-                            item,
-                            body.settings.paw_default_tab,
-                            false,
-                            close_now,
-                            out,
-                        );
+                        self.collapse_to_notice(item.key);
+                        out.animating = true;
+                        ui.ctx().request_repaint();
                     }
                 }
             }
         }
-        right_cursor
+        HeaderRightActionsResult {
+            min_x: right_cursor,
+            hovered_notice,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -567,6 +639,7 @@ impl PawPanelState {
         controls: &mut Vec<Rect>,
         out: &mut PawFrameOutput,
     ) -> HeaderLeftIdentityResult {
+        let loc = active_locale(ui.ctx());
         let mut selected_tab: Option<PawTab> = None;
         let mut back_from_inbox = false;
         // ==================== 2. 左区（常驻百宝袋 3D 徽章 + 当前页面标题） ====================
@@ -581,13 +654,13 @@ impl PawPanelState {
             Sense::click(),
         );
         orb_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "百宝袋")
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                l_loc(loc, "百宝袋", "Paw Bag"),
+            )
         });
-        let orb_resp = if is_top_fixed {
-            orb_resp
-        } else {
-            orb_resp.on_hover_cursor(CursorIcon::PointingHand)
-        };
+        let orb_resp = orb_resp.on_hover_cursor(CursorIcon::PointingHand);
         let orb_hv = ui.ctx().animate_bool_with_time(
             Id::new("peeko_hdr_paw_orb_hv"),
             orb_resp.hovered(),
@@ -639,11 +712,15 @@ impl PawPanelState {
                     .max_rect(back_rect)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            let btn = small_circle_btn(&mut sub, "←", s, "返回");
+            let btn = small_circle_btn(&mut sub, "←", s, l_loc(loc, "返回", "Back"));
             controls.push(back_rect.expand(2.0 * s));
             back_from_inbox = btn.clicked();
             title_x = back_rect.right() + 5.0 * s;
-            format!("待处理提醒 ({pending_count})")
+            if loc.is_english() {
+                format!("Alerts ({pending_count})")
+            } else {
+                format!("待处理提醒 ({pending_count})")
+            }
         } else if let Some(plugin) = self
             .active_plugin_id
             .as_deref()
@@ -671,7 +748,7 @@ impl PawPanelState {
                         .max_rect(back_rect)
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
-                let btn = small_circle_btn(&mut sub, "←", s, "返回");
+                let btn = small_circle_btn(&mut sub, "←", s, l_loc(loc, "返回", "Back"));
                 controls.push(back_rect.expand(2.0 * s));
                 if btn.clicked() {
                     self.toolbox_state.step_back();
@@ -679,52 +756,63 @@ impl PawPanelState {
                 title_x = back_rect.right() + 5.0 * s;
             }
             let title = match tab {
-                PawTab::Music => "音乐",
-                PawTab::Todo => "待办清单",
-                PawTab::Water => "喝水提醒",
-                PawTab::Focus => "专注",
-                PawTab::Sedentary => "久坐提醒",
-                PawTab::Weather if self.weather_solar_open => "日出日落",
-                PawTab::Weather => "天气",
+                PawTab::Music => l_loc(loc, "音乐", "Music"),
+                PawTab::Todo => l_loc(loc, "待办清单", "Todo"),
+                PawTab::Water => l_loc(loc, "喝水提醒", "Water"),
+                PawTab::Focus => l_loc(loc, "专注", "Focus"),
+                PawTab::Sedentary => l_loc(loc, "久坐提醒", "Stretch"),
+                PawTab::Weather if self.weather_solar_open => l_loc(loc, "日出日落", "Daylight"),
+                PawTab::Weather => l_loc(loc, "天气", "Weather"),
                 PawTab::Calendar => {
                     title_ink = time_ink;
                     if self.calendar_composer_open {
                         if super::super::calendar_tab::is_calendar_composer_editing(ui.ctx()) {
-                            "编辑日程"
+                            l_loc(loc, "编辑日程", "Edit Event")
                         } else {
-                            "新建日程"
+                            l_loc(loc, "新建日程", "New Event")
                         }
                     } else {
-                        "日程"
+                        l_loc(loc, "日程", "Calendar")
                     }
                 }
                 PawTab::Shelf => {
                     title_ink = shelf_page_theme(body.settings.desktop_skin, skin).primary;
-                    "置物架"
+                    l_loc(loc, "置物架", "Shelf")
                 }
                 PawTab::Clipboard => {
                     if ui.input(|input| !input.raw.hovered_files.is_empty()) {
                         selected_tab = Some(PawTab::Shelf);
                     }
                     title_ink = clipboard_page_theme(body.settings.desktop_skin, skin).primary;
-                    "剪贴板"
+                    l_loc(loc, "剪贴板", "Clipboard")
                 }
-                PawTab::Mail => "邮箱",
+                PawTab::Mail => crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::TabMail),
                 PawTab::AiQuota => {
                     if super::super::ai_sessions_is_active(body.settings) {
-                        "AI"
+                        crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::TabAiHub)
                     } else {
-                        "AI 额度"
+                        crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::TabAiQuota)
                     }
                 }
-                PawTab::Care => "进宝养护",
-                PawTab::Wireless => "无线设备",
+                PawTab::Care => {
+                    if loc.is_english() {
+                        crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::TabCare)
+                    } else {
+                        "进宝养护"
+                    }
+                }
+                PawTab::Wireless => crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::TabWireless),
                 PawTab::Stock => match &self.stock_state.subview {
-                    stock_tab::StockSubview::Home => "今日行情",
-                    stock_tab::StockSubview::Add => "添加自选",
-                    stock_tab::StockSubview::Detail(_) => "个股详情",
+                    stock_tab::StockSubview::Home => {
+                        crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::TabStock)
+                    }
+                    stock_tab::StockSubview::Add => l_loc(loc, "添加自选", "Add Symbol"),
+                    stock_tab::StockSubview::Detail(_) => l_loc(loc, "个股详情", "Symbol Detail"),
                 },
-                PawTab::Toolbox => self.toolbox_state.header_title(),
+                PawTab::Perf => crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::TabPerf),
+                PawTab::Toolbox => {
+                    localize_toolbox_header_title(self.toolbox_state.header_title(), loc)
+                }
             };
             title.to_owned()
         };
@@ -736,7 +824,7 @@ impl PawPanelState {
             && body.settings.stock_watch.enabled;
         let stock_status_pill = if show_stock_status_pill {
             let (status_label, is_warn) =
-                stock_header_status_badge(self.stock_snapshot.as_deref());
+                stock_header_status_badge(self.stock_snapshot.as_deref(), loc);
             let pill_bg = if is_warn {
                 mix_rgb(
                     skin.surface,
@@ -795,7 +883,10 @@ impl PawPanelState {
                     .count();
                 let fg = skin.text_muted;
                 let progress_galley = ui.painter().layout_no_wrap(
-                    format!("已完成 {todo_done}/{todo_total}"),
+                    format!(
+                        "{} {todo_done}/{todo_total}",
+                        l_loc(loc, "已完成", "Done")
+                    ),
                     tfont(Surface::Panel, TypeRole::Caption, s),
                     fg,
                 );
@@ -833,10 +924,12 @@ impl PawPanelState {
                     None
                 }
             });
+            let sess_lbl = l_loc(loc, "会话", "Sessions");
+            let quota_lbl = l_loc(loc, "额度", "Quota");
             let sess_text_w = ui
                 .painter()
                 .layout_no_wrap(
-                    "会话".to_owned(),
+                    sess_lbl.to_owned(),
                     tfont(Surface::Panel, TypeRole::Caption, s),
                     skin.text_primary,
                 )
@@ -845,7 +938,7 @@ impl PawPanelState {
             let quota_text_w = ui
                 .painter()
                 .layout_no_wrap(
-                    "额度".to_owned(),
+                    quota_lbl.to_owned(),
                     tfont(Surface::Panel, TypeRole::Caption, s),
                     skin.text_primary,
                 )
@@ -1035,14 +1128,14 @@ impl PawPanelState {
                     (
                         AiSubTab::Sessions,
                         sess_rect,
-                        "会话",
+                        l_loc(loc, "会话", "Sessions"),
                         "peeko_hdr_ai_subtab_sessions",
                         dot_col,
                     ),
                     (
                         AiSubTab::Quota,
                         quota_rect,
-                        "额度",
+                        l_loc(loc, "额度", "Quota"),
                         "peeko_hdr_ai_subtab_quota",
                         None,
                     ),
@@ -1197,7 +1290,7 @@ impl PawPanelState {
         }
 
         if let Some(cal_theme) = calendar_theme.filter(|_| !self.calendar_composer_open) {
-            let label = "＋ 新增";
+            let label = l_loc(loc, "＋ 新增", "+ New");
             let fg = cal_theme.add_ink;
             let text = ui.painter().layout_no_wrap(
                 label.to_owned(),
@@ -1287,7 +1380,11 @@ impl PawPanelState {
                 )
                 .on_hover_cursor(CursorIcon::PointingHand);
             bell_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "待处理提醒")
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    l(ui.ctx(), "待处理提醒", "Pending alerts"),
+                )
             });
             if bell_resp.hovered() {
                 ui.painter().circle_filled(bell_rect.center(), 8.5 * s, skin.hover_fill);

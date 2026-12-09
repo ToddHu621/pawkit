@@ -97,7 +97,7 @@ fn office_key_stays_up_until_contact_and_recolors_cached_letters_in_place() {
             .shapes
             .iter()
             .any(|entry| matches!(&entry.shape, Shape::Path(path)
-            if path.points.as_slice() == &key.top[depth] && path.fill == face)));
+            if path.points.as_slice() == key.top[depth] && path.fill == face)));
         let ink = drawn
             .shapes
             .iter()

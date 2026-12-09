@@ -186,18 +186,18 @@ fn toolbox_renders_all_four_mini_tools_cleanly_within_bounds() {
             grab_all_texts(&out)
         };
 
-    // 1. 默认一级页面（3 列 × 2 行舒展柔彩网格卡）：展示 6 款已安装工具，绝不渲染「预留」或「插件管理」
+    // 1. 默认一级页面（2 行 × 4 列舒展柔彩网格卡）：展示 7 款已安装工具，第 8 格留白，绝不渲染「预留」或「插件管理」
     assert_eq!(panel.toolbox_state.subview, ToolboxSubview::Launcher);
     let launcher_texts = run_frame(&mut panel, &settings, &mut daily);
-    for exp in ["音量混音", "秒表", "便签", "纪念日", "每秒收入", "敲木鱼"] {
+    for exp in ["音量混音", "秒表", "便签", "纪念日", "每秒收入", "敲木鱼", "截图"] {
         assert!(
             launcher_texts.iter().any(|t| t.contains(exp)),
-            "一级 3 列网格页应包含 {exp:?}，实际 {launcher_texts:?}"
+            "一级 4 列网格页应包含 {exp:?}，实际 {launcher_texts:?}"
         );
     }
     assert!(
         !launcher_texts.iter().any(|t| t.contains("预留")),
-        "一级 3 列网格页不应再渲染空占位「预留」: {launcher_texts:?}"
+        "一级 4 列网格页不应再渲染空占位「预留」: {launcher_texts:?}"
     );
     assert!(
         !launcher_texts.iter().any(|t| t == "插件管理"),
@@ -229,6 +229,7 @@ fn toolbox_renders_all_four_mini_tools_cleanly_within_bounds() {
         "纪念日与倒数",
         "实时每秒收入",
         "电子敲木鱼",
+        "区域截图",
     ] {
         assert!(
             mgr_texts.iter().any(|t| t.contains(exp)),
@@ -346,7 +347,7 @@ fn toolbox_renders_all_four_mini_tools_cleanly_within_bounds() {
 }
 
 #[test]
-fn toolbox_ux_upgrades_three_col_launcher_playing_only_mixer_and_switch_plugin_mgr() {
+fn toolbox_ux_upgrades_four_col_launcher_playing_only_mixer_and_switch_plugin_mgr() {
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = Local
@@ -409,45 +410,61 @@ fn toolbox_ux_upgrades_three_col_launcher_playing_only_mixer_and_switch_plugin_m
     let mut panel = PawPanelState::default();
     panel.toolbox_state.store_loaded = true;
 
-    // ── Upgrade #1: 3 列启动器，6 工具排成 3×2，3 工具排成居中单行，全程零「预留」 ──
-    let (out_6, _) = run_ui(&mut panel, &settings, &mut daily, vec![]);
-    let r_vol = rect_of(&out_6, "音量混音").expect("row 0 col 0");
-    let r_sw = rect_of(&out_6, "秒表").expect("row 0 col 1");
-    let r_notes = rect_of(&out_6, "便签").expect("row 0 col 2");
-    let r_anniv = rect_of(&out_6, "纪念日").expect("row 1 col 0");
-    let r_sal = rect_of(&out_6, "每秒收入").expect("row 1 col 1");
-    let r_muyu = rect_of(&out_6, "敲木鱼").expect("row 1 col 2");
-    assert!(rect_of(&out_6, "预留").is_none());
+    // ── Upgrade #1: 4 列启动器，8 工具填满 2×4 网格，<=4 工具排成居中单行，全程零「预留」 ──
+    let (out_8, _) = run_ui(&mut panel, &settings, &mut daily, vec![]);
+    let r_vol = rect_of(&out_8, "音量混音").expect("row 0 col 0");
+    let r_sw = rect_of(&out_8, "秒表").expect("row 0 col 1");
+    let r_notes = rect_of(&out_8, "便签").expect("row 0 col 2");
+    let r_anniv = rect_of(&out_8, "纪念日").expect("row 0 col 3");
+    let r_sal = rect_of(&out_8, "每秒收入").expect("row 1 col 0");
+    let r_muyu = rect_of(&out_8, "敲木鱼").expect("row 1 col 1");
+    let r_shot = rect_of(&out_8, "截图").expect("row 1 col 2");
+    let r_pin = rect_of(&out_8, "窗口图钉").expect("row 1 col 3");
+    assert!(rect_of(&out_8, "预留").is_none());
+    // 第 1 行 4 列共线且自左向右递增
     assert!((r_vol.center().y - r_sw.center().y).abs() < 2.0);
     assert!((r_sw.center().y - r_notes.center().y).abs() < 2.0);
-    assert!((r_anniv.center().y - r_sal.center().y).abs() < 2.0);
+    assert!((r_notes.center().y - r_anniv.center().y).abs() < 2.0);
+    assert!(r_vol.center().x < r_sw.center().x);
+    assert!(r_sw.center().x < r_notes.center().x);
+    assert!(r_notes.center().x < r_anniv.center().x);
+    // 第 2 行 4 列共线且严格对齐第 1 行 4 列
     assert!((r_sal.center().y - r_muyu.center().y).abs() < 2.0);
+    assert!((r_muyu.center().y - r_shot.center().y).abs() < 2.0);
+    assert!((r_shot.center().y - r_pin.center().y).abs() < 2.0);
     assert!(
-        r_anniv.center().y > r_vol.center().y + 30.0,
-        "第 4 个工具「纪念日」应换行到第 2 行（3 列布局）"
+        r_sal.center().y > r_vol.center().y + 30.0,
+        "第 5 个工具「每秒收入」应换行到第 2 行（2×4 布局）"
+    );
+    assert!((r_sal.center().x - r_vol.center().x).abs() < 4.0);
+    assert!((r_muyu.center().x - r_sw.center().x).abs() < 4.0);
+    assert!((r_shot.center().x - r_notes.center().x).abs() < 4.0);
+    assert!((r_pin.center().x - r_anniv.center().x).abs() < 4.0);
+    assert_eq!(
+        grab_all_texts(&out_8).len(),
+        8,
+        "2×4 启动器应完整渲染 8 个已安装工具标签"
     );
 
-    // 仅安装 3 个工具时居中展示单行，且无「预留」
-    let mut three_settings = settings.clone();
-    three_settings
-        .disabled_plugins
-        .insert(ToolboxTool::Anniversary.plugin_id().to_string());
-    three_settings
-        .disabled_plugins
-        .insert(ToolboxTool::Salary.plugin_id().to_string());
-    three_settings
-        .disabled_plugins
-        .insert(ToolboxTool::Muyu.plugin_id().to_string());
-    let (out_3, _) = run_ui(&mut panel, &three_settings, &mut daily, vec![]);
-    let r3_vol = rect_of(&out_3, "音量混音").expect("single-row col 0");
-    let r3_sw = rect_of(&out_3, "秒表").expect("single-row col 1");
-    let r3_notes = rect_of(&out_3, "便签").expect("single-row col 2");
-    assert!(rect_of(&out_3, "预留").is_none());
-    assert!((r3_vol.center().y - r3_sw.center().y).abs() < 2.0);
-    assert!((r3_sw.center().y - r3_notes.center().y).abs() < 2.0);
+    // 仅安装 4 个工具时居中展示单行，且无「预留」
+    let mut four_settings = settings.clone();
+    for &t in &ToolboxTool::ALL[4..] {
+        four_settings
+            .disabled_plugins
+            .insert(t.plugin_id().to_string());
+    }
+    let (out_4, _) = run_ui(&mut panel, &four_settings, &mut daily, vec![]);
+    let r4_vol = rect_of(&out_4, "音量混音").expect("single-row col 0");
+    let r4_sw = rect_of(&out_4, "秒表").expect("single-row col 1");
+    let r4_notes = rect_of(&out_4, "便签").expect("single-row col 2");
+    let r4_anniv = rect_of(&out_4, "纪念日").expect("single-row col 3");
+    assert!(rect_of(&out_4, "预留").is_none());
+    assert!((r4_vol.center().y - r4_sw.center().y).abs() < 2.0);
+    assert!((r4_sw.center().y - r4_notes.center().y).abs() < 2.0);
+    assert!((r4_notes.center().y - r4_anniv.center().y).abs() < 2.0);
     assert!(
-        r3_vol.center().y > r_vol.center().y + 10.0,
-        "仅 3 个工具时单行应纵向居中排布，避免挤在顶行"
+        r4_vol.center().y > r_vol.center().y + 10.0,
+        "仅 4 个工具时单行应纵向居中排布，避免挤在顶行"
     );
 
     // ── Upgrade #2: 音量混音展示全部音频应用（含空闲应用），且一页精确舒适展示 3 行，4+ 应用可滚动 ──
@@ -1555,4 +1572,330 @@ fn toolbox_text_inputs_focus_and_accept_typing_under_noactivate_unfocused_viewpo
         ),
         "点击纪念日名称输入框外缘 padding 必须透传聚焦并返回 editing_text == true"
     );
+}
+
+#[test]
+fn screenshot_toolbox_mini_app_renders_launchpad_settings_and_emits_commands() {
+    use crate::assist::screenshot::ScreenshotTriggerMode;
+
+    let ctx = egui::Context::default();
+    crate::ui::theme::install_fonts_and_theme(&ctx);
+    let now = Local
+        .with_ymd_and_hms(2026, 12, 8, 11, 0, 0)
+        .single()
+        .unwrap();
+    let weather = WeatherPairSnapshot::default();
+    let clip_svc = SafeClipboardService::start(false, || {});
+    let settings = Settings::default();
+    let mut daily = DailyState::default();
+    let bag = resolve_paw_bag_summary(&settings, now, 0.0, &[], None, &[], None, true, true);
+
+    let mut panel = PawPanelState::default();
+    panel.toolbox_state.store_loaded = true;
+    panel.toolbox_state.open_tool(ToolboxTool::Screenshot);
+    assert_eq!(panel.toolbox_state.header_title(), "区域截图");
+
+    let mut run_ui =
+        |panel: &mut PawPanelState, events: Vec<egui::Event>| -> (egui::FullOutput, PawFrameOutput) {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 168.0))),
+                events,
+                ..Default::default()
+            };
+            raw.time = Some(1.0);
+            let mut out = PawFrameOutput::default();
+            let full = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let body = PawPanelBodyData {
+                        now,
+                        settings: &settings,
+                        daily: &mut daily,
+                        pomo: Pomodoro::Idle,
+                        sedentary_secs: 0.0,
+                        weather: &weather,
+                        clip_svc: &clip_svc,
+                        recent_otps: &[],
+                        media: None,
+                        lyrics: None,
+                        calendar: None,
+                        bag: &bag,
+                        unreads_count: 0,
+                    };
+                    let _ = panel.render_tab_toolbox(ui, &body, &mut out);
+                });
+            });
+            (full, out)
+        };
+
+    let (full, _) = run_ui(&mut panel, vec![]);
+    let texts = grab_all_texts(&full);
+    assert!(
+        texts.iter().any(|t| t == "立即截图 (Alt+S)"),
+        "默认快捷键应显示为 Alt+S，实际 {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "延时 3 秒"));
+    assert!(texts.iter().any(|t| t == "取色"));
+
+    let btn_r = rect_of(&full, "立即截图 (Alt+S)").expect("立即截图按钮");
+    let (_, click_out) = run_ui(
+        &mut panel,
+        vec![
+            egui::Event::PointerMoved(btn_r.center()),
+            egui::Event::PointerButton {
+                pos: btn_r.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos: btn_r.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ],
+    );
+    assert!(
+        click_out.commands.iter().any(|c| matches!(
+            c,
+            StageCommand::StartScreenshot {
+                mode: ScreenshotTriggerMode::Region,
+                delay_ms: 0
+            }
+        )),
+        "点击主按钮应发出区域截图指令，实际 {:?}",
+        click_out.commands
+    );
+
+    // 切入设置子视图并按 Esc 退回
+    panel.toolbox_state.on_header_right_click();
+    assert_eq!(panel.toolbox_state.header_title(), "截图设置");
+    let (cfg_full, _) = run_ui(&mut panel, vec![]);
+    let cfg_texts = grab_all_texts(&cfg_full);
+    assert!(cfg_texts.iter().any(|t| t == "全局快捷键"));
+    assert!(cfg_texts.iter().any(|t| t == "Alt+S"));
+    assert!(panel.toolbox_state.step_back());
+    assert_eq!(panel.toolbox_state.header_title(), "区域截图");
+}
+
+#[test]
+fn toolbox_window_pin_ui_renders_rows_emits_commands_and_capsule_pill() {
+    use crate::assist::window_pin::{ManagedWindowEntry, WindowPinCommand, WindowPinSnapshot};
+
+    let ctx = egui::Context::default();
+    crate::ui::theme::install_fonts_and_theme(&ctx);
+    let now = chrono::Local::now();
+    let settings = Settings::default();
+    let mut daily = DailyState::default();
+    let weather = WeatherPairSnapshot::default();
+    let clip_svc = SafeClipboardService::start(false, || {});
+    let mut panel = PawPanelState::default();
+    panel.toolbox_state.store_loaded = true;
+    panel.toolbox_state.open_tool(ToolboxTool::WindowPin);
+    panel.set_window_pin_snapshot(std::sync::Arc::new(WindowPinSnapshot {
+        windows: vec![
+            ManagedWindowEntry {
+                hwnd: 1001,
+                pid: 42,
+                title: "微信音视频通话".into(),
+                app_name: "Weixin".into(),
+                icon: None,
+                pinned: true,
+                opacity_pct: 80,
+                click_through: false,
+                is_foreground: true,
+                modified_by_pawkit: true,
+            },
+            ManagedWindowEntry {
+                hwnd: 1002,
+                pid: 43,
+                title: "文字版".into(),
+                app_name: "explorer".into(),
+                icon: None,
+                pinned: false,
+                opacity_pct: 100,
+                click_through: false,
+                is_foreground: false,
+                modified_by_pawkit: false,
+            },
+            ManagedWindowEntry {
+                hwnd: 1003,
+                pid: 44,
+                title: "2026-10".into(),
+                app_name: "explorer".into(),
+                icon: None,
+                pinned: false,
+                opacity_pct: 100,
+                click_through: false,
+                is_foreground: false,
+                modified_by_pawkit: false,
+            },
+        ],
+        pinned_count: 1,
+        modified_count: 1,
+        click_through_count: 0,
+    }));
+
+    let pills = super::capsule::resolve_capsule_toolbox_pills(
+        &settings,
+        Some(&panel.toolbox_state),
+        now,
+        false,
+    );
+    assert!(
+        pills
+            .iter()
+            .any(|p| p.tool == ToolboxTool::WindowPin && p.text == "置顶 1"),
+        "已置顶 1 个窗口时顶部灵动岛应出现「置顶 1」药丸，实际 {:?}",
+        pills.iter().map(|p| (&p.tool, &p.text)).collect::<Vec<_>>()
+    );
+
+    // 贴合标准面板正文区高度（118pt）：三排紧凑左列表 + 右详情区
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(376.0, 122.0));
+    let mut run_ui = |panel: &mut PawPanelState, events: Vec<egui::Event>| {
+        let mut frame_out = PawFrameOutput::default();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let bag = PawBagSummary {
+                            icon: PawBagIcon::Paw,
+                            has_more_dot: false,
+                            hover_tooltip: String::new(),
+                            items: Vec::new(),
+                        };
+                        let body = PawPanelBodyData {
+                            now,
+                            settings: &settings,
+                            daily: &mut daily,
+                            pomo: Pomodoro::Idle,
+                            sedentary_secs: 0.0,
+                            weather: &weather,
+                            clip_svc: &clip_svc,
+                            recent_otps: &[],
+                            media: None,
+                            lyrics: None,
+                            calendar: None,
+                            bag: &bag,
+                            unreads_count: 0,
+                        };
+                        panel.render_tab_toolbox(ui, &body, &mut frame_out);
+                    });
+            },
+        );
+        (out, frame_out)
+    };
+
+    // 1. 未选中态：完整展示 3 排窗口 + 右侧柔光引导文案
+    let (full, _) = run_ui(&mut panel, vec![]);
+    let texts = grab_all_texts(&full);
+    for exp in ["微信音视频通话", "文字版", "2026-10", "从左侧选择窗口", "可设置不透明度和鼠标穿透"] {
+        assert!(
+            texts.iter().any(|t| t.contains(exp)),
+            "窗口图钉双栏未选中态应渲染 {exp:?}，实际 {texts:?}"
+        );
+    }
+
+    // 2. 点击左侧第一排选中窗口 -> 右侧切换为该窗口的不透明度滑条、鼠标穿透开关与还原按钮
+    let first_row_r = rect_of(&full, "微信音视频通话").expect("第一排窗口行");
+    let (sel_full, _) = run_ui(
+        &mut panel,
+        vec![
+            egui::Event::PointerMoved(first_row_r.center()),
+            egui::Event::PointerButton {
+                pos: first_row_r.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos: first_row_r.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ],
+    );
+    let sel_texts = grab_all_texts(&sel_full);
+    for exp in ["不透明度", "80%", "鼠标穿透", "还原"] {
+        assert!(
+            sel_texts.iter().any(|t| t == exp),
+            "选中窗口后右栏应渲染 {exp:?}，实际 {sel_texts:?}"
+        );
+    }
+
+    // 3. 点击右栏「还原」发出 RestoreWindow，点击顶部「全部恢复」发出 RestoreAll
+    let single_rst = rect_of(&sel_full, "还原").expect("右栏单窗口还原按钮");
+    let (_, rst_out) = run_ui(
+        &mut panel,
+        vec![
+            egui::Event::PointerMoved(single_rst.center()),
+            egui::Event::PointerButton {
+                pos: single_rst.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos: single_rst.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ],
+    );
+    assert!(
+        rst_out.commands.iter().any(|c| matches!(
+            c,
+            StageCommand::WindowPinAction(WindowPinCommand::RestoreWindow { hwnd: 1001 })
+        )),
+        "点击右栏还原应发出 RestoreWindow(1001)，实际 {:?}",
+        rst_out.commands
+    );
+
+    let restore_btn = rect_of(&sel_full, "全部恢复").expect("全部恢复按钮");
+    let (_, click_out) = run_ui(
+        &mut panel,
+        vec![
+            egui::Event::PointerMoved(restore_btn.center()),
+            egui::Event::PointerButton {
+                pos: restore_btn.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            egui::Event::PointerButton {
+                pos: restore_btn.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ],
+    );
+    assert!(
+        click_out
+            .commands
+            .iter()
+            .any(|c| matches!(c, StageCommand::WindowPinAction(WindowPinCommand::RestoreAll))),
+        "点击全部恢复应发出 RestoreAll 指令，实际 {:?}",
+        click_out.commands
+    );
+
+    // 切入图钉设置子视图并按 step_back 返回
+    panel.toolbox_state.on_header_right_click();
+    assert_eq!(panel.toolbox_state.header_title(), "图钉设置");
+    let (cfg_full, _) = run_ui(&mut panel, vec![]);
+    let cfg_texts = grab_all_texts(&cfg_full);
+    assert!(
+        cfg_texts.iter().any(|t| t == "Alt+T"),
+        "设置页应展示默认全局置顶快捷键 Alt+T，实际 {cfg_texts:?}"
+    );
+    assert!(panel.toolbox_state.step_back());
+    assert_eq!(panel.toolbox_state.header_title(), "窗口图钉");
 }

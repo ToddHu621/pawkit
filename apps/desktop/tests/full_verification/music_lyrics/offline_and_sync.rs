@@ -180,8 +180,8 @@ fn paw_cushion_tail_clearance_11_tabs_and_song_id_lyrics() {
     std::env::set_var("PEEKO_DATA_DIR", &temp_dir);
 
     // 1. 验证 15 页签拆分（含无线外设页、自选行情页与百宝袋小工具箱页）、循环 prev/next、以及旧配置向后兼容别名
-    assert_eq!(PawTab::ALL.len(), 15);
-    assert_eq!(PawTab::CORE_PRESET.len(), 10);
+    assert_eq!(PawTab::ALL.len(), 16);
+    assert_eq!(PawTab::CORE_PRESET.len(), 11);
     assert_eq!(PawTab::Music.prev(), PawTab::Toolbox);
     assert_eq!(PawTab::Toolbox.next(), PawTab::Music);
     assert_eq!(
@@ -340,12 +340,14 @@ fn paw_cushion_tail_clearance_11_tabs_and_song_id_lyrics() {
     renderer.paw_panel.open = true;
     renderer.paw_panel.panel_t = 1.0;
 
-    let mut settings = Settings::default();
-    settings.stage_scale = 0.65;
-    settings.office_mode = false;
-    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
-    settings.lyrics_network_enabled = false;
-    settings.paw_enabled_tabs = PawTab::ALL.to_vec();
+    let settings = Settings {
+        stage_scale: 0.65,
+        office_mode: false,
+        paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
+        lyrics_network_enabled: false,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        ..Settings::default()
+    };
     let media_with_id = MediaSnapshot {
         title: "在那之后".into(),
         artist: "缪礼丞/Mikey-18/Tiko".into(),
@@ -433,6 +435,7 @@ fn paw_cushion_tail_clearance_11_tabs_and_song_id_lyrics() {
             PawTab::Care => "养护",
             PawTab::Wireless => "无线",
             PawTab::Stock => "行情",
+            PawTab::Perf => "性能",
             PawTab::Toolbox => "小工具",
         };
         assert!(
@@ -613,12 +616,14 @@ fn paw_cushion_tail_clearance_11_tabs_and_song_id_lyrics() {
     std::thread::sleep(Duration::from_millis(80));
     assert_eq!(lyr_svc.network_requests_count(), 0);
 
-    let mut app_settings = Settings::default();
-    app_settings.auto_schedule = false;
-    app_settings.lyrics_network_enabled = false;
-    app_settings.wechat_flash_enabled = false;
-    app_settings.weather_enabled = false;
-    app_settings.bluetooth_battery_remind = false;
+    let app_settings = Settings {
+        auto_schedule: false,
+        lyrics_network_enabled: false,
+        wechat_flash_enabled: false,
+        weather_enabled: false,
+        bluetooth_battery_remind: false,
+        ..Settings::default()
+    };
     let app_ctx = egui::Context::default();
     let mut app = CompanionApp::new(&app_ctx, app_settings, false).unwrap();
     assert!(!app.settings.lyrics_network_enabled);
@@ -672,9 +677,11 @@ fn top_fixed_opacity_no_roam_pause_honest_messenger_and_stale_lyrics_guard() {
     // 1. 顶部固定模式逐帧顺序（prepare_frame -> render_top_fixed）透明度恒为 1.0 且停止无效重绘
     let top_ctx = egui::Context::default();
     install_fonts_and_theme(&top_ctx);
-    let mut top_settings = Settings::default();
-    top_settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    top_settings.paw_visibility = PawVisibility::Always;
+    let top_settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_visibility: PawVisibility::Always,
+        ..Settings::default()
+    };
     let mut top_daily = DailyState::load("2026-11-17");
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});

@@ -518,11 +518,16 @@ mod tests {
         let pack_dir = root.join(folder);
         std::fs::create_dir_all(pack_dir.join("keys")).unwrap();
         std::fs::write(pack_dir.join("props.png"), b"png").unwrap();
-        let mut manifest = PetPackManifest::default();
-        manifest.id = id.into();
-        manifest.author = author.into();
-        manifest.profile.name = name.into();
-        manifest.profile.breed = breed.into();
+        let manifest = PetPackManifest {
+            id: id.into(),
+            author: author.into(),
+            profile: PetProfile {
+                name: name.into(),
+                breed: breed.into(),
+                ..PetProfile::default()
+            },
+            ..PetPackManifest::default()
+        };
         std::fs::write(
             pack_dir.join(MANIFEST_FILE),
             serde_json::to_vec(&manifest).unwrap(),
@@ -648,8 +653,10 @@ mod tests {
 
         for bad in bad_paths {
             // props_file
-            let mut m = PetPackManifest::default();
-            m.props_file = bad.into();
+            let m = PetPackManifest {
+                props_file: bad.into(),
+                ..PetPackManifest::default()
+            };
             std::fs::write(pack_dir.join(MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
             assert!(
                 load_petpack_from_dir(&pack_dir).is_err(),
@@ -657,8 +664,10 @@ mod tests {
             );
 
             // keys_dir
-            let mut m = PetPackManifest::default();
-            m.keys_dir = bad.into();
+            let m = PetPackManifest {
+                keys_dir: bad.into(),
+                ..PetPackManifest::default()
+            };
             std::fs::write(pack_dir.join(MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
             assert!(
                 load_petpack_from_dir(&pack_dir).is_err(),
@@ -666,8 +675,10 @@ mod tests {
             );
 
             // icon_file
-            let mut m = PetPackManifest::default();
-            m.icon_file = Some(bad.into());
+            let m = PetPackManifest {
+                icon_file: Some(bad.into()),
+                ..PetPackManifest::default()
+            };
             std::fs::write(pack_dir.join(MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
             assert!(
                 load_petpack_from_dir(&pack_dir).is_err(),
@@ -675,24 +686,30 @@ mod tests {
             );
 
             // motion_file / landmarks_file / office_file
-            let mut m = PetPackManifest::default();
-            m.motion_file = bad.into();
+            let m = PetPackManifest {
+                motion_file: bad.into(),
+                ..PetPackManifest::default()
+            };
             std::fs::write(pack_dir.join(MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
             assert!(
                 load_petpack_from_dir(&pack_dir).is_err(),
                 "motion_file `{bad}` 必须被拒绝"
             );
 
-            let mut m = PetPackManifest::default();
-            m.landmarks_file = bad.into();
+            let m = PetPackManifest {
+                landmarks_file: bad.into(),
+                ..PetPackManifest::default()
+            };
             std::fs::write(pack_dir.join(MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
             assert!(
                 load_petpack_from_dir(&pack_dir).is_err(),
                 "landmarks_file `{bad}` 必须被拒绝"
             );
 
-            let mut m = PetPackManifest::default();
-            m.office_file = Some(bad.into());
+            let m = PetPackManifest {
+                office_file: Some(bad.into()),
+                ..PetPackManifest::default()
+            };
             std::fs::write(pack_dir.join(MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
             assert!(
                 load_petpack_from_dir(&pack_dir).is_err(),

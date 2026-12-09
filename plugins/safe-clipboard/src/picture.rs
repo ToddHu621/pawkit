@@ -139,7 +139,7 @@ pub(super) fn encode_dib(rgba: &RgbaImage) -> Vec<u8> {
     }
     bytes.reserve(rgba.as_raw().len());
     for row in rgba.as_raw().chunks_exact(rgba.width() as usize * 4).rev() {
-        for pixel in row.chunks_exact(4) {
+        for pixel in row.as_chunks::<4>().0 {
             bytes.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
         }
     }

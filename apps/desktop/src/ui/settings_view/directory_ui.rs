@@ -1,5 +1,5 @@
 use super::navigation::{
-    category_for, entry_for, page_for, search_settings, RowKind, SettingGroup, CATEGORIES, PAGES,
+    category_for, page_for, search_settings, RowKind, SettingGroup, CATEGORIES, PAGES,
 };
 use super::overview_ui::SettingsAlert;
 use super::widgets::{paint_row_icon, v2_card_frame, v2_nav_row, v2_row_divider, RowIcon};
@@ -265,7 +265,6 @@ impl SettingsBookUi {
         }
 
         let alerts = self.collect_actionable_alerts(data);
-        let alert_count = alerts.len();
         let has_update_dot = self
             .update_snap
             .has_unignored_update(&data.settings.ignored_update_version);
@@ -287,7 +286,6 @@ impl SettingsBookUi {
                         ui,
                         search_id,
                         focus_search,
-                        alert_count,
                         has_update_dot,
                         pal,
                     )
@@ -343,7 +341,6 @@ impl SettingsBookUi {
         ui: &mut egui::Ui,
         search_id: egui::Id,
         focus_search: bool,
-        alert_count: usize,
         has_update_dot: bool,
         pal: &SettingsPalette,
     ) {
@@ -388,9 +385,11 @@ impl SettingsBookUi {
                         4 => RowIcon::Message,
                         _ => RowIcon::Nav(4),
                     };
-                    let badge = (index == 5 && alert_count > 0).then_some(alert_count);
                     let show_dot = index == 6 && has_update_dot;
-                    if sidebar_nav_item(ui, pal, category.title, icon, selected, badge, show_dot) {
+                    let loc = crate::ui::i18n::active_locale(ui.ctx());
+                    let cat_label =
+                        crate::ui::i18n::localized_category_title(loc, index, category.title);
+                    if sidebar_nav_item(ui, pal, cat_label, icon, selected, show_dot) {
                         if index == 5 {
                             self.navigate_overview();
                         } else {
@@ -421,28 +420,29 @@ impl SettingsBookUi {
             self.office_colors.close();
         }
         let showing_overview = !searching && detail.is_none() && category_index == 5;
+        let loc = crate::ui::i18n::active_locale(ui.ctx());
 
         if searching || detail.is_some() || !self.directory_history.is_empty() {
             let back = if searching {
-                "‹ 返回设置"
+                crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::SettingsBack)
             } else if self
                 .directory_history
                 .last()
                 .is_some_and(|origin| !origin.query.is_empty())
             {
-                "‹ 返回搜索结果"
+                crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::SettingsBackSearch)
             } else if self
                 .directory_history
                 .last()
                 .is_some_and(|origin| origin.detail.is_some())
             {
-                "‹ 返回上一项"
+                crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::SettingsBackPrev)
             } else if self
                 .directory_history
                 .last()
                 .is_some_and(|origin| origin.on_overview)
             {
-                "‹ 概览与外观"
+                crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::SettingsBackOverview)
             } else {
                 ""
             };
@@ -451,8 +451,10 @@ impl SettingsBookUi {
                 let target_cat_title = self
                     .directory_history
                     .last()
-                    .map(|origin| CATEGORIES[category_for(origin.page, origin.detail)].title)
-                    .unwrap_or(category.title);
+                    .map(|origin| {
+                        CATEGORIES[category_for(origin.page, origin.detail)].title_for(loc)
+                    })
+                    .unwrap_or_else(|| category.title_for(loc));
                 fallback_label = format!("‹ {target_cat_title}");
                 &fallback_label
             } else {
@@ -466,20 +468,29 @@ impl SettingsBookUi {
         }
 
         let title = if searching {
-            "搜索结果"
+            crate::ui::i18n::l_loc(loc, "搜索结果", "Search Results")
         } else if let Some(group) = detail {
-            entry_for(group).1
+            group.title_for(loc)
         } else if showing_overview {
-            "概览与外观"
+            crate::ui::i18n::l_loc(loc, "概览与外观", "Overview & Look")
         } else {
-            category.title
+            category.title_for(loc)
         };
         if showing_overview {
             let header_w = ui.available_width().max(120.0);
             let opts = [
-                (SettingsTheme::CreamLight, "浅色"),
-                (SettingsTheme::MochaDark, "深色"),
-                (SettingsTheme::System, "跟随系统"),
+                (
+                    SettingsTheme::CreamLight,
+                    crate::ui::i18n::l_loc(loc, "浅色", "Light"),
+                ),
+                (
+                    SettingsTheme::MochaDark,
+                    crate::ui::i18n::l_loc(loc, "深色", "Dark"),
+                ),
+                (
+                    SettingsTheme::System,
+                    crate::ui::i18n::l_loc(loc, "跟随系统", "Auto"),
+                ),
             ];
             let header_rect = if header_w >= 340.0 {
                 ui.allocate_ui_with_layout(
@@ -505,9 +516,13 @@ impl SettingsBookUi {
                             }
                             if header_w >= 430.0 {
                                 ui.label(
-                                    egui::RichText::new("设置窗口")
-                                        .font(sfont_w(TypeRole::Callout, Weight::Medium))
-                                        .color(pal.muted),
+                                    egui::RichText::new(crate::ui::i18n::l_loc(
+                                        loc,
+                                        "设置窗口",
+                                        "Window",
+                                    ))
+                                    .font(sfont_w(TypeRole::Callout, Weight::Medium))
+                                    .color(pal.muted),
                                 );
                             }
                         });
@@ -565,7 +580,7 @@ impl SettingsBookUi {
         if !searching && detail.is_none() && !showing_overview {
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(category.description)
+                    egui::RichText::new(category.description_for(loc))
                         .font(sfont(TypeRole::Callout))
                         .color(pal.muted),
                 )
@@ -639,17 +654,21 @@ impl SettingsBookUi {
             ui.ctx().request_repaint();
             return;
         }
+        let loc = crate::ui::i18n::active_locale(ui.ctx());
         let mut selected = None;
         v2_card_frame(ui, pal, |ui| {
             for (index, &group) in matches.iter().enumerate() {
                 if index > 0 {
                     v2_row_divider(ui, pal);
                 }
-                let cat_title = CATEGORIES[category_for(page_for(group), Some(group))].title;
-                let label = if group == SettingGroup::PetDisplay && super::office_colors::is_color_query(query) {
-                    "键盘和鼠标配色"
+                let cat_title =
+                    CATEGORIES[category_for(page_for(group), Some(group))].title_for(loc);
+                let label = if group == SettingGroup::PetDisplay
+                    && super::office_colors::is_color_query(query)
+                {
+                    crate::ui::i18n::l_loc(loc, "键盘和鼠标配色", "Keyboard & Mouse Colors")
                 } else {
-                    entry_for(group).1
+                    group.title_for(loc)
                 };
                 let resp = v2_nav_row(
                     ui,
@@ -706,7 +725,6 @@ fn sidebar_nav_item(
     title: &str,
     icon: RowIcon,
     selected: bool,
-    badge_count: Option<usize>,
     show_dot: bool,
 ) -> bool {
     let (rect, response) =
@@ -751,17 +769,7 @@ fn sidebar_nav_item(
         ),
         ink,
     );
-    if let Some(count) = badge_count {
-        let label = count.min(99).to_string();
-        let g = painter.layout_no_wrap(label, sfont(TypeRole::Caption), Color32::WHITE);
-        let bw = (g.size().x + 9.0).max(18.0);
-        let br = Rect::from_center_size(
-            Pos2::new(rect.right() - bw * 0.5 - 6.0, rect.center().y),
-            Vec2::new(bw, 18.0),
-        );
-        painter.rect_filled(br, 9.0, pal.coral);
-        painter.galley(br.center() - g.size() * 0.5, g, Color32::WHITE);
-    } else if show_dot {
+    if show_dot {
         painter.circle_filled(
             Pos2::new(rect.right() - 14.0, rect.center().y),
             3.8,

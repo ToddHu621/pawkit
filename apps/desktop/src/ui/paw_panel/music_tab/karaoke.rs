@@ -38,16 +38,31 @@ pub(in crate::ui::paw_panel) fn paint_music_wave(
     time: f32,
     reduce_motion: bool,
 ) {
+    let live_bands = (!reduce_motion).then(crate::shell::env_sense::live_spectrum_bands).flatten();
     let bar_step = rect.width() / 5.0;
     for (index, rest) in [0.44_f32, 0.86, 0.61, 0.93, 0.55].into_iter().enumerate() {
-        let height = if reduce_motion { rest } else {
+        let height = if reduce_motion {
+            rest
+        } else if let Some(bands) = live_bands {
+            // 将 16 段 WASAPI FFT 对数频带聚合为 5 根直观律动条
+            let slice = match index {
+                0 => &bands[0..3],
+                1 => &bands[3..6],
+                2 => &bands[6..9],
+                3 => &bands[9..12],
+                _ => &bands[12..16],
+            };
+            let avg = slice.iter().sum::<f32>() / slice.len() as f32;
+            (0.22 + avg * 0.78).clamp(0.22, 1.0)
+        } else {
             let phase = index as f32 * 1.36;
             0.31 + 0.61 * (0.5 + 0.5 * (time * 5.5 + phase).sin())
         };
         let center = Pos2::new(rect.left() + (index as f32 + 0.5) * bar_step, rect.center().y);
         painter.rect_filled(
             Rect::from_center_size(center, Vec2::new(bar_step * 0.55, height * rect.height())),
-            bar_step * 0.28, ink,
+            bar_step * 0.28,
+            ink,
         );
     }
 }

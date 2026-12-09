@@ -294,6 +294,9 @@ Section "安装"
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File /oname=$INSTDIR\$AppExe "${SOURCE_EXE}"
+  !ifdef SOURCE_CTL_EXE
+    File /oname=$INSTDIR\pawkit-ctl.exe "${SOURCE_CTL_EXE}"
+  !endif
   File "${PROJECT_DIR}\LICENSE"
   File "${PROJECT_DIR}\THIRD_PARTY_NOTICES.md"
 

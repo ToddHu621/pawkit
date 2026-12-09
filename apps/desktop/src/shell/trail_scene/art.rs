@@ -132,17 +132,28 @@ fn sprout(dst: &mut Pixmap, circle: &Path, t: Transform, id: i32, opened: f32, p
     }
 }
 
-fn draw_garden(
-    dst: &mut Pixmap,
-    circle: &Path,
-    garden: &Garden,
-    t: Transform,
+struct GardenView {
     view: [f32; 2],
     dpi: f32,
     dark: bool,
     reduced: bool,
     now: f64,
+}
+
+fn draw_garden(
+    dst: &mut Pixmap,
+    circle: &Path,
+    garden: &Garden,
+    t: Transform,
+    frame: GardenView,
 ) {
+    let GardenView {
+        view,
+        dpi,
+        dark,
+        reduced,
+        now,
+    } = frame;
     if garden.intervals.is_empty() {
         return;
     }
@@ -276,11 +287,13 @@ pub(super) fn render(
             &circle,
             &scene.garden,
             screen,
-            view,
-            dpi,
-            dark,
-            reduced,
-            now,
+            GardenView {
+                view,
+                dpi,
+                dark,
+                reduced,
+                now,
+            },
         );
     }
     if scene.style.paws {

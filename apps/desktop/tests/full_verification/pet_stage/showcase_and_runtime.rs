@@ -100,10 +100,12 @@ fn headless_egui_stage_subpixel_mesh_drawers_and_all_settings_tabs() {
     b.y = 286.0;
     let stage = StageEvaluator::new(atlas, b);
 
-    let mut settings = Settings::default();
-    settings.office_mode = false;
-    settings.stage_scale = 1.0;
-    settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
+    let mut settings = Settings {
+        office_mode: false,
+        stage_scale: 1.0,
+        paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
+        ..Settings::default()
+    };
     let mut daily = DailyState::load("2026-11-13");
     daily.todos.push(TodoItem::new("测试待办".into(), 0b0111_1111));
     let weather = WeatherPairSnapshot::default();
@@ -225,8 +227,10 @@ fn headless_egui_stage_subpixel_mesh_drawers_and_all_settings_tabs() {
             renderer.yarn_subtab = subtab;
             let mut d = Some(drawer);
             let mut b_none = None;
-            let mut raw = egui::RawInput::default();
-            raw.predicted_dt = 0.15;
+            let raw = egui::RawInput {
+                predicted_dt: 0.15,
+                ..Default::default()
+            };
             let _ = ctx.run(raw, |ctx| {
                 let out = renderer.render(
                     ctx,
@@ -542,8 +546,10 @@ fn installed_petpacks_refresh_and_only_the_latest_load_can_switch_the_cat() {
     if let Some(landmarks) = &assets.landmarks_json {
         std::fs::copy(landmarks, pack_dir.join("landmarks.json")).unwrap();
     }
-    let mut manifest = PetPackManifest::default();
-    manifest.id = "orange-tabby-real-walk".into();
+    let mut manifest = PetPackManifest {
+        id: "orange-tabby-real-walk".into(),
+        ..Default::default()
+    };
     manifest.profile.name = "后台角色包测试".into();
     std::fs::write(pack_dir.join(MANIFEST_FILE), serde_json::to_vec(&manifest).unwrap()).unwrap();
     let installed_dir = pack_dir.to_string_lossy().into_owned();
@@ -832,7 +838,7 @@ fn canonical_five_hub_showcase_flows_stationary_props_and_runtime_resilience() {
         }
         let semi = stage
             .current_pixels
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|px| (25..=220).contains(&px[3]))
             .count();
         max_showcase_semi = max_showcase_semi.max(semi);

@@ -131,10 +131,13 @@ impl PawPanelState {
         }
 
         let dock_cy = panel_rect.bottom() - 13.5 * d_s;
-        let avail_w = (panel_rect.width() - 82.0 * d_s).max(60.0 * d_s);
+        let side_clearance = (42.0 * d_s).max(42.0);
+        let avail_w = (panel_rect.width() - side_clearance * 2.0).max(60.0 * d_s);
         let count = slots.len().max(1) as f32;
-        let slot_gap = 1.5 * d_s;
-        let max_cell_w = ((avail_w - slot_gap * (count - 1.0)) / count).clamp(15.0 * d_s, 25.0 * d_s);
+        let slot_gap = if count > 15.0 { 1.2 * d_s } else { 1.5 * d_s };
+        let min_cell_w = if count > 15.0 { 13.5 * d_s } else { 15.0 * d_s };
+        let max_cell_w =
+            ((avail_w - slot_gap * (count - 1.0)) / count).clamp(min_cell_w, 25.0 * d_s);
         let cell_h = 19.0 * d_s;
         let total_dock_w = max_cell_w * count + slot_gap * (count - 1.0);
 

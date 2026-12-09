@@ -70,6 +70,7 @@ fn ai_quota_concentric_rings_multi_account_settings_and_commands_work_end_to_end
             local_tokens: Some(AiLocalTokenSummary {
                 today_tokens: 142_500,
                 week_tokens: 3_800_000,
+                ..Default::default()
             }),
         }),
     );
@@ -487,11 +488,12 @@ fn ordinary_user_recursive_stress_12_tabs_5_ai_accounts_otp_privacy_care_and_820
     .expect("应反序列化旧版 11 页签配置");
     assert!(legacy_all.migrate_legacy());
     legacy_all.sanitize();
-    assert_eq!(legacy_all.paw_enabled_tabs.len(), 14);
+    assert_eq!(legacy_all.paw_enabled_tabs.len(), 15);
     assert!(legacy_all.paw_enabled_tabs.contains(&PawTab::AiQuota));
     assert!(legacy_all.paw_enabled_tabs.contains(&PawTab::Wireless));
+    assert!(legacy_all.paw_enabled_tabs.contains(&PawTab::Perf));
     assert!(legacy_all.paw_enabled_tabs.contains(&PawTab::Toolbox));
-    assert_eq!(Settings::default().paw_enabled_tabs.len(), 10);
+    assert_eq!(Settings::default().paw_enabled_tabs.len(), 11);
 
     let ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&ctx);
@@ -519,14 +521,16 @@ fn ordinary_user_recursive_stress_12_tabs_5_ai_accounts_otp_privacy_care_and_820
 
     // 1. 12 页签全开跨缩放 (0.65 / 1.0 / 1.25) + 待处理提醒铃铛 + 窄窗贴边 (EdgeDock) 零溢出与滚轮切页验证
     for &scale in &[0.65_f32, 1.0, 1.25] {
-        let mut settings = Settings::default();
-        settings.stage_scale = scale;
-        settings.office_mode = false;
-        settings.paw_anchor_mode = pawkit::config::PawAnchorMode::BesideCat;
-        settings.paw_reduce_motion = true;
-        settings.paw_enabled_tabs = PawTab::ALL.to_vec();
-        settings.paw_default_tab = PawTab::Clipboard;
-        settings.desktop_skin = DesktopSkinPreset::SakuraMist;
+        let mut settings = Settings {
+            stage_scale: scale,
+            office_mode: false,
+            paw_anchor_mode: pawkit::config::PawAnchorMode::BesideCat,
+            paw_reduce_motion: true,
+            paw_enabled_tabs: PawTab::ALL.to_vec(),
+            paw_default_tab: PawTab::Clipboard,
+            desktop_skin: DesktopSkinPreset::SakuraMist,
+            ..Settings::default()
+        };
         let mut daily = DailyState::default();
         let mut active_drawer = None;
         let mut bubble = None;
@@ -709,10 +713,12 @@ fn ordinary_user_recursive_stress_12_tabs_5_ai_accounts_otp_privacy_care_and_820
         egui::Pos2::ZERO,
         egui::vec2(placement.win_w_pt, placement.win_h_pt),
     );
-    let mut ai_settings = Settings::default();
-    ai_settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    ai_settings.paw_reduce_motion = true;
-    ai_settings.paw_enabled_tabs = PawTab::ALL.to_vec();
+    let mut ai_settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_reduce_motion: true,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        ..Settings::default()
+    };
     ai_settings.ai_quota.enabled = true;
     let accs: Vec<AiAccount> = [
         ("acc-1", AiProvider::Relay, "公司主力中转站 Sub2API"),
@@ -776,6 +782,7 @@ fn ordinary_user_recursive_stress_12_tabs_5_ai_accounts_otp_privacy_care_and_820
                 local_tokens: Some(AiLocalTokenSummary {
                     today_tokens: 185_000,
                     week_tokens: 1_240_000,
+                    ..Default::default()
                 }),
             },
             reason: "网络波动已回退缓存".into(),
@@ -792,6 +799,7 @@ fn ordinary_user_recursive_stress_12_tabs_5_ai_accounts_otp_privacy_care_and_820
             local_tokens: Some(AiLocalTokenSummary {
                 today_tokens: 42_500,
                 week_tokens: 310_000,
+                ..Default::default()
             }),
         }),
     );
@@ -958,9 +966,11 @@ fn ordinary_user_recursive_stress_12_tabs_5_ai_accounts_otp_privacy_care_and_820
     );
 
     // 3. 护理页 0 天口粮绝不误标『余粮充足』，且默认 6 项护理任务全部可达
-    let mut care_settings = Settings::default();
-    care_settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    care_settings.paw_reduce_motion = true;
+    let mut care_settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_reduce_motion: true,
+        ..Settings::default()
+    };
     care_settings.food.enabled = false;
     care_settings.food.opened_date = "2020-01-01".into();
     assert_eq!(care_settings.care_tasks.len(), 6);
@@ -1092,9 +1102,11 @@ fn ordinary_user_recursive_stress_12_tabs_5_ai_accounts_otp_privacy_care_and_820
         is_messenger_alert: false,
     };
     otp_panel.sync_active_bubble(Some(&otp_bubble), false, None);
-    let mut otp_settings = Settings::default();
-    otp_settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    otp_settings.paw_reduce_motion = true;
+    let mut otp_settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_reduce_motion: true,
+        ..Settings::default()
+    };
     otp_settings.mail_otp.enabled = true;
     let mut banner_frame = None;
     for _ in 0..3 {

@@ -286,6 +286,10 @@ pub fn inspect_hook_target_at(
     let installed = !managed_cmds.is_empty();
     let health_note = if installed && !managed_cmds.iter().any(|c| c == &expected_cmd) {
         Some("程序路径已变更，建议重新安装".into())
+    } else if installed && matches!(target, HookTarget::ClaudeCode | HookTarget::WorkBuddy | HookTarget::Codex)
+        && v.pointer("/hooks/PostToolUse").is_none_or(|hooks| !hooks.to_string().contains(PAWKIT_HOOK_MARKER))
+    {
+        Some("重新接入后可同步问题处理状态".into())
     } else {
         None
     };
@@ -324,13 +328,20 @@ pub fn install_hook_target_at(
         HookTarget::ClaudeCode | HookTarget::WorkBuddy | HookTarget::QwenCode => {
             let hooks = ensure_hooks_map(&mut root);
             for event in [
-                "SessionStart",
                 "UserPromptSubmit",
                 "PermissionRequest",
                 "Notification",
                 "Stop",
             ] {
                 push_matcher_hook(hooks, event, &cmd);
+            }
+            if matches!(target, HookTarget::ClaudeCode | HookTarget::WorkBuddy) {
+                for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
+                    push_filtered_hook(hooks, event, "AskUserQuestion", &cmd);
+                }
+            }
+            if target == HookTarget::ClaudeCode {
+                push_matcher_hook(hooks, "StopFailure", &cmd);
             }
         }
         HookTarget::Cursor => {
@@ -345,17 +356,20 @@ pub fn install_hook_target_at(
         HookTarget::Codex => {
             let hooks = ensure_hooks_map(&mut root);
             for event in [
-                "SessionStart",
                 "UserPromptSubmit",
                 "PermissionRequest",
+                "Interrupt",
                 "Stop",
             ] {
                 push_matcher_hook(hooks, event, &cmd);
             }
+            for event in ["PreToolUse", "PostToolUse"] {
+                push_filtered_hook(hooks, event, "request_user_input|functions.request_user_input|functions.request_user_input_async", &cmd);
+            }
         }
         HookTarget::GeminiCli => {
             let hooks = ensure_hooks_map(&mut root);
-            for event in ["SessionStart", "BeforeAgent", "AfterAgent", "Notification"] {
+            for event in ["BeforeAgent", "AfterAgent", "Notification"] {
                 push_matcher_hook(hooks, event, &cmd);
             }
         }
@@ -449,8 +463,12 @@ fn ensure_hooks_map(root: &mut Map<String, Value>) -> &mut Map<String, Value> {
 }
 
 fn push_matcher_hook(hooks: &mut Map<String, Value>, event: &str, cmd: &str) {
+    push_filtered_hook(hooks, event, "*", cmd);
+}
+
+fn push_filtered_hook(hooks: &mut Map<String, Value>, event: &str, matcher: &str, cmd: &str) {
     let entry = json!({
-        "matcher": "*",
+        "matcher": matcher,
         "hooks": [
             {
                 "type": "command",
@@ -573,6 +591,7 @@ pub struct NormalizedHookForward {
     pub title: Option<String>,
     pub cwd: Option<String>,
     pub reason: Option<String>,
+    pub notice: Option<crate::notice::SessionNotice>,
 }
 
 /// 将外部 AI 平台 Hook 传入的原生 JSON 负载归一化为 Pawkit `ai_session` 协议事件。
@@ -583,6 +602,7 @@ pub fn normalize_external_hook_payload(
     source: &str,
     raw_json: &str,
 ) -> Option<NormalizedHookForward> {
+    use crate::notice::{SessionNotice, SessionNoticeKind as Kind};
     let v: Value = serde_json::from_str(raw_json.trim()).ok()?;
     let obj = v.as_object()?;
 
@@ -626,7 +646,10 @@ pub fn normalize_external_hook_payload(
     let event_lower = raw_event.trim().to_ascii_lowercase();
 
     // 子代理停止事件绝不误关主会话
-    if matches!(event_lower.as_str(), "subagentstop" | "subagent_stop") {
+    if matches!(event_lower.as_str(), "subagentstop" | "subagent_stop")
+        || obj.get("agent_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+        || obj.get("isSidechain").and_then(Value::as_bool) == Some(true)
+    {
         return None;
     }
 
@@ -663,16 +686,31 @@ pub fn normalize_external_hook_payload(
         return None;
     }
 
-    let event = if is_interrupt
+    let asks_user = matches!(tool_name.to_ascii_lowercase().as_str(),
+        "askuserquestion" | "ask_user" | "request_user_input" | "functions.request_user_input"
+        | "functions.request_user_input_async");
+    let request_id = first_non_empty_str(obj, &["tool_use_id", "request_id", "call_id", "item_id"]);
+    let event = if matches!(
+        event_lower.as_str(),
+        "posttooluse" | "post_tool_use" | "posttoolusefailure" | "post_tool_use_failure"
+    ) && asks_user
+        && request_id
+            .as_deref()
+            .is_some_and(crate::model::validate_thread_id)
+    {
+        "request_resolved"
+    } else if is_interrupt
         || matches!(
             stop_reason_lower.as_str(),
             "aborted" | "cancelled" | "canceled" | "interrupted" | "error" | "failed"
-        ) {
-        "turn_aborted"
-    } else if tool_name.eq_ignore_ascii_case("AskUserQuestion")
-        || tool_name.eq_ignore_ascii_case("ask_user")
+        )
     {
+        "turn_aborted"
+    } else if asks_user && matches!(event_lower.as_str(), "pretooluse" | "pre_tool_use" | "permissionrequest" | "permission_request" | "beforetoolapproval") {
         "question_pending"
+    } else if matches!(event_lower.as_str(), "pretooluse" | "pre_tool_use" | "sessionstart" | "session_start") {
+        // Neither a generic tool invocation nor starting a client is the start of a turn.
+        return None;
     } else {
         classify_hook_event_name(&event_lower, &notification_type, obj)?
     };
@@ -708,12 +746,11 @@ pub fn normalize_external_hook_payload(
             "turn_id",
             "turnId",
             "turn-id",
+            "prompt_id",
             "generation_id",
-            "invocation_id",
-            "request_id",
         ],
     )
-    .map(|s| truncate_chars(&s, 120));
+    .filter(|s| crate::model::validate_thread_id(s));
 
     let raw_title = first_non_empty_str(
         obj,
@@ -733,21 +770,45 @@ pub fn normalize_external_hook_payload(
         })
         .filter(|s| !s.is_empty());
 
-    let reason = if matches!(event, "approval_required" | "question_pending") {
-        first_non_empty_str(obj, &["reason", "question", "message"])
-            .or_else(|| {
-                v.pointer("/tool_input/questions/0/question")
-                    .or_else(|| v.pointer("/tool_input/question"))
-                    .or_else(|| v.pointer("/tool_input/command"))
-                    .and_then(|x| x.as_str())
-                    .map(str::to_string)
-            })
-            .or_else(|| (!tool_name.is_empty()).then_some(format!("等待批准工具: {tool_name}")))
-            .map(|s| truncate_chars(&s, 120))
-            .filter(|s| !s.is_empty())
-    } else {
-        None
+    let tid = turn_id.as_deref();
+    let rid = request_id.as_deref();
+    let mut notice = match event {
+        "turn_complete" => {
+            let final_field = match (provider, event_lower.as_str()) {
+                (AgentProvider::Codex, "stop" | "agent-turn-complete" | "agent_turn_complete" | "turn_complete") => {
+                    v.get("last_assistant_message").or_else(|| v.get("last-assistant-message"))
+                }
+                (AgentProvider::ClaudeCode, "stop") => v.get("last_assistant_message"),
+                (AgentProvider::GeminiCli, "afteragent" | "after_agent")
+                    if obj.get("stop_hook_active").and_then(Value::as_bool) != Some(true) => v.get("prompt_response"),
+                _ => None,
+            };
+            Some(
+                SessionNotice::new(Kind::Completed, tid, None)
+                    .with_completed_reply(final_field.and_then(Value::as_str)),
+            )
+        }
+        "question_pending" => {
+            let question = if asks_user { v.get("tool_input").unwrap_or(&v) } else { &v };
+            Some(SessionNotice::question(tid, rid, question))
+        }
+        "approval_required" => Some(SessionNotice::new(Kind::Approval, tid, rid)),
+        "request_resolved" => Some(SessionNotice::new(Kind::Resolved, tid, rid)),
+        "turn_aborted" => {
+            let failed = matches!(stop_reason_lower.as_str(), "error" | "failed")
+                || matches!(event_lower.as_str(), "stopfailure" | "stop_failure" | "turn_failed");
+            Some(SessionNotice::new(if failed { Kind::Failed } else { Kind::Interrupted }, tid, None))
+        }
+        _ => None,
     };
+    if let Some(notice) = &mut notice {
+        if !crate::model::validate_thread_id(&raw_thread_id) || raw_thread_id.starts_with("wpn-") {
+            notice.turn_id = None;
+            notice.request_id = None;
+            notice.clear_all_content();
+        }
+    }
+    let reason = notice.as_ref().filter(|notice| notice.kind.is_pending()).map(|n| n.kind.label().into());
 
     Some(NormalizedHookForward {
         provider,
@@ -757,6 +818,7 @@ pub fn normalize_external_hook_payload(
         title,
         cwd,
         reason,
+        notice,
     })
 }
 
@@ -793,19 +855,9 @@ fn classify_hook_event_name(
         | "postcascaderesponse" | "turn_complete" | "turncomplete" | "task_complete"
         | "agent-turn-complete" | "agent_turn_complete" | "completed" => Some("turn_complete"),
         "turn_aborted" | "turnaborted" | "cancel" | "cancelled" | "canceled" | "abort"
+        | "interrupt" | "stopfailure" | "stop_failure" | "turn_failed"
         | "sessionend" | "session_end" => Some("turn_aborted"),
-        "" => {
-            // 无显式事件名时按通知类型或最后回答字段合理回退
-            if !notification_type.is_empty() {
-                classify_notification_event(notification_type, obj)
-            } else if obj.contains_key("last-assistant-message")
-                || obj.contains_key("response")
-            {
-                Some("turn_complete")
-            } else {
-                None
-            }
-        }
+        "" if !notification_type.is_empty() => classify_notification_event(notification_type, obj),
         _ => None,
     }
 }
@@ -850,17 +902,6 @@ fn classify_notification_event(
         && !msg.contains('？')
     {
         return None;
-    }
-
-    if msg.contains("question")
-        || msg.contains("elicitation")
-        || msg.contains("ask_user")
-        || msg.contains('?')
-        || msg.contains('？')
-        || msg.contains("提问")
-        || msg.contains("请确认")
-    {
-        return Some("question_pending");
     }
 
     None
@@ -1026,11 +1067,12 @@ mod tests {
         // 2. Claude Code AskUserQuestion -> question_pending
         let ask = normalize_external_hook_payload(
             "claude_code",
-            r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","session_id":"sess-2","tool_input":{"questions":[{"question":"选择方案 A 还是 B？"}]}}"#,
+            r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","session_id":"sess-2","tool_use_id":"tool-2","tool_input":{"questions":[{"question":"选择方案 A 还是 B？"}]}}"#,
         )
         .unwrap();
         assert_eq!(ask.event, "question_pending");
-        assert_eq!(ask.reason.as_deref(), Some("选择方案 A 还是 B？"));
+        assert_eq!(ask.reason.as_deref(), Some("等你回复"));
+        assert_eq!(ask.notice.unwrap().text.as_deref(), Some("选择方案 A 还是 B？"));
 
         // 3. SubagentStop 被忽略
         assert_eq!(
@@ -1139,6 +1181,50 @@ mod tests {
     }
 
     #[test]
+    fn previews_take_only_final_and_explicit_wait_fields() {
+        use crate::notice::SessionNoticeKind as Kind;
+        let gemini = normalize_external_hook_payload("gemini_cli", r#"{
+            "hook_event_name":"AfterAgent","session_id":"gem-stable","turn_id":"gem-turn",
+            "prompt":"私有用户提示","prompt_response":"**报告完成**。还要继续吗？"
+        }"#).unwrap().notice.unwrap();
+        assert_eq!(gemini.kind, Kind::Completed);
+        assert_eq!(gemini.text.as_deref(), Some("报告完成。还要继续吗？"));
+        let claude = normalize_external_hook_payload("claude_code", r#"{
+            "hook_event_name":"Stop","session_id":"cl-1","prompt_id":"prompt-1",
+            "last_assistant_message":"正文。"
+        }"#).unwrap().notice.unwrap();
+        assert_eq!(claude.turn_id.as_deref(), Some("prompt-1"));
+        assert_eq!(claude.text.as_deref(), Some("正文。"));
+        let resolved = normalize_external_hook_payload("claude_code", r#"{
+            "hook_event_name":"PostToolUse","session_id":"cl-1","prompt_id":"prompt-1",
+            "tool_name":"AskUserQuestion","tool_use_id":"req-1","tool_response":{"answer":"私有答案"}
+        }"#).unwrap().notice.unwrap();
+        assert_eq!(resolved.kind, Kind::Resolved);
+        assert_eq!(resolved.request_id.as_deref(), Some("req-1"));
+        assert!(resolved.text.is_none());
+        let resolved_fail = normalize_external_hook_payload("claude_code", r#"{
+            "hook_event_name":"PostToolUseFailure","session_id":"cl-1","prompt_id":"prompt-1",
+            "tool_name":"AskUserQuestion","tool_use_id":"req-2","is_interrupt":true,"status":"failed"
+        }"#).unwrap();
+        assert_eq!(resolved_fail.event, "request_resolved");
+        let resolved_fail_notice = resolved_fail.notice.unwrap();
+        assert_eq!(resolved_fail_notice.kind, Kind::Resolved);
+        assert_eq!(resolved_fail_notice.request_id.as_deref(), Some("req-2"));
+
+        let dir = TempHookDir::new("no-session-start");
+        for target in [HookTarget::ClaudeCode, HookTarget::Codex, HookTarget::GeminiCli] {
+            let cfg = dir.0.join(format!("{}.json", target.provider().id_str()));
+            install_hook_target_at(target, &cfg, Path::new(r"C:\Pawkit\pawkit.exe")).unwrap();
+            let raw = std::fs::read_to_string(&cfg).unwrap();
+            assert!(!raw.contains("SessionStart"), "{target:?} should not register dead SessionStart hook");
+        }
+
+        assert!(normalize_external_hook_payload("gemini_cli", r#"{
+            "hook_event_name":"Notification","type":"info","message":"需要我继续吗？"
+        }"#).is_none());
+    }
+
+    #[test]
     fn claude_notification_ignores_idle_prompt_auth_success_and_maps_permission_elicitation_and_windsurf_pre_prompt() {
         // 1. Claude Code idle_prompt / away_summary / auth_success / elicitation_complete -> None
         for ignored_payload in [
@@ -1191,5 +1277,27 @@ mod tests {
         assert_eq!(ws_pre.event, "turn_started");
         assert_eq!(ws_pre.thread_id, "traj-42");
         assert_eq!(ws_pre.title.as_deref(), Some("重构通知中心"));
+    }
+
+    #[test]
+    fn codex_and_claude_stop_hooks_extract_trailing_explicit_summary_past_1000_chars() {
+        let long_body = "详细分析步骤与代码定位记录。".repeat(120);
+        let msg = format!("{long_body}\n小兜：重构完成，全部测试通过");
+        let payload = serde_json::json!({
+            "hook_event_name": "Stop",
+            "session_id": "codex-long-1",
+            "turn_id": "turn-88",
+            "cwd": "D:/work/pawkit",
+            "last_assistant_message": msg,
+        })
+        .to_string();
+        let fwd = normalize_external_hook_payload("codex", &payload)
+            .expect("codex stop payload must normalize");
+        let notice = fwd.notice.expect("stop hook must carry SessionNotice");
+        assert_eq!(
+            notice.explicit_summary.as_deref(),
+            Some("重构完成，全部测试通过")
+        );
+        assert!(notice.text.is_some());
     }
 }

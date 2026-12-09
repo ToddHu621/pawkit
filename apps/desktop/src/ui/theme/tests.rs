@@ -643,8 +643,10 @@ mod skin_tests {
 
         // 验证 Context 临时主题覆写与 resolve_effective_desktop_skin 回退逻辑
         let ctx = egui::Context::default();
-        let mut settings = crate::config::Settings::default();
-        settings.desktop_skin = DesktopSkinPreset::WarmPorcelain;
+        let mut settings = crate::config::Settings {
+            desktop_skin: DesktopSkinPreset::WarmPorcelain,
+            ..Default::default()
+        };
         assert!(!is_custom_theme_active(&ctx));
 
         let custom_pack = PawThemePack {
@@ -685,5 +687,27 @@ mod skin_tests {
         assert!(!is_custom_theme_active(&ctx));
         let fallback = resolve_effective_desktop_skin(&ctx, &settings, 12 * 60, false);
         assert_eq!(fallback, DesktopSkinPalette::warm_porcelain());
+    }
+
+    #[test]
+    fn audit_color_contrast_auto_corrects_low_contrast_accent_to_wcag_target() {
+        use crate::ui::theme::{audit_color_contrast, wcag_contrast_ratio};
+
+        let white = Color32::WHITE;
+        let pale_yellow = Color32::from_rgb(245, 240, 180);
+        let (fixed, raw_ratio, adjusted) = audit_color_contrast(pale_yellow, white, 4.5);
+        assert!(adjusted, "淡黄在白底上初始对比度不足，应触发自动校正");
+        assert!(raw_ratio < 4.5);
+        assert!(
+            wcag_contrast_ratio(fixed, white) >= 4.5,
+            "自动校正后对比度应达到 4.5:1，实际 {:.2}",
+            wcag_contrast_ratio(fixed, white)
+        );
+
+        let dark_ink = Color32::from_rgb(24, 34, 48);
+        let (unchanged, high_ratio, was_adjusted) = audit_color_contrast(dark_ink, white, 4.5);
+        assert!(!was_adjusted);
+        assert!(high_ratio >= 10.0);
+        assert_eq!(unchanged, dark_ink);
     }
 }

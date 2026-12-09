@@ -1,14 +1,29 @@
 //! 本机 Codex / Claude 会话 JSONL 增量流式扫描器与进程内文件偏移缓存。
 
 use crate::http::{parse_num_flexible, parse_rfc3339_or_epoch, window_label_from_secs};
-use crate::model::{AiLocalTokenSummary, AiProvider, AiQuotaConfig, AiQuotaWindow};
-use chrono::{Local, TimeZone};
+use crate::model::{
+    AiLocalTokenSummary, AiModelTokenUsage, AiProvider, AiQuotaConfig, AiQuotaWindow,
+};
+use crate::pricing::{estimate_cost_usd, short_model_name};
+use chrono::{Local, TimeZone, Timelike, Utc};
 use pawkit_core::fs_util::codex_root_dir;
 use pawkit_core::jsonl_tail::{tail_jsonl_incremental, TailCursor, TailOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
+
+static SYNC_WSL_USAGE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_sync_wsl_usage(enabled: bool) {
+    SYNC_WSL_USAGE.store(enabled, Ordering::Relaxed);
+}
+
+fn utc_hm_from_ts(ts: Option<i64>) -> Option<(u32, u32)> {
+    let dt = Utc.timestamp_opt(ts?, 0).single()?;
+    Some((dt.hour(), dt.minute()))
+}
 
 pub(crate) const MAX_JSONL_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -45,7 +60,7 @@ fn collect_newest_jsonl_files(roots: &[PathBuf], cutoff_ts: i64, limit: usize) -
             walk_jsonl_dir(root, cutoff_ts, 1024, &mut all);
         }
     }
-    all.sort_by(|a, b| b.1.cmp(&a.1));
+    all.sort_by_key(|a| std::cmp::Reverse(a.1));
     all.truncate(limit);
     // 再按时间正序扫描，使最新 `rate_limits` 自然覆盖早期快照
     all.reverse();
@@ -83,10 +98,20 @@ fn walk_jsonl_dir(dir: &Path, cutoff_ts: i64, scan_cap: usize, out: &mut Vec<(Pa
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct CodexTokenEvent {
     line_ts: Option<i64>,
     sig: (u64, u64, u64),
+    model: String,
+    cost_usd: f64,
+}
+
+#[derive(Clone, Debug)]
+struct ClaudeTokenRec {
+    ts: Option<i64>,
+    tokens: u64,
+    model: String,
+    cost_usd: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -111,8 +136,8 @@ pub(crate) struct CodexSessionFileCache {
 pub(crate) struct ClaudeTokenFileCache {
     cursor: TailCursor,
     pub(crate) parsed_offset: u64,
-    named: HashMap<String, (Option<i64>, u64)>,
-    anon: Vec<(Option<i64>, u64)>,
+    named: HashMap<String, ClaudeTokenRec>,
+    anon: Vec<ClaudeTokenRec>,
     #[cfg(test)]
     pub(crate) read_calls: u64,
     #[cfg(test)]
@@ -183,16 +208,20 @@ fn parse_codex_jsonl_line(
     let raw_ts = v.get("timestamp").and_then(parse_rfc3339_or_epoch);
 
     if let Some(last_usage) = v.pointer("/payload/info/last_token_usage") {
-        let inp = last_usage
+        let base_in = last_usage
             .get("input_tokens")
             .and_then(|x| x.as_u64())
-            .unwrap_or(0)
-            .saturating_add(
-                last_usage
-                    .get("cache_write_input_tokens")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0),
-            );
+            .unwrap_or(0);
+        let cache_write = last_usage
+            .get("cache_write_input_tokens")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let cache_read = last_usage
+            .get("cached_input_tokens")
+            .or_else(|| last_usage.get("cache_read_input_tokens"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let inp = base_in.saturating_add(cache_write);
         let out_tok = last_usage
             .get("output_tokens")
             .and_then(|x| x.as_u64())
@@ -202,9 +231,26 @@ fn parse_codex_jsonl_line(
             .and_then(|x| x.as_u64())
             .unwrap_or(0);
         if inp.saturating_add(out_tok) > 0 {
+            let model_raw = v
+                .pointer("/payload/info/model")
+                .or_else(|| v.pointer("/payload/model"))
+                .or_else(|| v.get("model"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("codex");
+            let model = short_model_name(model_raw);
+            let cost_usd = estimate_cost_usd(
+                &model,
+                base_in.saturating_sub(cache_read),
+                out_tok,
+                cache_read,
+                cache_write,
+                utc_hm_from_ts(raw_ts),
+            );
             token_events.push(CodexTokenEvent {
                 line_ts: raw_ts,
                 sig: (total, inp, out_tok),
+                model,
+                cost_usd,
             });
         }
     }
@@ -260,6 +306,9 @@ pub(crate) fn scan_codex_local_sessions_in_roots(
 
     let mut today_tokens = 0u64;
     let mut week_tokens = 0u64;
+    let mut today_cost_usd = 0.0f64;
+    let mut week_cost_usd = 0.0f64;
+    let mut by_model_map: HashMap<String, AiModelTokenUsage> = HashMap::new();
     let mut seen_digests = HashSet::new();
     let mut fallback_windows = Vec::new();
     let codex_needles: [&[u8]; 2] = [b"token_count", b"rate_limits"];
@@ -309,8 +358,20 @@ pub(crate) fn scan_codex_local_sessions_in_roots(
             if seen_digests.insert(ev.sig) {
                 let sum = ev.sig.1.saturating_add(ev.sig.2);
                 week_tokens = week_tokens.saturating_add(sum);
+                week_cost_usd += ev.cost_usd;
+                let m = by_model_map
+                    .entry(ev.model.clone())
+                    .or_insert_with(|| AiModelTokenUsage {
+                        model: ev.model.clone(),
+                        ..Default::default()
+                    });
+                m.week_tokens = m.week_tokens.saturating_add(sum);
+                m.week_cost_usd += ev.cost_usd;
                 if line_ts >= today_start {
                     today_tokens = today_tokens.saturating_add(sum);
+                    today_cost_usd += ev.cost_usd;
+                    m.today_tokens = m.today_tokens.saturating_add(sum);
+                    m.today_cost_usd += ev.cost_usd;
                 }
             }
         }
@@ -330,21 +391,35 @@ pub(crate) fn scan_codex_local_sessions_in_roots(
         }
     }
 
+    let mut by_model: Vec<AiModelTokenUsage> = by_model_map.into_values().collect();
+    by_model.sort_by_key(|m| std::cmp::Reverse(m.week_tokens));
+    by_model.truncate(6);
     let summary = (week_tokens > 0).then_some(AiLocalTokenSummary {
         today_tokens,
         week_tokens,
+        today_cost_usd,
+        week_cost_usd,
+        by_model,
     });
     (summary, fallback_windows)
 }
 
 pub(crate) fn scan_codex_local_sessions(now_ts: i64) -> (Option<AiLocalTokenSummary>, Vec<AiQuotaWindow>) {
-    let Some(root) = codex_root_dir() else {
+    let mut roots = Vec::new();
+    if let Some(root) = codex_root_dir() {
+        roots.push(root.join("sessions"));
+        roots.push(root.join("archived_sessions"));
+    }
+    if SYNC_WSL_USAGE.load(Ordering::Relaxed) {
+        roots.extend(crate::wsl::discover_wsl_tool_roots(&[".codex", "sessions"]));
+        roots.extend(crate::wsl::discover_wsl_tool_roots(&[".codex", "archived_sessions"]));
+    }
+    if roots.is_empty() {
         if let Ok(mut cache) = CODEX_SESSION_CACHE.lock() {
             cache.clear();
         }
         return (None, Vec::new());
-    };
-    let roots = vec![root.join("sessions"), root.join("archived_sessions")];
+    }
     let today_start = Local::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
@@ -359,8 +434,8 @@ pub(crate) fn scan_codex_local_sessions(now_ts: i64) -> (Option<AiLocalTokenSumm
 
 fn parse_claude_jsonl_line(
     line: &str,
-    named: &mut HashMap<String, (Option<i64>, u64)>,
-    anon: &mut Vec<(Option<i64>, u64)>,
+    named: &mut HashMap<String, ClaudeTokenRec>,
+    anon: &mut Vec<ClaudeTokenRec>,
 ) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
         return;
@@ -373,32 +448,50 @@ fn parse_claude_jsonl_line(
     let Some(usage) = v.pointer("/message/usage") else {
         return;
     };
-    let total = usage
+    let in_tok = usage
         .get("input_tokens")
         .and_then(|x| x.as_u64())
-        .unwrap_or(0)
-        .saturating_add(
-            usage
-                .get("cache_read_input_tokens")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0),
-        )
-        .saturating_add(
-            usage
-                .get("cache_creation_input_tokens")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0),
-        )
-        .saturating_add(
-            usage
-                .get("output_tokens")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0),
-        );
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let cache_write = usage
+        .get("cache_creation_input_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let out_tok = usage
+        .get("output_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let total = in_tok
+        .saturating_add(cache_read)
+        .saturating_add(cache_write)
+        .saturating_add(out_tok);
     if total == 0 {
         return;
     }
     let raw_ts = v.get("timestamp").and_then(parse_rfc3339_or_epoch);
+    let model_raw = v
+        .pointer("/message/model")
+        .or_else(|| v.get("model"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("claude-sonnet");
+    let model = short_model_name(model_raw);
+    let cost_usd = estimate_cost_usd(
+        &model,
+        in_tok,
+        out_tok,
+        cache_read,
+        cache_write,
+        utc_hm_from_ts(raw_ts),
+    );
+    let rec = ClaudeTokenRec {
+        ts: raw_ts,
+        tokens: total,
+        model,
+        cost_usd,
+    };
     if let Some(msg_id) = v
         .pointer("/message/id")
         .or_else(|| v.get("uuid"))
@@ -406,16 +499,16 @@ fn parse_claude_jsonl_line(
     {
         match named.get_mut(msg_id) {
             Some(existing) => {
-                if total > existing.1 {
-                    *existing = (raw_ts, total);
+                if rec.tokens > existing.tokens {
+                    *existing = rec;
                 }
             }
             None => {
-                named.insert(msg_id.to_string(), (raw_ts, total));
+                named.insert(msg_id.to_string(), rec);
             }
         }
     } else {
-        anon.push((raw_ts, total));
+        anon.push(rec);
     }
 }
 
@@ -440,8 +533,8 @@ pub(crate) fn scan_claude_local_tokens_in_roots(
 
     for (path, _) in &files {
         let entry = cache.entry(path.clone()).or_default();
-        let mut batch_named: HashMap<String, (Option<i64>, u64)> = HashMap::new();
-        let mut batch_anon: Vec<(Option<i64>, u64)> = Vec::new();
+        let mut batch_named: HashMap<String, ClaudeTokenRec> = HashMap::new();
+        let mut batch_anon: Vec<ClaudeTokenRec> = Vec::new();
         match tail_jsonl_incremental(path, &mut entry.cursor, tail_opts, &claude_needles, |line| {
             parse_claude_jsonl_line(line, &mut batch_named, &mut batch_anon);
         }) {
@@ -450,15 +543,15 @@ pub(crate) fn scan_claude_local_tokens_in_roots(
                     entry.named.clear();
                     entry.anon.clear();
                 }
-                for (msg_id, (raw_ts, total)) in batch_named {
+                for (msg_id, rec) in batch_named {
                     match entry.named.get_mut(&msg_id) {
                         Some(existing) => {
-                            if total > existing.1 {
-                                *existing = (raw_ts, total);
+                            if rec.tokens > existing.tokens {
+                                *existing = rec;
                             }
                         }
                         None => {
-                            entry.named.insert(msg_id, (raw_ts, total));
+                            entry.named.insert(msg_id, rec);
                         }
                     }
                 }
@@ -476,57 +569,95 @@ pub(crate) fn scan_claude_local_tokens_in_roots(
         }
     }
 
-    let mut by_msg: HashMap<&str, (i64, u64)> = HashMap::new();
+    let mut by_msg: HashMap<&str, (i64, u64, &str, f64)> = HashMap::new();
     let mut today_tokens = 0u64;
     let mut week_tokens = 0u64;
+    let mut today_cost_usd = 0.0f64;
+    let mut week_cost_usd = 0.0f64;
+    let mut by_model_map: HashMap<String, AiModelTokenUsage> = HashMap::new();
 
     for (path, _) in &files {
         let Some(entry) = cache.get(path) else {
             continue;
         };
-        for (msg_id, &(raw_ts, total)) in &entry.named {
-            let ts = raw_ts.unwrap_or(entry.cursor.mtime_ts);
+        for (msg_id, rec) in &entry.named {
+            let ts = rec.ts.unwrap_or(entry.cursor.mtime_ts);
             if ts < week_cutoff {
                 continue;
             }
-            let slot = by_msg.entry(msg_id.as_str()).or_insert((ts, total));
-            if total > slot.1 {
-                *slot = (ts, total);
+            let slot = by_msg
+                .entry(msg_id.as_str())
+                .or_insert((ts, rec.tokens, rec.model.as_str(), rec.cost_usd));
+            if rec.tokens > slot.1 {
+                *slot = (ts, rec.tokens, rec.model.as_str(), rec.cost_usd);
             }
         }
-        for &(raw_ts, total) in &entry.anon {
-            let ts = raw_ts.unwrap_or(entry.cursor.mtime_ts);
+        for rec in &entry.anon {
+            let ts = rec.ts.unwrap_or(entry.cursor.mtime_ts);
             if ts < week_cutoff {
                 continue;
             }
-            week_tokens = week_tokens.saturating_add(total);
+            week_tokens = week_tokens.saturating_add(rec.tokens);
+            week_cost_usd += rec.cost_usd;
+            let m = by_model_map
+                .entry(rec.model.clone())
+                .or_insert_with(|| AiModelTokenUsage {
+                    model: rec.model.clone(),
+                    ..Default::default()
+                });
+            m.week_tokens = m.week_tokens.saturating_add(rec.tokens);
+            m.week_cost_usd += rec.cost_usd;
             if ts >= today_start {
-                today_tokens = today_tokens.saturating_add(total);
+                today_tokens = today_tokens.saturating_add(rec.tokens);
+                today_cost_usd += rec.cost_usd;
+                m.today_tokens = m.today_tokens.saturating_add(rec.tokens);
+                m.today_cost_usd += rec.cost_usd;
             }
         }
     }
 
-    for (ts, tok) in by_msg.values() {
+    for (ts, tok, model_name, cost) in by_msg.values() {
         week_tokens = week_tokens.saturating_add(*tok);
+        week_cost_usd += *cost;
+        let m = by_model_map
+            .entry((*model_name).to_owned())
+            .or_insert_with(|| AiModelTokenUsage {
+                model: (*model_name).to_owned(),
+                ..Default::default()
+            });
+        m.week_tokens = m.week_tokens.saturating_add(*tok);
+        m.week_cost_usd += *cost;
         if *ts >= today_start {
             today_tokens = today_tokens.saturating_add(*tok);
+            today_cost_usd += *cost;
+            m.today_tokens = m.today_tokens.saturating_add(*tok);
+            m.today_cost_usd += *cost;
         }
     }
+    let mut by_model: Vec<AiModelTokenUsage> = by_model_map.into_values().collect();
+    by_model.sort_by_key(|m| std::cmp::Reverse(m.week_tokens));
+    by_model.truncate(6);
     (week_tokens > 0).then_some(AiLocalTokenSummary {
         today_tokens,
         week_tokens,
+        today_cost_usd,
+        week_cost_usd,
+        by_model,
     })
 }
 
 pub(crate) fn scan_claude_local_tokens(now_ts: i64) -> Option<AiLocalTokenSummary> {
-    let Some(base) = claude_code_dir() else {
-        if let Ok(mut cache) = CLAUDE_TOKEN_CACHE.lock() {
-            cache.clear();
+    let mut roots = Vec::new();
+    if let Some(base) = claude_code_dir() {
+        let projects = base.join("projects");
+        if projects.is_dir() {
+            roots.push(projects);
         }
-        return None;
-    };
-    let projects = base.join("projects");
-    if !projects.is_dir() {
+    }
+    if SYNC_WSL_USAGE.load(Ordering::Relaxed) {
+        roots.extend(crate::wsl::discover_wsl_tool_roots(&[".claude", "projects"]));
+    }
+    if roots.is_empty() {
         if let Ok(mut cache) = CLAUDE_TOKEN_CACHE.lock() {
             cache.clear();
         }
@@ -541,5 +672,5 @@ pub(crate) fn scan_claude_local_tokens(now_ts: i64) -> Option<AiLocalTokenSummar
     let mut cache = CLAUDE_TOKEN_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    scan_claude_local_tokens_in_roots(&[projects], now_ts, today_start, &mut cache)
+    scan_claude_local_tokens_in_roots(&roots, now_ts, today_start, &mut cache)
 }

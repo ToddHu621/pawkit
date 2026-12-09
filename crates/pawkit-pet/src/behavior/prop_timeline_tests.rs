@@ -559,12 +559,12 @@ fn walk_to_both_bowls_shares_the_landing_pose_and_finishes_each_action() {
                         action_frames.push(tag.1);
                     }
                 }
-                if stage.behavior.current == activity && phase == Phase::Rest {
-                    if activity == Activity::Drink
-                        || stage.behavior.pose_time() >= EAT_HEAD_LIFT_SECS + 0.4
-                    {
-                        break;
-                    }
+                if stage.behavior.current == activity
+                    && phase == Phase::Rest
+                    && (activity == Activity::Drink
+                        || stage.behavior.pose_time() >= EAT_HEAD_LIFT_SECS + 0.4)
+                {
+                    break;
                 }
                 previous = tag;
             }

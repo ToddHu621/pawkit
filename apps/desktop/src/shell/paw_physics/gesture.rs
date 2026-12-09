@@ -16,6 +16,43 @@ use crate::shell::native_stage::{
 use eframe::egui::{Pos2, Vec2};
 use std::time::Instant;
 
+pub const CENTER_APPROACH_RADIUS_PT: f32 = 24.0;
+pub const CENTER_SNAP_ENGAGE_PT: f32 = 8.0;
+pub const CENTER_SNAP_RELEASE_PT: f32 = 18.0;
+
+/// 拖动顶部/任务栏胶囊靠近屏幕水平中轴时的无文字磁吸反馈快照。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CenterSnapFeedback {
+    pub active: bool,
+    pub proximity: f32,
+    pub snapped: bool,
+    pub snapped_elapsed: f32,
+    pub axis_offset_x_pt: f32,
+}
+
+/// 水平居中磁吸状态机（8pt 吸附 / 18pt 脱手滞回 / 24pt 接近引导区）。
+pub fn step_horizontal_center_snap(
+    raw_x_pt: f32,
+    screen_mid_x_pt: f32,
+    was_snapped: bool,
+) -> (f32, bool, f32, f32) {
+    let dx = screen_mid_x_pt - raw_x_pt;
+    let abs_dx = dx.abs();
+    let snapped = if was_snapped {
+        abs_dx <= CENTER_SNAP_RELEASE_PT
+    } else {
+        abs_dx <= CENTER_SNAP_ENGAGE_PT
+    };
+    if snapped {
+        (screen_mid_x_pt, true, 1.0, 0.0)
+    } else if abs_dx <= CENTER_APPROACH_RADIUS_PT {
+        let proximity = (1.0 - abs_dx / CENTER_APPROACH_RADIUS_PT).clamp(0.0, 1.0);
+        (raw_x_pt, false, proximity, dx)
+    } else {
+        (raw_x_pt, false, 0.0, dx)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PawPressKind {
     Primary,
@@ -23,7 +60,9 @@ pub enum PawPressKind {
 }
 
 #[derive(Clone, Debug)]
+#[derive(Default)]
 pub enum PawGestureState {
+    #[default]
     Idle,
     Pending {
         press_px: (i32, i32),
@@ -46,6 +85,9 @@ pub enum PawGestureState {
         started_near_top: bool,
         started_near_bottom: bool,
         can_snap_bottom: bool,
+        center_snapped: bool,
+        center_snapped_at: Option<Instant>,
+        center_feedback: CenterSnapFeedback,
     },
     Aiming {
         locked_monitor: MonitorWorkArea,
@@ -70,11 +112,6 @@ pub enum PawGestureState {
     },
 }
 
-impl Default for PawGestureState {
-    fn default() -> Self {
-        Self::Idle
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct AimOverlaySnapshot {
@@ -133,11 +170,40 @@ impl PawGestureState {
         matches!(self, Self::Idle)
     }
 
+    /// 若当前处于左键短按等待期（`Pending`），返回距按下时刻的已过时长，供同帧连击合帧判定使用。
+    pub fn pending_primary_elapsed(&self, now: Instant) -> Option<std::time::Duration> {
+        match self {
+            Self::Pending { pressed_at, .. } => Some(now.saturating_duration_since(*pressed_at)),
+            _ => None,
+        }
+    }
+
     pub fn is_active_floating(&self) -> bool {
         matches!(
             self,
             Self::Dragging { .. } | Self::Aiming { .. } | Self::Flying { .. }
         )
+    }
+
+    pub fn center_snap_feedback(&self, now: Instant) -> Option<CenterSnapFeedback> {
+        let Self::Dragging {
+            center_feedback,
+            center_snapped_at,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if !center_feedback.active {
+            return None;
+        }
+        let mut fb = *center_feedback;
+        if fb.snapped {
+            fb.snapped_elapsed = center_snapped_at
+                .map(|at| now.saturating_duration_since(at).as_secs_f32())
+                .unwrap_or(0.0);
+        }
+        Some(fb)
     }
 
     /// A paw strike starts an ordinary, grabbable flight, without a new player launch event.
@@ -310,9 +376,9 @@ impl PawGestureState {
                     } else {
                         (1.0 - ((pull_up - 5.0) / 10.0).clamp(0.0, 1.0)).clamp(0.0, 1.0)
                     }
-                } else if current_local_pt.y <= b.top_snap_y {
-                    1.0
-                } else if *can_snap_bottom && current_local_pt.y >= b.bottom_snap_y {
+                } else if current_local_pt.y <= b.top_snap_y
+                    || (*can_snap_bottom && current_local_pt.y >= b.bottom_snap_y)
+                {
                     1.0
                 } else {
                     0.0
@@ -469,6 +535,9 @@ impl PawGestureState {
                 started_near_top: false,
                 started_near_bottom: false,
                 can_snap_bottom,
+                center_snapped: false,
+                center_snapped_at: None,
+                center_feedback: CenterSnapFeedback::default(),
             };
             return GestureOutcome::EnteredDrag;
         }
@@ -632,6 +701,7 @@ impl PawGestureState {
                 taskbar_target,
             ),
             Self::Dragging { .. } => self.tick_dragging(
+                now,
                 cursor_px,
                 primary_down,
                 secondary_down,
@@ -669,7 +739,7 @@ impl PawGestureState {
                 start_monitor,
             } => {
                 let elapsed = now.saturating_duration_since(*pressed_at).as_secs_f32();
-                let start_ppp = (*start_monitor).scale_factor_x100 as f32 / 100.0;
+                let start_ppp = start_monitor.scale_factor_x100 as f32 / 100.0;
                 let moved_pt = cursor_px
                     .map(|c| {
                         let dx = (c.0 - press_px.0) as f32 / start_ppp.max(0.5);
@@ -705,6 +775,28 @@ impl PawGestureState {
                     } else if near_bottom || (mon_can_snap_bottom && clamped.y >= b.bottom_snap_y) {
                         clamped.y = (b.max_y - 2.0).max(b.min_y);
                     }
+                    let along_dock_bar = near_top
+                        || near_bottom
+                        || clamped.y <= b.top_snap_y
+                        || (mon_can_snap_bottom && clamped.y >= b.bottom_snap_y);
+                    let (center_snapped, center_snapped_at, center_feedback) = if along_dock_bar {
+                        let (snapped_x, snapped, proximity, axis_dx) =
+                            step_horizontal_center_snap(clamped.x, b.w_pt * 0.5, false);
+                        clamped.x = snapped_x.clamp(b.min_x, b.max_x);
+                        (
+                            snapped,
+                            snapped.then_some(now),
+                            CenterSnapFeedback {
+                                active: snapped || proximity > 0.0,
+                                proximity,
+                                snapped,
+                                snapped_elapsed: 0.0,
+                                axis_offset_x_pt: axis_dx,
+                            },
+                        )
+                    } else {
+                        (false, None, CenterSnapFeedback::default())
+                    };
                     *self = Self::Dragging {
                         grab_offset_pt: grab,
                         current_monitor: mon,
@@ -713,6 +805,9 @@ impl PawGestureState {
                         started_near_top: near_top,
                         started_near_bottom: near_bottom,
                         can_snap_bottom: mon_can_snap_bottom,
+                        center_snapped,
+                        center_snapped_at,
+                        center_feedback,
                     };
                     return GestureOutcome::EnteredDrag;
                 }
@@ -752,7 +847,7 @@ impl PawGestureState {
                 start_mode,
                 start_monitor,
             } => {
-                let start_ppp = (*start_monitor).scale_factor_x100 as f32 / 100.0;
+                let start_ppp = start_monitor.scale_factor_x100 as f32 / 100.0;
                 let moved_pt = cursor_px
                     .map(|c| {
                         let dx = (c.0 - press_px.0) as f32 / start_ppp.max(0.5);
@@ -791,6 +886,9 @@ impl PawGestureState {
                             started_near_top: mode_copy == PawAnchorMode::TopFixed,
                             started_near_bottom: mode_copy == PawAnchorMode::Taskbar,
                             can_snap_bottom: mon_can_snap_bottom,
+                            center_snapped: false,
+                            center_snapped_at: None,
+                            center_feedback: CenterSnapFeedback::default(),
                         };
                         return GestureOutcome::EnteredDrag;
                     }
@@ -825,6 +923,7 @@ impl PawGestureState {
     #[allow(clippy::too_many_arguments)]
     fn tick_dragging(
         &mut self,
+        now: Instant,
         cursor_px: Option<(i32, i32)>,
         primary_down: bool,
         secondary_down: bool,
@@ -840,6 +939,9 @@ impl PawGestureState {
             started_near_top,
             started_near_bottom,
             can_snap_bottom,
+            center_snapped,
+            center_snapped_at,
+            center_feedback,
             ..
         } = self
         else {
@@ -905,6 +1007,36 @@ impl PawGestureState {
                 *grab_offset_pt *= 0.82;
                 clamped = b.clamp_center(local_cursor + *grab_offset_pt);
             }
+            let along_dock_bar = !near_cat
+                && (*started_near_top
+                    || *started_near_bottom
+                    || clamped.y <= b.top_snap_y
+                    || (mon_can_snap_bottom && clamped.y >= b.bottom_snap_y));
+            if along_dock_bar {
+                let mid_x = b.w_pt * 0.5;
+                let (snapped_x, now_snapped, proximity, axis_dx) =
+                    step_horizontal_center_snap(clamped.x, mid_x, *center_snapped);
+                if now_snapped && !*center_snapped {
+                    *center_snapped_at = Some(now);
+                } else if !now_snapped {
+                    *center_snapped_at = None;
+                }
+                *center_snapped = now_snapped;
+                clamped.x = snapped_x.clamp(b.min_x, b.max_x);
+                *center_feedback = CenterSnapFeedback {
+                    active: now_snapped || proximity > 0.0,
+                    proximity,
+                    snapped: now_snapped,
+                    snapped_elapsed: center_snapped_at
+                        .map(|at| now.saturating_duration_since(at).as_secs_f32())
+                        .unwrap_or(0.0),
+                    axis_offset_x_pt: axis_dx,
+                };
+            } else {
+                *center_snapped = false;
+                *center_snapped_at = None;
+                *center_feedback = CenterSnapFeedback::default();
+            }
             *current_local_pt = clamped;
         } else {
             *can_snap_bottom = monitor_can_snap_bottom(*current_monitor, taskbar_target.as_ref());
@@ -913,6 +1045,7 @@ impl PawGestureState {
         if !(primary_down || secondary_down) {
             let mon = *current_monitor;
             let mon_can_snap_bottom = *can_snap_bottom;
+            let settled_centered = *center_snapped;
             let b = MonitorBoundsPt::from_monitor(mon, FLOATING_PAW_RADIUS_PT);
             let c = b.clamp_center(*current_local_pt);
             let rel = b.rel_pos_from_center(c);
@@ -945,7 +1078,11 @@ impl PawGestureState {
             } else {
                 PawAnchorMode::FreeStay
             };
-            let mut top_x = rel[0].clamp(0.03, 0.97);
+            let mut top_x = if settled_centered && mode.is_docked() {
+                0.5
+            } else {
+                rel[0].clamp(0.03, 0.97)
+            };
             let mut taskbar_use_alt_band = false;
             if mode == PawAnchorMode::Taskbar {
                 if let Some(target) = taskbar_target.as_ref() {

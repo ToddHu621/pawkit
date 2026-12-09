@@ -4,13 +4,32 @@ use super::tab_helpers::{
     fit_single_line_galley, mix_tint, paint_empty_illustration, paint_sparkle_4pt,
     render_showcase_empty_card, EmptyIllustration,
 };
-use super::weather_forecast::render_week_forecast;
+use super::weather_forecast::{render_hourly_forecast, render_week_forecast};
 use super::weather_theme::{weather_page_theme, WeatherPageTheme};
 use super::*;
+use crate::ui::i18n::{active_locale, l_loc, AppLocale};
 use crate::ui::island_paint::{self, PageDomainColors};
 use crate::ui::settings_view::SettingsSection;
 use crate::ui::theme::{tfont, tfont_w, Surface, TypeRole};
 use std::f32::consts::{FRAC_PI_2, PI};
+
+fn wmo_desc_loc(code: u32, loc: AppLocale) -> &'static str {
+    if !loc.is_english() {
+        return crate::care::wmo_desc(code);
+    }
+    match code {
+        0 => "Clear",
+        1..=3 => "Cloudy",
+        45 | 48 => "Fog",
+        51..=57 => "Drizzle",
+        61..=64 => "Rain",
+        65..=67 => "Heavy Rain",
+        71..=77 => "Snow",
+        80..=82 => "Showers",
+        95..=99 => "Storm",
+        _ => "Overcast",
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn weather_pill_btn(
@@ -337,6 +356,7 @@ fn render_weather_metrics(
     theme: WeatherPageTheme,
     s: f32,
 ) -> bool {
+    let loc = active_locale(ui.ctx());
     let inner = card.shrink(8.0 * s);
     let divider_y = card.top() + 41.0 * s;
     let solar = Rect::from_min_max(Pos2::new(inner.left(), divider_y), card.right_bottom());
@@ -344,7 +364,11 @@ fn render_weather_metrics(
         .interact(solar, ui.id().with("peeko_weather_solar_entry"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "查看日照轨迹")
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            l_loc(loc, "查看日照轨迹", "View daylight arc"),
+        )
     });
 
     let painter = ui.painter().with_clip_rect(card);
@@ -361,9 +385,17 @@ fn render_weather_metrics(
     );
 
     let metrics = [
-        ("体感", format!("{:.0}°", city.apparent_c)),
-        ("湿度", city.humidity_pct.map_or_else(|| "—".into(), |value| format!("{value}%"))),
-        ("风速", city.wind_kmh.map_or_else(|| "—".into(), |value| format!("{value:.0} km/h"))),
+        (l_loc(loc, "体感", "Feels"), format!("{:.0}°", city.apparent_c)),
+        (
+            l_loc(loc, "湿度", "Humid"),
+            city.humidity_pct
+                .map_or_else(|| "—".into(), |value| format!("{value}%")),
+        ),
+        (
+            l_loc(loc, "风速", "Wind"),
+            city.wind_kmh
+                .map_or_else(|| "—".into(), |value| format!("{value:.0} km/h")),
+        ),
     ];
     let width = inner.width() / 3.0;
     for (index, (label, value)) in metrics.into_iter().enumerate() {
@@ -428,7 +460,13 @@ fn render_weather_metrics(
     let solar_y = solar.center().y;
     let half = (inner.width() - 9.0 * s) * 0.5;
     let solar_ink = if response.hovered() || response.has_focus() { theme.primary } else { theme.secondary };
-    for (index, (label, when)) in [("日出", sun.sunrise), ("日落", sun.sunset)].into_iter().enumerate() {
+    for (index, (label, when)) in [
+        (l_loc(loc, "日出", "Rise"), sun.sunrise),
+        (l_loc(loc, "日落", "Set"), sun.sunset),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let x = inner.left() + half * index as f32;
         if index > 0 {
             painter.line_segment(
@@ -480,6 +518,7 @@ impl PawPanelState {
         close_now: &mut bool,
         out: &mut PawFrameOutput,
     ) {
+        let loc = active_locale(ui.ctx());
         let s = active_drawer_scale(ui.ctx());
         let skin = active_desktop_skin(ui.ctx());
         let theme = weather_page_theme(body.settings.desktop_skin, skin);
@@ -495,9 +534,13 @@ impl PawPanelState {
                 ui,
                 "weather_disabled",
                 EmptyIllustration::WeatherSunCloud,
-                "实时天气与七日预报",
-                "支持办公地与家里双城温差对比与日照轨迹",
-                Some("去开启实时天气"),
+                l_loc(loc, "实时天气与七日预报", "Live Weather & 7-Day Forecast"),
+                l_loc(
+                    loc,
+                    "支持办公地与家里双城温差对比与日照轨迹",
+                    "Compare office & home weather with daylight arc",
+                ),
+                Some(l_loc(loc, "去开启实时天气", "Enable Weather")),
                 true,
                 false,
                 s,
@@ -514,16 +557,29 @@ impl PawPanelState {
 
             let automatic = body.settings.office_city.trim().is_empty();
             let status_fallback = body.weather.status_display();
+            let unavail_sub = if loc.is_english() && !status_fallback.is_ascii() {
+                "Check network or retry syncing"
+            } else {
+                status_fallback.as_str()
+            };
             let (headline, subtitle, action, dashed) = match body.weather.availability {
                 WeatherAvailability::Fetching if automatic => (
-                    "正在自动定位所在城市…",
-                    "即将呈现当地实时气温与七日趋势",
+                    l_loc(loc, "正在自动定位所在城市…", "Locating your city…"),
+                    l_loc(
+                        loc,
+                        "即将呈现当地实时气温与七日趋势",
+                        "Loading local temperature & 7-day outlook",
+                    ),
                     None,
                     true,
                 ),
                 WeatherAvailability::Fetching => (
-                    "正在同步实时天气…",
-                    "正在拉取最新气象、降水与日照趋势",
+                    l_loc(loc, "正在同步实时天气…", "Syncing live weather…"),
+                    l_loc(
+                        loc,
+                        "正在拉取最新气象、降水与日照趋势",
+                        "Fetching conditions, rain & daylight data",
+                    ),
                     None,
                     true,
                 ),
@@ -535,22 +591,34 @@ impl PawPanelState {
                         .is_some_and(|message| message.starts_with("自动定位失败")) =>
                 {
                     (
-                        "自动定位暂未响应",
-                        "可重试定位，或在设置中手动指定常驻城市",
-                        Some("重新定位"),
+                        l_loc(loc, "自动定位暂未响应", "Auto-location failed"),
+                        l_loc(
+                            loc,
+                            "可重试定位，或在设置中手动指定常驻城市",
+                            "Retry location or set your city in Settings",
+                        ),
+                        Some(l_loc(loc, "重新定位", "Retry")),
                         false,
                     )
                 }
                 WeatherAvailability::Unavailable => (
-                    "天气服务暂不可用",
-                    status_fallback.as_str(),
-                    Some("重试同步"),
+                    l_loc(loc, "天气服务暂不可用", "Weather unavailable"),
+                    unavail_sub,
+                    Some(l_loc(loc, "重试同步", "Retry")),
                     false,
                 ),
                 _ => (
-                    "准备获取实时天气",
-                    "同步后展示体感温度、湿度风速与七日预报",
-                    Some(if automatic { "立即定位" } else { "刷新天气" }),
+                    l_loc(loc, "准备获取实时天气", "Ready to fetch weather"),
+                    l_loc(
+                        loc,
+                        "同步后展示体感温度、湿度风速与七日预报",
+                        "Sync to view feels-like, humidity, wind & 7-day forecast",
+                    ),
+                    Some(if automatic {
+                        l_loc(loc, "立即定位", "Locate")
+                    } else {
+                        l_loc(loc, "刷新天气", "Refresh")
+                    }),
                     true,
                 ),
             };
@@ -559,8 +627,8 @@ impl PawPanelState {
                     ui,
                     headline,
                     subtitle,
-                    action.unwrap_or("重试同步"),
-                    "设置城市",
+                    action.unwrap_or(l_loc(loc, "重试同步", "Retry")),
+                    l_loc(loc, "设置城市", "Set City"),
                     theme,
                     s,
                 );
@@ -686,7 +754,26 @@ impl PawPanelState {
         city_row.spacing_mut().item_spacing.x = 2.8 * s;
         let (pin, _) = city_row.allocate_exact_size(Vec2::splat(8.0 * s), Sense::hover());
         island_paint::paint_pin_icon(city_row.painter(), pin.center(), 9.0 * s, theme.secondary);
-        let switch = if self.weather_home { "办公地" } else { "家里" };
+        let switch = if self.weather_home {
+            l_loc(loc, "办公地", "Work")
+        } else {
+            l_loc(loc, "家里", "Home")
+        };
+        let mode_lbl = if self.weather_hourly_mode {
+            crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::Weather7Days)
+        } else {
+            crate::ui::i18n::tr(loc, crate::ui::i18n::TextKey::Weather12Hours)
+        };
+        let mode_space = city_row
+            .painter()
+            .layout_no_wrap(
+                mode_lbl.to_owned(),
+                tfont(Surface::Panel, TypeRole::Caption, s),
+                theme.secondary,
+            )
+            .size()
+            .x
+            + 10.4 * s;
         let switch_space = if distinct_places {
             city_row
                 .painter()
@@ -706,7 +793,7 @@ impl PawPanelState {
             &city.city,
             tfont_w(Surface::Panel, TypeRole::Body, Weight::Bold, s),
             theme.secondary,
-            city_row.available_width() - switch_space,
+            (city_row.available_width() - switch_space - mode_space).max(24.0 * s),
         );
         let (name_rect, name_resp) = city_row.allocate_exact_size(name.size(), Sense::click());
         let name_resp = name_resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -734,19 +821,60 @@ impl PawPanelState {
                 theme.secondary,
                 s,
             );
-            switch_response.widget_info(|| egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                ui.is_enabled(),
-                if self.weather_home { "切换到办公地天气" } else { "切换到家里的天气" },
-            ));
+            switch_response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    ui.is_enabled(),
+                    if self.weather_home {
+                        l_loc(loc, "切换到办公地天气", "Switch to work weather")
+                    } else {
+                        l_loc(loc, "切换到家里的天气", "Switch to home weather")
+                    },
+                )
+            });
             if switch_response.clicked() {
                 self.weather_home = !self.weather_home;
                 ui.ctx().request_repaint();
             }
         }
+        let forecast_mode_resp = weather_pill_btn(
+            &mut city_row,
+            "weather_sw_forecast_mode",
+            mode_lbl,
+            Weight::Medium,
+            15.5 * s,
+            3.8 * s,
+            if self.weather_hourly_mode {
+                theme.today_bg
+            } else {
+                theme.card_bg
+            },
+            skin.neutral_chip_hover,
+            if self.weather_hourly_mode {
+                theme.accent
+            } else {
+                theme.secondary
+            },
+            s,
+        );
+        forecast_mode_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                if self.weather_hourly_mode {
+                    l_loc(loc, "切换到 7 日预报", "Switch to 7-day forecast")
+                } else {
+                    l_loc(loc, "切换到未来 12 小时预报", "Switch to 12-hour forecast")
+                },
+            )
+        });
+        if forecast_mode_resp.clicked() {
+            self.weather_hourly_mode = !self.weather_hourly_mode;
+            ui.ctx().request_repaint();
+        }
 
         let temp_label = format!("{:.0}°", city.temp_c);
-        let condition_label = crate::care::wmo_desc(city.wmo_code);
+        let condition_label = wmo_desc_loc(city.wmo_code, loc);
         let condition_font = tfont_w(Surface::Panel, TypeRole::Callout, Weight::Medium, s);
         let mut temp = hero_painter.layout_no_wrap(
             temp_label.clone(),
@@ -810,7 +938,11 @@ impl PawPanelState {
             out.animating = true;
             ui.ctx().request_repaint();
         }
-        render_week_forecast(ui, &city.forecast, today, theme);
+        if self.weather_hourly_mode {
+            render_hourly_forecast(ui, &city.hourly, city.timezone.as_deref(), theme);
+        } else {
+            render_week_forecast(ui, &city.forecast, today, theme);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -828,6 +960,7 @@ impl PawPanelState {
         s: f32,
         out: &mut PawFrameOutput,
     ) {
+        let loc = active_locale(ui.ctx());
         let ime_active = ui.ctx().viewport(|v| v.ime_owns_keys || v.ime_composing);
         if !ime_active && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             self.weather_solar_open = false;
@@ -860,7 +993,7 @@ impl PawPanelState {
                 if weather_pill_btn(
                     ui,
                     "weather_solar_back_btn",
-                    "← 返回",
+                    l_loc(loc, "← 返回", "← Back"),
                     Weight::Medium,
                     19.0 * s,
                     8.0 * s,
@@ -878,7 +1011,10 @@ impl PawPanelState {
                     ui.ctx().request_repaint();
                 }
                 if distinct_places {
-                    for (is_home, lbl) in [(false, "办公地"), (true, "家里")] {
+                    for (is_home, lbl) in [
+                        (false, l_loc(loc, "办公地", "Work")),
+                        (true, l_loc(loc, "家里", "Home")),
+                    ] {
                         let sel = self.weather_home == is_home;
                         let bg = if sel { dom.accent_pill_bg } else { dom.chip_bg };
                         let fg = if sel { dom.accent_pill_fg } else { skin.text_secondary };
@@ -951,28 +1087,42 @@ impl PawPanelState {
             let (head_txt, big_clock, sub_unit, pill_txt, foot_txt) =
                 if in_today && now_unix < sun.sunset {
                     let (title, target_ts, p_txt) = if now_unix < sun.sunrise {
-                        ("距离日出", sun.sunrise, format!("日出 {rise_hm}"))
+                        (
+                            l_loc(loc, "距离日出", "Until Sunrise"),
+                            sun.sunrise,
+                            format!("{} {rise_hm}", l_loc(loc, "日出", "Rise")),
+                        )
                     } else {
-                        ("距离日落", sun.sunset, format!("日落 {set_hm}"))
+                        (
+                            l_loc(loc, "距离日落", "Until Sunset"),
+                            sun.sunset,
+                            format!("{} {set_hm}", l_loc(loc, "日落", "Set")),
+                        )
                     };
                     let mins = ((target_ts - now_unix).max(0) + 59) / 60;
                     let foot = progress
-                        .map(|p| format!("日照已过 {:.0}%", p * 100.0))
-                        .unwrap_or_else(|| "即将迎来晨光".into());
+                        .map(|p| {
+                            if loc.is_english() {
+                                format!("{:.0}% daylight elapsed", p * 100.0)
+                            } else {
+                                format!("日照已过 {:.0}%", p * 100.0)
+                            }
+                        })
+                        .unwrap_or_else(|| l_loc(loc, "即将迎来晨光", "Dawn approaching").into());
                     (
                         title,
                         format!("{:02}:{:02}", mins / 60, mins % 60),
-                        "小时 : 分钟",
+                        l_loc(loc, "小时 : 分钟", "HR : MIN"),
                         p_txt,
                         foot,
                     )
                 } else {
                     (
-                        "今日已日落",
+                        l_loc(loc, "今日已日落", "Sun Has Set"),
                         set_hm.clone(),
-                        "白昼已经结束",
-                        format!("日出 {rise_hm}"),
-                        "静享夜间时光".into(),
+                        l_loc(loc, "白昼已经结束", "Daylight ended"),
+                        format!("{} {rise_hm}", l_loc(loc, "日出", "Rise")),
+                        l_loc(loc, "静享夜间时光", "Enjoy the night").into(),
                     )
                 };
 
@@ -1118,9 +1268,9 @@ impl PawPanelState {
                 Stroke::new(1.0_f32, skin.hairline),
             );
             for (idx, (pos, lbl, hm)) in [
-                (0.0_f32, "日出", rise_hm.as_str()),
-                (0.5, "正午", mid_hm.as_str()),
-                (1.0, "日落", set_hm.as_str()),
+                (0.0_f32, l_loc(loc, "日出", "Rise"), rise_hm.as_str()),
+                (0.5, l_loc(loc, "正午", "Noon"), mid_hm.as_str()),
+                (1.0, l_loc(loc, "日落", "Set"), set_hm.as_str()),
             ]
             .into_iter()
             .enumerate()
@@ -1223,13 +1373,23 @@ impl PawPanelState {
         let (b_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, bar_block_h), Sense::hover());
         let painter = ui.painter();
 
+        let day_len_txt = if loc.is_english() {
+            format!("Day {}h {:02}m", day_mins / 60, day_mins % 60)
+        } else {
+            format!("白昼 {}小时{:02}分", day_mins / 60, day_mins % 60)
+        };
+        let night_len_txt = if loc.is_english() {
+            format!("Night {}h {:02}m", night_mins / 60, night_mins % 60)
+        } else {
+            format!("夜晚 {}小时{:02}分", night_mins / 60, night_mins % 60)
+        };
         let g_day_len = painter.layout_no_wrap(
-            format!("白昼 {}小时{:02}分", day_mins / 60, day_mins % 60),
+            day_len_txt,
             tfont(Surface::Panel, TypeRole::Footnote, s),
             skin.text_secondary,
         );
         let g_night_len = painter.layout_no_wrap(
-            format!("夜晚 {}小时{:02}分", night_mins / 60, night_mins % 60),
+            night_len_txt,
             tfont(Surface::Panel, TypeRole::Footnote, s),
             skin.text_muted,
         );
@@ -1269,7 +1429,7 @@ impl PawPanelState {
             let nc = Pos2::new(nx, track.center().y);
             painter.circle_filled(nc, 4.6 * s, skin.surface);
             painter.circle_filled(nc, 3.2 * s, skin.text_primary);
-            let now_lbl = format!("现在 {}", sun.format_hm(now_unix));
+            let now_lbl = format!("{} {}", l_loc(loc, "现在", "Now"), sun.format_hm(now_unix));
             let g_now = painter.layout_no_wrap(
                 now_lbl,
                 tfont(Surface::Panel, TypeRole::Caption, s),

@@ -10,7 +10,7 @@ const CLASS: windows::core::PCWSTR = windows::core::w!("PawkitTrailDecoration");
 thread_local! { pub(super) static UPLOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as i32 as isize),
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }

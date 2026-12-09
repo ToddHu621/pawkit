@@ -177,7 +177,7 @@ impl CompanionApp {
             return;
         };
         let center = target.center();
-        let (l, _, r, _) = target.monitor.work_area;
+        let (l, t, r, _) = target.monitor.work_area;
         let bag = [
             f64::from(center.0 - ground[0]) / scale,
             f64::from(center.1 - ground[1]) / scale,
@@ -192,6 +192,14 @@ impl CompanionApp {
         let radius = f64::from(crate::ui::theme::PawCushionStyle::body_radius(size))
             * f64::from(target.monitor.scale_factor_x100)
             / (100.0 * scale);
+        // Do not chase a paw cushion resting so close to the top or narrow corners that
+        // the cat's head or body would walk outside the monitor work area.
+        let top_room = f64::from(center.1 - t) / scale;
+        let min_side_room = tip[0] + 0.82 * radius + 104.0;
+        if top_room < 185.0 || room[0].max(room[1]) < min_side_room {
+            self.bag_play.waiting = None;
+            return;
+        }
         self.stage.bag_chase = Some(BagChase::new(bag, radius, tip, room));
         self.bag_play.active = self.bag_play.waiting.take();
         self.egui_ctx.request_repaint();
@@ -249,16 +257,18 @@ mod tests {
             primary: true,
         };
         let rel = [0.36, 0.39];
-        let mut settings = Settings::default();
-        settings.compact_mode = false;
-        settings.office_mode = false;
-        settings.edge_dock = None;
-        settings.auto_schedule = false;
-        settings.stage_scale = 0.4;
-        settings.full_pos = Some([750.0, 620.0]);
-        settings.paw_anchor_mode = PawAnchorMode::FreeStay;
-        settings.paw_free_monitor = Some(0);
-        settings.paw_free_rel_pos = Some(rel);
+        let settings = Settings {
+            compact_mode: false,
+            office_mode: false,
+            edge_dock: None,
+            auto_schedule: false,
+            stage_scale: 0.4,
+            full_pos: Some([750.0, 620.0]),
+            paw_anchor_mode: PawAnchorMode::FreeStay,
+            paw_free_monitor: Some(0),
+            paw_free_rel_pos: Some(rel),
+            ..Settings::default()
+        };
         let mut app = CompanionApp::new(&ctx, settings, false).unwrap();
         app.last_work_area_px = Some(monitor.work_area);
         let mut raw = egui::RawInput::default();

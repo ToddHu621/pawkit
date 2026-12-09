@@ -36,6 +36,7 @@ pawkit-plugin-bluetooth = { path = "../../plugins/bluetooth" }
 pawkit-plugin-weather = { path = "../../plugins/weather" }
 pawkit-plugin-messenger = { path = "../../plugins/messenger" }
 pawkit-plugin-stock-watch = { path = "../../plugins/stock-watch" }
+pawkit-plugin-perf-monitor = { path = "../../plugins/perf-monitor" }
 eframe = { version = "0.31", default-features = false, features = ["glow", "wgpu", "default_fonts"] }
 egui_extras = { version = "0.31", default-features = false, features = ["svg", "image"] }
 serde = { version = "1", features = ["derive"] }
@@ -79,6 +80,7 @@ windows = { version = "0.58", features = [
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
   "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Input_Ime",
   "Win32_UI_Accessibility",
   "Win32_UI_HiDpi",
   "Win32_UI_Shell",
@@ -93,10 +95,15 @@ windows = { version = "0.58", features = [
   "Devices_Enumeration",
   "Networking_Connectivity",
   "Media_Control",
+  "Media_Ocr",
+  "Graphics_Imaging",
+  "Globalization",
+  "Storage",
   "Storage_Streams",
   "Foundation",
   "Foundation_Collections",
   "ApplicationModel",
+  "ApplicationModel_DataTransfer",
   "UI_Notifications",
   "UI_Notifications_Management",
 ] }

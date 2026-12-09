@@ -4,10 +4,11 @@ use super::tab_helpers::{
     fit_single_line_galley, island_pill_btn_role, mix_tint, paint_dashed_rounded_rect,
 };
 use super::*;
-use crate::assist::shelf_metadata::{self, ShelfFileInfo};
+use crate::assist::{drag_files_out, shelf_metadata::{self, ShelfFileInfo}};
 use crate::config::DesktopSkinPreset;
 use crate::ui::island_paint::{self, effective_page_preset, page_domain_colors};
 use crate::ui::theme::{tfont, tfont_w, Surface, TypeRole};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub(super) const SHELF_EMPTY_HEIGHT: f32 = 168.0;
@@ -85,11 +86,15 @@ pub(super) struct ShelfTab {
     cleared: Vec<PathBuf>,
     hovered_full_name: Option<String>,
     confirm_clear: bool,
+    selected: BTreeSet<PathBuf>,
+    last_selected: Option<PathBuf>,
 }
 
 impl ShelfTab {
     pub(super) fn close_menu(&mut self) {
         self.confirm_clear = false;
+        self.selected.clear();
+        self.last_selected = None;
     }
 
     pub(super) fn has_undo(&self) -> bool {
@@ -99,6 +104,8 @@ impl ShelfTab {
     fn clear(&mut self, files: &mut Vec<PathBuf>) {
         self.cleared = std::mem::take(files);
         self.confirm_clear = false;
+        self.selected.clear();
+        self.last_selected = None;
     }
 
     fn undo_clear(&mut self, files: &mut Vec<PathBuf>) {
@@ -284,6 +291,7 @@ fn paint_card_remove_badge(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shelf_inline_text_btn(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -432,6 +440,27 @@ impl PawPanelState {
                                 clear_now = true;
                             }
                         } else {
+                            let sel_count = self.shelf_tab.selected.len();
+                            if sel_count > 0
+                                && shelf_inline_text_btn(
+                                    ui,
+                                    "shelf_remove_selected",
+                                    &format!("移出({sel_count})"),
+                                    Weight::Regular,
+                                    theme.danger,
+                                    theme.danger,
+                                    theme.danger.gamma_multiply(0.14),
+                                    s,
+                                )
+                                .clicked()
+                            {
+                                let sel = std::mem::take(&mut self.shelf_tab.selected);
+                                self.shelf_tab.last_selected = None;
+                                body.daily.shelf_files.retain(|p| !sel.contains(p));
+                                self.measured_tab_panel_h = None;
+                                body.daily.save();
+                                ui.ctx().request_repaint();
+                            }
                             if shelf_inline_text_btn(
                                 ui,
                                 "shelf_clear_all",
@@ -446,6 +475,41 @@ impl PawPanelState {
                             {
                                 self.shelf_tab.confirm_clear = true;
                                 ui.ctx().request_repaint();
+                            }
+                            if shelf_inline_text_btn(
+                                ui,
+                                "shelf_share_files",
+                                "分享",
+                                Weight::Regular,
+                                theme.secondary,
+                                theme.accent,
+                                theme.accent.gamma_multiply(0.14),
+                                s,
+                            )
+                            .clicked()
+                            {
+                                let share_targets: Vec<PathBuf> = if self.shelf_tab.selected.is_empty()
+                                {
+                                    body.daily.shelf_files.clone()
+                                } else {
+                                    body.daily
+                                        .shelf_files
+                                        .iter()
+                                        .filter(|p| self.shelf_tab.selected.contains(*p))
+                                        .cloned()
+                                        .collect()
+                                };
+                                let ok = crate::shell::native_stage::share_sheet::show_windows_share_sheet(
+                                    share_targets,
+                                    "小兜置物架文件".into(),
+                                );
+                                if !ok {
+                                    out.commands.push(StageCommand::NotifyCopied(
+                                        "当前没有可分享的常规文件（已跳过文件夹与快捷方式）",
+                                    ));
+                                } else {
+                                    *close_now = true;
+                                }
                             }
                             if shelf_inline_text_btn(
                                 ui,
@@ -520,10 +584,17 @@ impl PawPanelState {
             return;
         }
 
+        self.shelf_tab
+            .selected
+            .retain(|p| body.daily.shelf_files.contains(p));
         let gap = 5.0 * s;
         let tile_width = (width - (VISIBLE_CARDS - 1) as f32 * gap) / VISIBLE_CARDS as f32;
         let mut next_hovered_full_name: Option<String> = None;
         let mut remove_path: Option<PathBuf> = None;
+        let mut toggle_select_path: Option<(PathBuf, bool)> = None;
+        let mut drag_request: Option<(PathBuf, bool)> = None;
+        let selected_snapshot = self.shelf_tab.selected.clone();
+        let swap_drag = body.settings.shelf_swap_drag_buttons;
         let mut render_cards = |ui: &mut egui::Ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -534,17 +605,24 @@ impl PawPanelState {
                         continue;
                     }
                     let info = infos.get(path).copied();
-                    let action = paint_shelf_card(ui, card, path, info, theme, &skin, s);
+                    let is_selected = selected_snapshot.contains(path);
+                    let action =
+                        paint_shelf_card_selectable(ui, card, path, info, is_selected, theme, &skin, s);
                     if let Some(full) = action.hovered_full_name {
                         next_hovered_full_name = Some(full);
                     }
                     let available = info.is_some_and(|info| info != ShelfFileInfo::Unavailable);
                     if action.remove_clicked {
                         remove_path = Some(path.clone());
-                    } else if available && action.drag_started {
-                        drag_file_out(path);
-                        ui.ctx()
-                            .input_mut(|input| input.pointer = Default::default());
+                    } else if available && (action.drag_started || action.right_drag_started) {
+                        let is_move = if action.right_drag_started {
+                            !swap_drag
+                        } else {
+                            swap_drag
+                        };
+                        drag_request = Some((path.clone(), is_move));
+                    } else if action.select_ctrl || action.select_shift {
+                        toggle_select_path = Some((path.clone(), action.select_shift));
                     } else if info != Some(ShelfFileInfo::Unavailable) && action.open_clicked {
                         open_file_or_reveal(path, false);
                         *close_now = true;
@@ -593,8 +671,49 @@ impl PawPanelState {
                 }
             },
         );
+        if let Some((path, is_shift)) = toggle_select_path {
+            if is_shift {
+                if let Some(anchor) = self.shelf_tab.last_selected.as_ref() {
+                    if let (Some(a), Some(b)) = (
+                        body.daily.shelf_files.iter().position(|p| p == anchor),
+                        body.daily.shelf_files.iter().position(|p| p == &path),
+                    ) {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        for p in &body.daily.shelf_files[lo..=hi] {
+                            self.shelf_tab.selected.insert(p.clone());
+                        }
+                    } else {
+                        self.shelf_tab.selected.insert(path.clone());
+                    }
+                } else {
+                    self.shelf_tab.selected.insert(path.clone());
+                }
+            } else if !self.shelf_tab.selected.remove(&path) {
+                self.shelf_tab.selected.insert(path.clone());
+            }
+            self.shelf_tab.last_selected = Some(path);
+            ui.ctx().request_repaint();
+        }
+        if let Some((drag_path, is_move)) = drag_request {
+            let batch: Vec<PathBuf> = if self.shelf_tab.selected.contains(&drag_path)
+                && self.shelf_tab.selected.len() > 1
+            {
+                body.daily
+                    .shelf_files
+                    .iter()
+                    .filter(|p| self.shelf_tab.selected.contains(*p))
+                    .cloned()
+                    .collect()
+            } else {
+                vec![drag_path]
+            };
+            drag_files_out(&batch, is_move);
+            ui.ctx()
+                .input_mut(|input| input.pointer = Default::default());
+        }
         if let Some(target) = remove_path {
             body.daily.shelf_files.retain(|file| *file != target);
+            self.shelf_tab.selected.remove(&target);
             self.shelf_tab.cleared.clear();
             self.measured_tab_panel_h = None;
             body.daily.save();
@@ -712,16 +831,34 @@ struct ShelfCardOutcome {
     open_clicked: bool,
     reveal_clicked: bool,
     drag_started: bool,
+    right_drag_started: bool,
+    select_ctrl: bool,
+    select_shift: bool,
     remove_clicked: bool,
     hovered_full_name: Option<String>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn paint_shelf_card(
     ui: &egui::Ui,
     card: Rect,
     path: &Path,
     info: Option<ShelfFileInfo>,
+    theme: ShelfPageTheme,
+    skin: &DesktopSkinPalette,
+    s: f32,
+) -> ShelfCardOutcome {
+    paint_shelf_card_selectable(ui, card, path, info, false, theme, skin, s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_shelf_card_selectable(
+    ui: &egui::Ui,
+    card: Rect,
+    path: &Path,
+    info: Option<ShelfFileInfo>,
+    selected: bool,
     theme: ShelfPageTheme,
     skin: &DesktopSkinPalette,
     s: f32,
@@ -776,7 +913,15 @@ fn paint_shelf_card(
     let remove_hovered = remove_resp.hovered() || remove_resp.has_focus();
     let show_remove = card_hovered || remove_hovered;
     let painter = ui.painter().with_clip_rect(card.intersect(ui.clip_rect()));
-    if card_hovered {
+    if selected {
+        painter.rect_filled(card, 9.5 * s, theme.selected.gamma_multiply(0.55));
+        painter.rect_stroke(
+            card,
+            9.5 * s,
+            Stroke::new((1.25 * s).max(1.0), theme.accent),
+            StrokeKind::Inside,
+        );
+    } else if card_hovered {
         let hover_bg = if skin.is_dark {
             Color32::from_rgba_unmultiplied(255, 255, 255, 22)
         } else {
@@ -859,10 +1004,19 @@ fn paint_shelf_card(
 
     let remove_clicked = show_remove && remove_resp.clicked();
     let pointer_on_remove = remove_resp.hovered() || remove_clicked;
+    let mods = ui.input(|i| i.modifiers);
+    let primary_click = !pointer_on_remove && card_resp.clicked();
+    let select_ctrl = primary_click && (mods.ctrl || mods.command);
+    let select_shift = primary_click && mods.shift;
     let open_clicked = !pointer_on_remove
+        && !select_ctrl
+        && !select_shift
         && (card_resp.clicked()
             || (card_resp.has_focus() && ui.input(|input| input.key_pressed(Key::Enter))));
-    let drag_started = !pointer_on_remove && card_resp.drag_started();
+    let drag_started =
+        !pointer_on_remove && card_resp.drag_started_by(egui::PointerButton::Primary);
+    let right_drag_started =
+        !pointer_on_remove && card_resp.drag_started_by(egui::PointerButton::Secondary);
     let reveal_clicked = !pointer_on_remove && card_resp.secondary_clicked();
 
     // 悬停任意卡片时，在顶部状态行清晰预览完整文件名（包含扩展名）
@@ -873,6 +1027,9 @@ fn paint_shelf_card(
         open_clicked,
         reveal_clicked,
         drag_started,
+        right_drag_started,
+        select_ctrl,
+        select_shift,
         remove_clicked,
         hovered_full_name,
     }

@@ -958,16 +958,21 @@ pub fn paint_progress_ring(
             return;
         }
         let sweep = sweep_max * f;
-        // 仅绘制未填充剩余弧段的底轨，彩环下方零底轨叠加，彻底消除外圈灰边
-        stroke_arc(
-            painter,
-            center,
-            radius,
-            start_angle + sweep,
-            start_angle + TAU,
-            stroke_w,
-            track_col,
-        );
+        let px = 1.0 / painter.ctx().pixels_per_point().max(0.5);
+        let rem_sweep = (TAU - sweep).max(0.0);
+        // 仅绘制未填充剩余弧段的底轨，并对两端微收半个羽化宽以防与彩弧端帽重叠起包
+        let track_inset = ((0.55 * px) / radius).min(rem_sweep * 0.25);
+        if rem_sweep > track_inset * 2.0 + 0.01 {
+            stroke_arc(
+                painter,
+                center,
+                radius,
+                start_angle + sweep + track_inset,
+                start_angle + TAU - track_inset,
+                stroke_w,
+                track_col,
+            );
+        }
         let p_start = Pos2::new(
             center.x + radius * start_angle.cos(),
             center.y + radius * start_angle.sin(),
@@ -976,6 +981,8 @@ pub fn paint_progress_ring(
             center.x + radius * (start_angle + sweep).cos(),
             center.y + radius * (start_angle + sweep).sin(),
         );
+        // 细环（<= 3pt）直接使用 epaint 原生羽化折线端帽，避免叠加 circle_filled 二次混合凸出 3×3 亮块
+        let draw_round_caps = stroke_w > 3.0;
         if col_start == col_end {
             stroke_arc(
                 painter,
@@ -986,12 +993,16 @@ pub fn paint_progress_ring(
                 stroke_w,
                 col_start,
             );
-            painter.circle_filled(p_start, stroke_w * 0.5, col_start);
-            painter.circle_filled(p_end, stroke_w * 0.5, col_start);
+            if draw_round_caps {
+                painter.circle_filled(p_start, stroke_w * 0.5, col_start);
+                painter.circle_filled(p_end, stroke_w * 0.5, col_start);
+            }
         } else {
             let steps = (128.0 * (sweep / TAU)).ceil().max(24.0) as usize;
             let mut prev = p_start;
-            painter.circle_filled(prev, stroke_w * 0.5, col_start);
+            if draw_round_caps {
+                painter.circle_filled(prev, stroke_w * 0.5, col_start);
+            }
             for i in 1..=steps {
                 let u = i as f32 / steps as f32;
                 let a = start_angle + sweep * u;
@@ -1004,8 +1015,10 @@ pub fn paint_progress_ring(
                 );
                 prev = next;
             }
-            let end_t = ((prev.y - (center.y - radius)) / (2.0 * radius)).clamp(0.0, 1.0);
-            painter.circle_filled(prev, stroke_w * 0.5, lerp_rgba(col_start, col_end, end_t));
+            if draw_round_caps {
+                let end_t = ((prev.y - (center.y - radius)) / (2.0 * radius)).clamp(0.0, 1.0);
+                painter.circle_filled(prev, stroke_w * 0.5, lerp_rgba(col_start, col_end, end_t));
+            }
         }
         return;
     }
@@ -1028,10 +1041,13 @@ pub fn paint_progress_ring(
         center.x + radius * end_track.cos(),
         center.y + radius * end_track.sin(),
     );
-    painter.circle_filled(p0, stroke_w * 0.5, track_col);
-    painter.circle_filled(p1, stroke_w * 0.5, track_col);
-    // 饮水/久坐环即使 0% 也在起点留一颗亮珠标记起跑点
-    painter.circle_filled(p0, stroke_w * 0.55, col_start);
+    let draw_open_caps = stroke_w > 3.0;
+    if draw_open_caps {
+        painter.circle_filled(p0, stroke_w * 0.5, track_col);
+        painter.circle_filled(p1, stroke_w * 0.5, track_col);
+        // 饮水/久坐环即使 0% 也在起点留一颗亮珠标记起跑点
+        painter.circle_filled(p0, stroke_w * 0.55, col_start);
+    }
 
     if f > 0.002 {
         let sweep = sweep_max * f;
@@ -1044,6 +1060,8 @@ pub fn paint_progress_ring(
             painter.line_segment([prev, next], Stroke::new(stroke_w, lerp_rgba(col_start, col_end, u)));
             prev = next;
         }
-        painter.circle_filled(prev, stroke_w * 0.5, col_end);
+        if draw_open_caps {
+            painter.circle_filled(prev, stroke_w * 0.5, col_end);
+        }
     }
 }

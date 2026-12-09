@@ -13,10 +13,12 @@ fn top_paw_overflow_opens_pending_items_and_short_notices_restore_music() {
 
     let ctx = egui::Context::default();
     pawkit::ui::theme::install_fonts_and_theme(&ctx);
-    let mut settings = Settings::default();
-    settings.desktop_skin = DesktopSkinPreset::MochaNight;
-    settings.paw_reduce_motion = true;
-    settings.paw_music_bar_mode = PawMusicBarMode::LyricOrTitle;
+    let settings = Settings {
+        desktop_skin: DesktopSkinPreset::MochaNight,
+        paw_reduce_motion: true,
+        paw_music_bar_mode: PawMusicBarMode::LyricOrTitle,
+        ..Settings::default()
+    };
     let now = Local.with_ymd_and_hms(2026, 11, 20, 16, 20, 0).unwrap();
     let mut daily = DailyState::default();
     let weather = WeatherPairSnapshot::default();
@@ -159,8 +161,10 @@ fn three_stage_dynamic_island_notice_unread_stack_and_popover() {
         scale_factor_x100: 100,
         primary: true,
     }];
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
+    let mut settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        ..Settings::default()
+    };
     settings.food.opened_date = "2026-11-18".into();
     let mut daily = DailyState::default();
     let weather = WeatherPairSnapshot::default();
@@ -680,10 +684,12 @@ fn top_avoidance_shrinks_capsule_to_hairline_and_hover_wakes_it() {
     install_fonts_and_theme(&ctx);
     let now = Local.with_ymd_and_hms(2026, 11, 18, 14, 5, 0).unwrap();
 
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_top_auto_avoid = true;
-    settings.paw_reduce_motion = true;
+    let mut settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_top_auto_avoid: true,
+        paw_reduce_motion: true,
+        ..Settings::default()
+    };
     let mut daily = DailyState::default();
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});

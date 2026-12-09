@@ -16,8 +16,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW,
-    DISPLAY_DEVICE_ACTIVE, HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW,
+    DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW,
 };
 #[cfg(windows)]
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -60,7 +60,16 @@ impl MonitorWorkArea {
 
 static MONITOR_LAYOUT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-type Display = (MonitorWorkArea, Option<String>);
+type Display = (MonitorWorkArea, Option<String>, u32);
+
+/// 将 Windows 上报的显示器刷新率钳位到安全有效区间（0/1 表示系统默认，回退 60Hz）。
+pub fn clamp_monitor_refresh_hz(raw: u32) -> u32 {
+    if raw <= 1 {
+        60
+    } else {
+        raw.clamp(30, 240)
+    }
+}
 
 const PRIMARY_FALLBACK: MonitorWorkArea = MonitorWorkArea {
     index: 0,
@@ -73,6 +82,7 @@ pub(crate) struct MonitorWorkAreaCache {
     generation: u64,
     areas: Arc<[MonitorWorkArea]>,
     display_ids: Vec<Option<String>>,
+    refresh_rates_hz: Vec<u32>,
 }
 
 impl MonitorWorkAreaCache {
@@ -84,14 +94,23 @@ impl MonitorWorkAreaCache {
     }
 
     fn from_displays(generation: u64, displays: Vec<Display>) -> Self {
-        let (mut areas, display_ids): (Vec<_>, Vec<_>) = displays.into_iter().unzip();
+        let mut areas = Vec::with_capacity(displays.len().max(1));
+        let mut display_ids = Vec::with_capacity(displays.len());
+        let mut refresh_rates_hz = Vec::with_capacity(displays.len().max(1));
+        for (area, id, hz) in displays {
+            areas.push(area);
+            display_ids.push(id);
+            refresh_rates_hz.push(clamp_monitor_refresh_hz(hz));
+        }
         if areas.is_empty() {
             areas.push(PRIMARY_FALLBACK);
+            refresh_rates_hz.push(60);
         }
         Self {
             generation,
             areas: areas.into(),
             display_ids,
+            refresh_rates_hz,
         }
     }
 
@@ -116,13 +135,33 @@ impl MonitorWorkAreaCache {
         if displays.is_empty() {
             return false;
         }
-        let (areas, display_ids): (Vec<_>, Vec<_>) = displays.into_iter().unzip();
-        if self.areas.as_ref() == areas.as_slice() && self.display_ids == display_ids {
+        let mut areas = Vec::with_capacity(displays.len());
+        let mut display_ids = Vec::with_capacity(displays.len());
+        let mut refresh_rates_hz = Vec::with_capacity(displays.len());
+        for (area, id, hz) in displays {
+            areas.push(area);
+            display_ids.push(id);
+            refresh_rates_hz.push(clamp_monitor_refresh_hz(hz));
+        }
+        if self.areas.as_ref() == areas.as_slice()
+            && self.display_ids == display_ids
+            && self.refresh_rates_hz == refresh_rates_hz
+        {
             return false;
         }
         self.areas = areas.into();
         self.display_ids = display_ids;
+        self.refresh_rates_hz = refresh_rates_hz;
         true
+    }
+
+    pub(crate) fn refresh_hz(&self, index: usize) -> u32 {
+        self.refresh_rates_hz.get(index).copied().unwrap_or(60)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_refresh_hz(&self) -> u32 {
+        self.refresh_rates_hz.iter().copied().max().unwrap_or(60)
     }
 
     pub(crate) fn display_id(&self, index: usize) -> Option<&str> {
@@ -211,6 +250,22 @@ fn monitor_device_id(source: &[u16; 32]) -> Option<String> {
 }
 
 #[cfg(windows)]
+fn monitor_refresh_hz_for_device(source: &[u16; 32]) -> u32 {
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        EnumDisplaySettingsW(PCWSTR(source.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
+    };
+    if ok {
+        clamp_monitor_refresh_hz(dm.dmDisplayFrequency)
+    } else {
+        60
+    }
+}
+
+#[cfg(windows)]
 fn enumerate_displays() -> Vec<Display> {
     unsafe extern "system" fn enum_proc(
         hmon: HMONITOR,
@@ -239,7 +294,8 @@ fn enumerate_displays() -> Vec<Display> {
                 scale_factor_x100: scale_x100,
                 primary,
             };
-            list.push((area, monitor_device_id(&info.szDevice)));
+            let hz = monitor_refresh_hz_for_device(&info.szDevice);
+            list.push((area, monitor_device_id(&info.szDevice), hz));
         }
         BOOL(1)
     }
@@ -253,8 +309,8 @@ fn enumerate_displays() -> Vec<Display> {
             LPARAM(&mut list as *mut Vec<Display> as isize),
         );
     }
-    list.sort_by_key(|(m, _)| (!m.primary, m.work_area.0, m.work_area.1));
-    for (index, (area, _)) in list.iter_mut().enumerate() {
+    list.sort_by_key(|(m, _, _)| (!m.primary, m.work_area.0, m.work_area.1));
+    for (index, (area, _, _)) in list.iter_mut().enumerate() {
         area.index = index;
     }
     list
@@ -262,11 +318,14 @@ fn enumerate_displays() -> Vec<Display> {
 
 #[cfg(not(windows))]
 fn enumerate_displays() -> Vec<Display> {
-    vec![(PRIMARY_FALLBACK, None)]
+    vec![(PRIMARY_FALLBACK, None, 60)]
 }
 
 pub fn enumerate_monitor_work_areas() -> Vec<MonitorWorkArea> {
-    let mut areas: Vec<_> = enumerate_displays().into_iter().map(|(area, _)| area).collect();
+    let mut areas: Vec<_> = enumerate_displays()
+        .into_iter()
+        .map(|(area, _, _)| area)
+        .collect();
     if areas.is_empty() {
         areas.push(PRIMARY_FALLBACK);
     }
@@ -279,7 +338,7 @@ mod tests {
     use super::*;
 
     fn areas_only(areas: &[MonitorWorkArea]) -> Vec<Display> {
-        areas.iter().copied().map(|area| (area, None)).collect()
+        areas.iter().copied().map(|area| (area, None, 60)).collect()
     }
 
     #[test]
@@ -296,10 +355,16 @@ mod tests {
             work_area: (1920, 0, 3840, 1040),
             ..left
         };
-        let named = |area, name: &str| (area, Some(name.to_owned()));
+        let named = |area, name: &str| (area, Some(name.to_owned()), 144);
         let mut cache = MonitorWorkAreaCache::from_displays(
             0, vec![named(primary, "main"), named(left, "left"), named(secondary, "right")],
         );
+        assert_eq!(cache.refresh_hz(0), 144);
+        assert_eq!(cache.max_refresh_hz(), 144);
+        assert_eq!(clamp_monitor_refresh_hz(0), 60);
+        assert_eq!(clamp_monitor_refresh_hz(1), 60);
+        assert_eq!(clamp_monitor_refresh_hz(24), 30);
+        assert_eq!(clamp_monitor_refresh_hz(360), 240);
         assert_eq!(cache.saved_display(Some(2), None), (Some(2), Some(true)));
         assert!(!cache.refresh_for_generation(1, Vec::new));
         assert_eq!(cache.saved_display(Some(2), Some("right")), (Some(2), Some(true)));
@@ -312,7 +377,7 @@ mod tests {
         assert_eq!(cache.saved_display(Some(2), None), (None, Some(false)));
         assert_eq!(cache.saved_display(None, None), (None, None));
 
-        assert!(cache.refresh_for_generation(3, || vec![named(primary, "main"), (shifted, None)]));
+        assert!(cache.refresh_for_generation(3, || vec![named(primary, "main"), (shifted, None, 60)]));
         assert_eq!(cache.saved_display(Some(2), Some("right")), (None, None));
 
         assert!(cache.refresh_for_generation(4, || {

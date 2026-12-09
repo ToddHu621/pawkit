@@ -69,7 +69,7 @@ pub use lazy_services::{
     LazyAiQuotaService, LazyAiSessionService, LazyBluetoothCareService, LazyCalendarService,
     LazyLyricsService, LazyMailOtpService, LazyWeatherService,
 };
-pub(crate) use lazy_services::LazyStockWatchService;
+pub(crate) use lazy_services::{LazyPerfMonitorService, LazyStockWatchService};
 
 use config_io_and_notice::{calendar_config_from_settings, lyrics_config_from_settings};
 use floating_paw::FloatingPawFrame;
@@ -85,7 +85,7 @@ fn read_system_battery() -> Option<(u8, bool)> {
     if unsafe { GetSystemPowerStatus(&mut s) }.is_err() {
         return None;
     }
-    if s.BatteryFlag == 128 || s.BatteryLifePercent > 100 {
+    if (s.BatteryFlag & 128) != 0 || s.BatteryFlag == 255 || s.BatteryLifePercent > 100 {
         return None;
     }
     let charging = s.ACLineStatus == 1 || (s.BatteryFlag & 8) != 0;
@@ -101,6 +101,8 @@ fn read_system_battery() -> Option<(u8, bool)> {
 struct ReminderPresentation {
     hidden_pet: Option<Instant>,
 }
+
+type QuickTranslateMsg = (String, Result<(String, String), String>);
 
 pub struct CompanionApp {
     pub egui_ctx: egui::Context,
@@ -126,7 +128,17 @@ pub struct CompanionApp {
         std::collections::HashMap<(String, String), (Option<String>, Option<String>)>,
     pub(crate) stock_svc: LazyStockWatchService,
     last_stock_visibility: Option<(bool, bool)>,
+    pub(crate) perf_svc: LazyPerfMonitorService,
     pub(crate) audio_mixer_svc: crate::assist::audio_mixer::AudioMixerService,
+    pub(crate) screenshot_svc: crate::assist::screenshot::ScreenshotService,
+    pub window_pin_svc: crate::assist::window_pin::WindowPinService,
+    pub(crate) quick_trigger_svc: crate::shell::quick_trigger::QuickTriggerService,
+    context_tracker: crate::shell::context_actions::ContextSuggestionTracker,
+    quick_translate_tx: std::sync::mpsc::Sender<QuickTranslateMsg>,
+    quick_translate_rx: std::sync::mpsc::Receiver<QuickTranslateMsg>,
+    selection_grab_tx: std::sync::mpsc::Sender<Option<String>>,
+    selection_grab_rx: std::sync::mpsc::Receiver<Option<String>>,
+    pub(crate) island_sound: crate::assist::island_sound::IslandSoundCoordinator,
     updater: updater::AppUpdateManager,
     pub plugin_registry: pawkit_core::PluginRegistry,
     external_plugins: Option<pawkit_ext::ExternalPluginHost>,
@@ -154,6 +166,7 @@ pub struct CompanionApp {
     pub desktop_window_pos_px: Option<(i32, i32)>,
     beside_paw_screen_center_px: Option<(i32, i32)>,
     pub top_paw_stage: TopPawStage,
+    pub panel_keyboard: crate::shell::native_stage::panel_keyboard::PanelKeyboardFocus,
     pub aim_overlay_stage: AimOverlayStage,
     pub paw_gesture: PawGestureState,
     paw_gesture_hw_down: bool,
@@ -167,6 +180,7 @@ pub struct CompanionApp {
     clipboard_image_rx: Option<Receiver<ImageRestoreResult>>,
     config_export_rx: Option<Receiver<Option<std::path::PathBuf>>>,
     config_import_rx: Option<Receiver<Option<std::path::PathBuf>>>,
+    diagnostics_export_rx: Option<Receiver<Option<std::path::PathBuf>>>,
     petpack_loader: PetPackLoader,
     last_music_sig: Option<(String, bool)>,
     music_primed: bool,
@@ -194,6 +208,7 @@ pub struct CompanionApp {
     notice_api_capsules: Vec<(String, pawkit_core::CapsuleSummary, Instant)>,
     oled_shift: crate::shell::oled_shift::OledShiftState,
     backdrop_luma_sampler: Option<crate::shell::backdrop_luma::BackdropLumaSampler>,
+    material_backdrop_worker: Option<crate::shell::material::backdrop::BackdropCaptureWorker>,
     pub pure_capsule_mode: bool,
     pure_mode_prev_pet_mode: Option<crate::config::PetDisplayMode>,
     messenger_preview_banner: Option<(Instant, Instant, UnreadItem)>,
@@ -259,6 +274,10 @@ impl CompanionApp {
             settings.safe_clipboard_enabled && !settings.disabled_plugins.contains("clipboard"),
             move || ctx_c.request_repaint(),
         );
+        clip_svc.set_policy(
+            &settings.clipboard_ignored_apps,
+            settings.clipboard_retention_days,
+        );
 
         let mail_svc = LazyMailOtpService::new(ctx.clone());
         let mut init_mail_cfg = settings.mail_otp.clone();
@@ -267,8 +286,20 @@ impl CompanionApp {
         }
         mail_svc.sync_config(init_mail_cfg);
 
+        let ctx_hk = ctx.clone();
+        crate::shell::native_stage::panel_keyboard::ensure_paw_hotkey_listener(move || {
+            ctx_hk.request_repaint();
+        });
+        crate::shell::native_stage::panel_keyboard::set_paw_hotkey_enabled(
+            settings.paw_hotkey_enabled,
+        );
+
         let ctx_media = ctx.clone();
         let media_svc = MediaSenseService::start(move || ctx_media.request_repaint());
+        media_svc.set_source_policy(
+            settings.music_pinned_app.clone(),
+            settings.music_ignored_apps.clone(),
+        );
 
         let lyrics_cfg = lyrics_config_from_settings(&settings);
         let lyrics_svc = LazyLyricsService::new(ctx.clone());
@@ -305,6 +336,26 @@ impl CompanionApp {
             audio_vol_installed,
             move || audio_ctx.request_repaint(),
         );
+        let shot_ctx = ctx.clone();
+        let screenshot_svc = crate::assist::screenshot::ScreenshotService::new_disabled(
+            move || shot_ctx.request_repaint(),
+        );
+        let pin_ctx = ctx.clone();
+        let window_pin_svc = crate::assist::window_pin::WindowPinService::new_disabled(
+            move || pin_ctx.request_repaint(),
+        );
+        let qt_ctx = ctx.clone();
+        let quick_trigger_svc = crate::shell::quick_trigger::QuickTriggerService::new_disabled(
+            move || qt_ctx.request_repaint(),
+        );
+        let (quick_translate_tx, quick_translate_rx) = std::sync::mpsc::channel();
+        let (selection_grab_tx, selection_grab_rx) = std::sync::mpsc::channel();
+        crate::shell::diagnostics::set_verbose_logging(settings.debug_logging_enabled);
+        crate::shell::dnd::sync_runtime_policy(
+            settings.game_mode_enabled,
+            settings.ignore_hotkeys_on_fullscreen,
+            &settings.wakeup_blacklist_apps,
+        );
 
         let plugin_registry = plugins::build_builtin_registry(&settings);
         let theme_packs = pawkit_ext::ThemePackRegistry::scan(&plugins::theme_search_roots());
@@ -319,6 +370,8 @@ impl CompanionApp {
         let mut renderer = StageRenderer::default();
         renderer.paw_panel.active_tab = settings.paw_default_tab;
         renderer.paw_panel.toolbox_state.ensure_loaded();
+        renderer.paw_panel.toolbox_state.window_pin_show_in_capsule =
+            settings.toolbox.window_pin.show_in_capsule;
 
         let mut notify_queue = NotifyQueue::new();
         let mut greeting_item = NotifyItem::simple(
@@ -355,7 +408,17 @@ impl CompanionApp {
             ai_session_transition_meta: std::collections::HashMap::new(),
             stock_svc,
             last_stock_visibility: None,
+            perf_svc: LazyPerfMonitorService::new(ctx.clone()),
             audio_mixer_svc,
+            screenshot_svc,
+            window_pin_svc,
+            quick_trigger_svc,
+            context_tracker: crate::shell::context_actions::ContextSuggestionTracker::new(),
+            quick_translate_tx,
+            quick_translate_rx,
+            selection_grab_tx,
+            selection_grab_rx,
+            island_sound: crate::assist::island_sound::IslandSoundCoordinator::new(),
             updater: updater::AppUpdateManager::default(),
             plugin_registry,
             external_plugins: None,
@@ -380,6 +443,7 @@ impl CompanionApp {
             desktop_window_pos_px: None,
             beside_paw_screen_center_px: None,
             top_paw_stage: TopPawStage::default(),
+            panel_keyboard: Default::default(),
             aim_overlay_stage: AimOverlayStage::default(),
             paw_gesture: PawGestureState::default(),
             paw_gesture_hw_down: false,
@@ -393,6 +457,7 @@ impl CompanionApp {
             clipboard_image_rx: None,
             config_export_rx: None,
             config_import_rx: None,
+            diagnostics_export_rx: None,
             petpack_loader: PetPackLoader::default(),
             last_music_sig: None,
             music_primed: false,
@@ -420,6 +485,7 @@ impl CompanionApp {
             notice_api_capsules: Vec::new(),
             oled_shift: crate::shell::oled_shift::OledShiftState::default(),
             backdrop_luma_sampler: None,
+            material_backdrop_worker: None,
             pure_capsule_mode: false,
             pure_mode_prev_pet_mode: None,
             messenger_preview_banner: None,
@@ -549,11 +615,21 @@ impl CompanionApp {
         }
         self.bubble.is_some() && self.notify_queue.active()
             .filter(|active| self.projected_queue_key.as_deref() == Some(active.item.dedup_key.as_str()))
-            .and_then(|active| active.item.category.reminder_group().map(|group| (active, group)))
+            .and_then(|active| {
+                if active.item.category == NotifyCategory::ContextSuggestion {
+                    return Some((active, None));
+                }
+                active.item.category.reminder_group().map(|group| (active, Some(group)))
+            })
             .is_none_or(|(active, group)| {
                 let (pet, bag) = self.reminder_surfaces(false);
-                self.notice_presentation.hidden_pet != Some(active.dispatched_at)
-                    && self.settings.reminder_targets(group, pet, bag).0
+                if self.notice_presentation.hidden_pet == Some(active.dispatched_at) {
+                    return false;
+                }
+                match group {
+                    Some(g) => self.settings.reminder_targets(g, pet, bag).0,
+                    None => !bag && pet,
+                }
             })
     }
 
@@ -831,7 +907,48 @@ impl CompanionApp {
             self.update_desktop_travel_limits(ctx.pixels_per_point(), false);
         }
         self.accept_desktop_file_drops(ctx, cursor_in_window);
-        let locked = screen_locked();
+        if cursor_in_window.is_some() {
+            crate::shell::env_sense::mark_display_active();
+        }
+        crate::shell::native_stage::set_pin_across_virtual_desktops(
+            self.settings.pin_across_virtual_desktops,
+        );
+        crate::shell::native_stage::panel_keyboard::set_paw_hotkey_enabled(
+            self.settings.paw_hotkey_enabled,
+        );
+        if crate::shell::native_stage::panel_keyboard::take_paw_hotkey_fired() {
+            let enabled = self.settings.effective_paw_enabled_tabs();
+            let default_tab = if enabled.contains(&self.settings.paw_default_tab) {
+                self.settings.paw_default_tab
+            } else {
+                enabled[0]
+            };
+            let was_open = self.renderer.paw_panel.open;
+            self.renderer.paw_panel.toggle(default_tab);
+            #[cfg(windows)]
+            let top_raw = self
+                .top_paw_stage
+                .hwnd()
+                .map_or(0isize, |h| h.0 as isize);
+            #[cfg(not(windows))]
+            let top_raw = 0isize;
+            if !was_open && self.renderer.paw_panel.open {
+                self.panel_keyboard.take(top_raw);
+            } else if was_open && !self.renderer.paw_panel.open {
+                self.panel_keyboard.release(top_raw, true);
+            }
+        }
+        if !self.renderer.paw_panel.open && self.panel_keyboard.is_holding() {
+            #[cfg(windows)]
+            let top_raw = self
+                .top_paw_stage
+                .hwnd()
+                .map_or(0isize, |h| h.0 as isize);
+            #[cfg(not(windows))]
+            let top_raw = 0isize;
+            self.panel_keyboard.release(top_raw, true);
+        }
+        let locked = screen_locked() || crate::shell::env_sense::display_powered_off();
         self.update_office_input(now_inst, locked, cursor_in_window, currently_dragging);
         self.advance_notifications(dt, locked);
         // 3. 推进健康陪伴、养宠管家与天气事件
@@ -850,6 +967,17 @@ impl CompanionApp {
         let media_snap = self.media_svc.snapshot();
         self.sync_music(media_snap.as_ref());
         let media_playing = media_snap.as_ref().is_some_and(|m| m.playing);
+        let want_spectrum = !locked
+            && media_playing
+            && !self.settings.paw_reduce_motion
+            && (self.settings.paw_anchor_mode.is_docked()
+                || (self.renderer.paw_panel.open
+                    && self.renderer.paw_panel.active_tab == crate::config::PawTab::Music));
+        crate::shell::env_sense::sync_spectrum_demand(
+            want_spectrum,
+            media_snap.as_ref().map_or("", |m| m.source.as_str()),
+        );
+        crate::ui::paw_panel::set_active_media_sources(ctx, &self.media_svc.available_sources());
 
         self.sync_bag_chase(locked, currently_dragging);
         self.sync_window_perch(now_inst, locked, currently_dragging);
@@ -881,15 +1009,25 @@ impl CompanionApp {
             .paw_panel
             .set_stock_snapshot(std::sync::Arc::clone(&stock_snap));
         self.settings_ui.stock_snap = stock_snap;
-        self.updater.tick(ctx, self.settings.auto_check_updates);
+        self.updater.tick(
+            ctx,
+            self.settings.auto_check_updates,
+            self.settings.auto_install_update_on_exit,
+            &self.settings.ignored_update_version,
+        );
         self.settings_ui.update_snap = self.updater.snapshot();
         self.renderer
             .paw_panel
             .set_audio_mixer_snapshot(self.audio_mixer_svc.snapshot());
+        self.renderer
+            .paw_panel
+            .set_window_pin_snapshot(self.window_pin_svc.snapshot());
+        self.renderer.paw_panel.toolbox_state.window_pin_show_in_capsule =
+            self.settings.toolbox.window_pin.show_in_capsule;
         self.sync_plugins_and_themes_if_changed(ctx);
         self.poll_plugins_and_push_ui(ctx);
         self.poll_notice_api(ctx, now_inst);
-        self.poll_ai_sessions_and_push_ui();
+        self.poll_ai_sessions_and_push_ui(now.timestamp(), locked);
         self.sync_backdrop_luma_sampler(ctx);
         let monitors = self.monitor_areas.snapshot();
         let main_ppp = ctx.pixels_per_point().max(0.25);
@@ -943,9 +1081,16 @@ impl CompanionApp {
         let active = self.notify_queue.active()
             .filter(|active| self.projected_queue_key.as_deref() == Some(active.item.dedup_key.as_str()));
         let notice_category = active.map(|active| active.item.category);
-        let route = notice_category.and_then(|category| category.reminder_group()).map(|group| {
-            self.settings.reminder_targets(group, pet_available, bag_available)
-        });
+        let route = if notice_category == Some(NotifyCategory::ContextSuggestion) {
+            Some((!bag_available && pet_available, bag_available))
+        } else {
+            notice_category
+                .and_then(|category| category.reminder_group())
+                .map(|group| {
+                    self.settings
+                        .reminder_targets(group, pet_available, bag_available)
+                })
+        };
         let (pet_presents, mut top_presents) = route.unwrap_or((pet_available, false));
         let pet_hidden_for_dispatch = active.is_some_and(|active| {
             self.notice_presentation.hidden_pet == Some(active.dispatched_at)
@@ -1034,6 +1179,7 @@ impl CompanionApp {
         crate::ui::theme::begin_glass_blur_frame(ctx);
         crate::ui::paw_panel::set_active_bt_devices(ctx, &bt_devices);
         crate::ui::paw_panel::set_active_system_battery(ctx, sys_bat);
+        crate::ui::paw_panel::set_active_perf_snapshot(ctx, self.perf_svc.snapshot_arc());
         let mut stage_out = self.renderer.render(
             ctx,
             now,
@@ -1149,7 +1295,6 @@ impl CompanionApp {
             &mut stage_out,
         );
         if self.settings_ui.open {
-            self.settings_ui.saved_monitor_available = self.saved_paw_display().1;
             self.settings_ui.capsule_timer = self.health.pomo.remaining_seconds();
             self.settings_ui.capsule_media_playing = media_playing;
             if self.settings_ui.shows_calendar_settings() {

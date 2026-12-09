@@ -4,8 +4,8 @@ use super::v3_expand::layout_ellipsized_line;
 use crate::config::PawTab;
 use crate::ui::paw_panel::paint_tab_vector_icon;
 use crate::ui::theme::{
-    paint_crisp_galley, paint_nav_icon, settings_primary_button, sfont, sfont_w, switch_response,
-    SettingsPalette, TypeRole, Weight,
+    paint_crisp_galley, paint_nav_icon, sfont, sfont_w, switch_response, SettingsPalette, TypeRole,
+    Weight,
 };
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
@@ -21,7 +21,6 @@ pub(in crate::ui::settings_view) enum RowIcon {
     Message,
     Bell,
     Chart,
-    Alert,
     Layers,
     Fullscreen,
     WindowAvoid,
@@ -154,11 +153,6 @@ pub(in crate::ui::settings_view) fn paint_row_icon(
             painter.line_segment([pt(-3.2, 3.4), pt(-3.2, 0.2)], bar_st);
             painter.line_segment([pt(0.0, 3.4), pt(0.0, -3.8)], bar_st);
             painter.line_segment([pt(3.2, 3.4), pt(3.2, -1.6)], bar_st);
-        }
-        RowIcon::Alert => {
-            painter.circle_stroke(center, 5.6 * s, st);
-            painter.line_segment([pt(0.0, -2.8), pt(0.0, 0.8)], Stroke::new((sw * 1.15).max(1.4), color));
-            painter.circle_filled(pt(0.0, 3.0), 1.05 * s, color);
         }
         RowIcon::Layers => {
             painter.add(egui::Shape::closed_line(
@@ -427,7 +421,7 @@ pub(in crate::ui::settings_view) fn v2_nav_row(
 }
 
 /// 行型 B：开关 + 详情行（开关区约 52px 独立热区，点击只切换开关；行其余区域和 `›` 进入详情）。
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(in crate::ui::settings_view) fn v2_switch_nav_row(
     ui: &mut egui::Ui,
     pal: &SettingsPalette,
@@ -702,67 +696,174 @@ pub(in crate::ui::settings_view) fn v2_control_nav_row(
     detail_resp
 }
 
-/// 行型 D：异常提示条（仅异常时出现，点击「去修复」直达对应详情）。
-pub(in crate::ui::settings_view) fn v2_alert_banner(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui::settings_view) enum AlertRowAction {
+    None,
+    Open,
+    Dismiss,
+    ToggleExpand,
+}
+
+/// 行型 D：精简内联状态提示行（暖瓷底色 + 细指示点 + 单行截断文案 + 轻量文字跳转 + 可暂隐）。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ui::settings_view) fn v2_alert_strip_row(
     ui: &mut egui::Ui,
     pal: &SettingsPalette,
+    id: impl std::hash::Hash + Copy,
     title: &str,
     detail: &str,
     action_label: &str,
     is_error: bool,
-) -> bool {
-    let (fg, bg) = if is_error {
-        (pal.coral, pal.coral_soft)
+    extra_toggle_label: Option<&str>,
+) -> AlertRowAction {
+    let dot_col = if is_error {
+        pal.coral
     } else {
-        amber_tint(pal)
+        amber_tint(pal).0
     };
-    let border = fg.gamma_multiply(if pal.dark { 0.45 } else { 0.35 });
-    let mut clicked = false;
-    let w = ui.available_width().max(120.0);
-    egui::Frame::NONE
-        .fill(bg)
-        .corner_radius(12)
-        .stroke(Stroke::new(1.0_f32, border))
-        .inner_margin(egui::Margin::symmetric(13, 10))
-        .show(ui, |ui| {
-            ui.set_width((w - 26.0).max(80.0));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                ui.painter().rect_filled(icon_r, 8.0, pal.card_bg);
-                paint_row_icon(ui.painter(), RowIcon::Alert, icon_r.center(), 15.0, fg);
+    let width = ui.available_width().max(120.0);
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
 
-                let btn_reserve = 78.0;
-                let text_w = (ui.available_width() - btn_reserve).max(90.0);
-                ui.vertical(|ui| {
-                    ui.set_width(text_w);
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(title)
-                                .font(sfont(TypeRole::Headline))
-                                .color(pal.text),
-                        )
-                        .wrap(),
-                    );
-                    if !detail.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(detail)
-                                    .font(sfont(TypeRole::Footnote))
-                                    .color(fg),
-                            )
-                            .wrap(),
-                        );
-                    }
-                });
+    // 从右侧精确扣出「关闭 ×」「轻量跳转」「展开更多」热区，保证窄窗绝对零溢出
+    let dismiss_rect = Rect::from_center_size(
+        Pos2::new(row.right() - 12.0, row.center().y),
+        Vec2::splat(22.0),
+    );
+    let dismiss_resp = ui
+        .interact(
+            dismiss_rect,
+            ui.make_persistent_id((id, "dismiss")),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    dismiss_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "暂时隐藏此提示")
+    });
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if settings_primary_button(ui, action_label, None, pal).clicked() {
-                        clicked = true;
-                    }
-                });
-            });
-        });
-    clicked
+    let link_text = format!("{action_label} ›");
+    let link_g = ui.painter().layout_no_wrap(
+        link_text.clone(),
+        sfont_w(TypeRole::Callout, Weight::Medium),
+        pal.caramel,
+    );
+    let link_w = (link_g.size().x + 12.0).min((width * 0.28).max(52.0));
+    let link_rect = Rect::from_center_size(
+        Pos2::new(dismiss_rect.left() - 4.0 - link_w * 0.5, row.center().y),
+        Vec2::new(link_w, 24.0),
+    );
+    let link_resp = ui
+        .interact(
+            link_rect,
+            ui.make_persistent_id((id, "action")),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    link_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, action_label));
+
+    let mut controls_left = link_rect.left() - 4.0;
+    let toggle_pair = extra_toggle_label.map(|lbl| {
+        let g = ui
+            .painter()
+            .layout_no_wrap(lbl.to_owned(), sfont(TypeRole::Footnote), pal.muted);
+        let tw = (g.size().x + 12.0).min((width * 0.26).max(48.0));
+        let tr = Rect::from_center_size(
+            Pos2::new(controls_left - tw * 0.5, row.center().y),
+            Vec2::new(tw, 22.0),
+        );
+        controls_left = tr.left() - 6.0;
+        let resp = ui
+            .interact(tr, ui.make_persistent_id((id, "toggle")), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, lbl));
+        (tr, g, resp)
+    });
+
+    let body_rect = Rect::from_min_max(row.min, Pos2::new(controls_left.max(row.left() + 40.0), row.max.y));
+    let body_resp = ui
+        .interact(body_rect, ui.make_persistent_id((id, "body")), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    body_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+
+    let painter = ui.painter();
+    if body_resp.hovered() || link_resp.hovered() {
+        painter.rect_filled(row.shrink2(Vec2::new(0.0, 2.0)), 7.0, pal.nav_hover);
+    }
+
+    // 左侧小圆点（外圈柔和光晕，取代刺眼的整块红/粉底框）
+    let dot_center = Pos2::new(row.left() + 10.0, row.center().y);
+    painter.circle_filled(dot_center, 6.2, dot_col.gamma_multiply(if pal.dark { 0.24 } else { 0.16 }));
+    painter.circle_filled(dot_center, 3.2, dot_col);
+
+    // 中部单行文案：标题 + 细分隔点 + 截断详情
+    let text_left = row.left() + 24.0;
+    let text_right = (controls_left - 4.0).max(text_left + 20.0);
+    let text_max_w = (text_right - text_left).max(20.0);
+    let clip = painter.clip_rect().intersect(Rect::from_min_max(
+        Pos2::new(text_left - 1.0, row.top()),
+        Pos2::new(text_right, row.bottom()),
+    ));
+    let tp = painter.with_clip_rect(clip);
+    let title_g = layout_ellipsized_line(
+        &tp,
+        title,
+        sfont_w(TypeRole::Callout, Weight::Medium),
+        pal.text,
+        text_max_w,
+    );
+    let title_w = title_g.size().x;
+    paint_crisp_galley(
+        &tp,
+        Pos2::new(text_left, row.center().y - title_g.size().y * 0.5),
+        title_g,
+        pal.text,
+    );
+
+    let rem_w = text_max_w - title_w - 6.0;
+    if !detail.is_empty() && rem_w >= 48.0 {
+        let sep_detail = format!("· {detail}");
+        let det_g = layout_ellipsized_line(&tp, &sep_detail, sfont(TypeRole::Footnote), pal.muted, rem_w);
+        paint_crisp_galley(
+            &tp,
+            Pos2::new(text_left + title_w + 6.0, row.center().y - det_g.size().y * 0.5),
+            det_g,
+            pal.muted,
+        );
+    }
+
+    // 展开/收起多条切换芯片
+    let mut toggle_clicked = false;
+    if let Some((tr, g, resp)) = toggle_pair {
+        if resp.hovered() {
+            painter.rect_filled(tr, 6.0, pal.subtle_bg);
+        }
+        paint_crisp_galley(painter, tr.center() - g.size() * 0.5, g, pal.muted);
+        toggle_clicked = resp.clicked();
+    }
+
+    // 轻量跳转文字链接
+    if link_resp.hovered() {
+        painter.rect_filled(link_rect, 6.0, pal.caramel_soft);
+    }
+    paint_crisp_galley(painter, link_rect.center() - link_g.size() * 0.5, link_g, pal.caramel);
+
+    // 右侧柔和关闭 × 按钮
+    if dismiss_resp.hovered() {
+        painter.circle_filled(dismiss_rect.center(), 9.5, pal.subtle_bg);
+    }
+    let x_col = if dismiss_resp.hovered() { pal.text } else { pal.muted };
+    let xc = dismiss_rect.center();
+    let xr = 3.5;
+    let x_stroke = Stroke::new(1.3_f32, x_col);
+    painter.line_segment([Pos2::new(xc.x - xr, xc.y - xr), Pos2::new(xc.x + xr, xc.y + xr)], x_stroke);
+    painter.line_segment([Pos2::new(xc.x + xr, xc.y - xr), Pos2::new(xc.x - xr, xc.y + xr)], x_stroke);
+
+    if dismiss_resp.clicked() {
+        AlertRowAction::Dismiss
+    } else if toggle_clicked {
+        AlertRowAction::ToggleExpand
+    } else if link_resp.clicked() || body_resp.clicked() {
+        AlertRowAction::Open
+    } else {
+        AlertRowAction::None
+    }
 }

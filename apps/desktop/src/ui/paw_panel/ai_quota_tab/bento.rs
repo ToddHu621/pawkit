@@ -661,7 +661,7 @@ fn paint_weekly_pool_switcher(
     ui.spacing_mut().item_spacing.x = gap_x;
 
     if total_w <= avail + 0.5 {
-        for ((win_label, short), chip_w) in sw.options.iter().zip(chip_widths.into_iter()) {
+        for ((win_label, short), chip_w) in sw.options.iter().zip(chip_widths) {
             let active = *win_label == sw.active_window_label;
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, row_h), Sense::click());
             let resp = resp.on_hover_cursor(CursorIcon::PointingHand);

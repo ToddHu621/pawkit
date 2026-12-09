@@ -1,8 +1,9 @@
 //! Windows 系统媒体会话的事件订阅、曲目信息与播放指令。
 
 use super::{
-    decode_thumbnail_rgba, is_likely_video_title_or_source, netease_native,
-    normalize_apple_music_metadata, smtc_session_rank, AppleWholeSecondTracker, SampledMedia,
+    decode_thumbnail_rgba, is_ignored_media_source, is_likely_video_title_or_source, netease_native,
+    normalize_apple_music_metadata, smtc_session_rank, AppleWholeSecondTracker, MediaSourceInfo,
+    SampledMedia,
 };
 use pawkit_core::media::{MediaPlaybackState, MediaSnapshot, MediaThumbnail, MediaTransport};
 use pawkit_core::runtime::wait_winrt_op_bounded;
@@ -260,6 +261,7 @@ fn read_smtc_thumbnail_bytes(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn poll_smtc_session(
     cached_mgr: &mut Option<
         windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager,
@@ -268,6 +270,9 @@ pub(super) fn poll_smtc_session(
     thumb_cache: &mut SmtcThumbCache,
     apple_whole: &mut AppleWholeSecondTracker,
     selected_source: &str,
+    pinned_source: Option<&str>,
+    ignored_sources: &[String],
+    sources_out: &mut Vec<MediaSourceInfo>,
 ) -> Option<SampledMedia> {
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager,
@@ -316,6 +321,9 @@ pub(super) fn poll_smtc_session(
             .SourceAppUserModelId()
             .map(|s| s.to_string())
             .unwrap_or_default();
+        if is_ignored_media_source(&source, ignored_sources) {
+            continue;
+        }
         let matches_selected =
             !selected_source.is_empty() && source.eq_ignore_ascii_case(selected_source);
 
@@ -484,7 +492,28 @@ pub(super) fn poll_smtc_session(
         };
         apple_whole.refine(&mut snap, raw_position_secs, event_time_ms, now_utc_ms);
 
-        let rank = smtc_session_rank(&snap, type_code, selected_source, is_current_session);
+        if !snap.source.trim().is_empty()
+            && !sources_out
+                .iter()
+                .any(|s| s.source.eq_ignore_ascii_case(&snap.source))
+        {
+            sources_out.push(MediaSourceInfo {
+                source: snap.source.clone(),
+                title: snap.title.clone(),
+                playing: snap.playing,
+            });
+        }
+
+        let is_pinned = pinned_source
+            .filter(|p| !p.trim().is_empty())
+            .is_some_and(|p| snap.source.eq_ignore_ascii_case(p));
+        let rank = if is_pinned {
+            (0, 0, 0)
+        } else {
+            let (tier, sel, cur) =
+                smtc_session_rank(&snap, type_code, selected_source, is_current_session);
+            (tier.saturating_add(1), sel, cur)
+        };
         let sampled = SampledMedia {
             snap,
             event_time_ms,

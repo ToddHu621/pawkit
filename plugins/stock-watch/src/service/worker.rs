@@ -154,11 +154,9 @@ pub(super) fn worker_loop(
                 let new_session = classify_session(now_ts);
                 let new_today = shanghai_date(now_ts);
 
-                // Reset post-close calibration if calendar day rolled over or session is trading
-                if new_session.is_trading() || post_close_calibrated_date != new_today {
-                    if new_session.is_trading() {
-                        post_close_calibrated_date = None;
-                    }
+                // Reset post-close calibration when session is trading
+                if new_session.is_trading() {
+                    post_close_calibrated_date = None;
                 }
 
                 shared.mutate_snapshot(|snap| {

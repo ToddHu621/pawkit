@@ -250,8 +250,10 @@ fn collapsed_capsule_file_drag_hover_opens_shelf_and_cancel_restores() {
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::default();
-    let mut panel = PawPanelState::default();
-    panel.active_tab = PawTab::Todo;
+    let mut panel = PawPanelState {
+        active_tab: PawTab::Todo,
+        ..Default::default()
+    };
     let now = Local::now();
 
     let mut step = |panel: &mut PawPanelState,
@@ -345,8 +347,10 @@ fn collapsed_capsule_file_drop_keeps_shelf_open() {
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::default();
-    let mut panel = PawPanelState::default();
-    panel.active_tab = PawTab::Todo;
+    let mut panel = PawPanelState {
+        active_tab: PawTab::Todo,
+        ..Default::default()
+    };
     let now = Local::now();
 
     let mut step = |panel: &mut PawPanelState,
@@ -434,10 +438,12 @@ fn shrink_hover_guard_prevents_accidental_close_on_tall_to_short_tab_switch() {
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = chrono::Local::now();
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_reduce_motion = true;
-    settings.paw_enabled_tabs = PawTab::ALL.to_vec();
+    let mut settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_reduce_motion: true,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        ..Default::default()
+    };
     settings.stock_watch.enabled = true;
     let mut daily = DailyState::default();
     let weather = WeatherPairSnapshot::default();
@@ -454,8 +460,10 @@ fn shrink_hover_guard_prevents_accidental_close_on_tall_to_short_tab_switch() {
     );
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(placement.win_w_pt, placement.win_h_pt));
 
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
     panel.open_with_tab(Some(PawTab::Stock), PawTab::Stock);
     panel.opened_by_hover = true;
 
@@ -550,12 +558,14 @@ fn collapsed_capsule_drags_strictly_from_paw_orb_and_disables_orb_click() {
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = chrono::Local::now();
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_visibility = PawVisibility::Always;
-    settings.paw_reduce_motion = true;
-    settings.paw_capsule_hover_expand = false;
-    settings.paw_enabled_tabs = PawTab::ALL.to_vec();
+    let settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_visibility: PawVisibility::Always,
+        paw_reduce_motion: true,
+        paw_capsule_hover_expand: false,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        ..Default::default()
+    };
     let mut daily = DailyState::default();
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -570,8 +580,10 @@ fn collapsed_capsule_drags_strictly_from_paw_orb_and_disables_orb_click() {
         }],
     );
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(placement.win_w_pt, placement.win_h_pt));
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
 
     let mut run = |panel: &mut PawPanelState,
                    cursor: Option<Pos2>,
@@ -678,12 +690,14 @@ fn expanded_panel_drags_strictly_from_paw_orb_and_double_click_toggles_pure_mode
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = chrono::Local::now();
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_visibility = PawVisibility::Always;
-    settings.paw_reduce_motion = true;
-    settings.paw_capsule_hover_expand = true;
-    settings.paw_enabled_tabs = PawTab::ALL.to_vec();
+    let settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_visibility: PawVisibility::Always,
+        paw_reduce_motion: true,
+        paw_capsule_hover_expand: true,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        ..Default::default()
+    };
     let mut daily = DailyState::default();
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
@@ -698,8 +712,10 @@ fn expanded_panel_drags_strictly_from_paw_orb_and_double_click_toggles_pure_mode
         }],
     );
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(placement.win_w_pt, placement.win_h_pt));
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
 
     let mut run = |panel: &mut PawPanelState,
                    cursor: Option<Pos2>,
@@ -852,9 +868,11 @@ fn expanded_panel_drags_strictly_from_paw_orb_and_double_click_toggles_pure_mode
     );
 
     // 4. 外层手势引擎路径 consume_paw_orb_double_click + collapse_for_pure_mode 防悬停秒重开
-    let mut state = PawPanelState::default();
-    state.open = true;
-    state.opened_by_hover = true;
+    let mut state = PawPanelState {
+        open: true,
+        opened_by_hover: true,
+        ..Default::default()
+    };
     state.note_paw_orb_press(true);
     assert!(!state.consume_paw_orb_double_click(), "first click records timestamp");
     state.note_paw_orb_press(false);
@@ -887,10 +905,12 @@ fn taskbar_docked_capsule_anchors_at_bottom_and_expands_panel_upward() {
     let ctx = egui::Context::default();
     crate::ui::theme::install_fonts_and_theme(&ctx);
     let now = chrono::Local::now();
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::Taskbar;
-    settings.paw_visibility = PawVisibility::Always;
-    settings.paw_reduce_motion = true;
+    let settings = Settings {
+        paw_anchor_mode: PawAnchorMode::Taskbar,
+        paw_visibility: PawVisibility::Always,
+        paw_reduce_motion: true,
+        ..Default::default()
+    };
 
     let monitor = MonitorWorkArea {
         index: 0,
@@ -925,8 +945,10 @@ fn taskbar_docked_capsule_anchors_at_bottom_and_expands_panel_upward() {
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::default();
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
 
     let mut run = |panel: &mut PawPanelState, t: f64| {
         let mut paw_out = PawFrameOutput::default();
@@ -1042,9 +1064,11 @@ fn taskbar_upward_tab_switch_anchors_bottom_on_frame_one_without_teleport() {
     let weather = WeatherPairSnapshot::default();
     let clip_svc = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::default();
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
-    panel.taskbar_capsule_max_w_pt = Some(220.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        taskbar_capsule_max_w_pt: Some(220.0),
+        ..Default::default()
+    };
 
     let mut step = |panel: &mut PawPanelState, cursor: Option<Pos2>, t: f64| {
         let mut events = Vec::new();
@@ -1229,15 +1253,19 @@ fn notch_mode_renders_flush_top_expands_visual_ears_collapses_slim_and_switches_
     let clip_svc = SafeClipboardService::start(false, || {});
     let mut daily = DailyState::default();
 
-    let mut settings = Settings::default();
-    settings.paw_anchor_mode = PawAnchorMode::TopFixed;
-    settings.paw_top_shape = PawTopShape::Notch;
-    settings.paw_visibility = PawVisibility::Always;
-    settings.paw_reduce_motion = true;
-    settings.paw_top_auto_avoid = true;
+    let mut settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_top_shape: PawTopShape::Notch,
+        paw_visibility: PawVisibility::Always,
+        paw_reduce_motion: true,
+        paw_top_auto_avoid: true,
+        ..Default::default()
+    };
 
-    let mut panel = PawPanelState::default();
-    panel.top_capsule_morph_t = Some(1.0);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
 
     let run_once = |panel: &mut PawPanelState,
                     settings: &Settings,
@@ -1410,5 +1438,381 @@ fn notch_mode_renders_flush_top_expands_visual_ears_collapses_slim_and_switches_
         out_cap.visual_extra_rects.is_empty(),
         "Capsule mode must emit zero visual_extra_rects: {:?}",
         out_cap.visual_extra_rects
+    );
+}
+
+#[test]
+fn hovering_collapsed_paw_orb_does_not_hover_expand_and_allows_double_click() {
+    use crate::config::{PawAnchorMode, PawTab, PawVisibility};
+    use crate::shell::native_stage::{resolve_top_paw_canvas, MonitorWorkArea};
+
+    let ctx = egui::Context::default();
+    crate::ui::theme::install_fonts_and_theme(&ctx);
+    let now = chrono::Local::now();
+    let settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_visibility: PawVisibility::Always,
+        paw_reduce_motion: true,
+        paw_capsule_hover_expand: true,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        ..Default::default()
+    };
+    let mut daily = DailyState::default();
+    let weather = WeatherPairSnapshot::default();
+    let clip_svc = SafeClipboardService::start(false, || {});
+    let placement = resolve_top_paw_canvas(
+        0.5,
+        Some(0),
+        &[MonitorWorkArea {
+            index: 0,
+            work_area: (0, 0, 1920, 1040),
+            scale_factor_x100: 100,
+            primary: true,
+        }],
+    );
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(placement.win_w_pt, placement.win_h_pt));
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
+
+    let mut run = |panel: &mut PawPanelState,
+                   cursor: Option<Pos2>,
+                   button: Option<(egui::PointerButton, bool)>,
+                   dt: f32,
+                   t: f64| {
+        let mut events = Vec::new();
+        if let Some(pos) = cursor {
+            events.push(egui::Event::PointerMoved(pos));
+            if let Some((btn, pressed)) = button {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: btn,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let mut out = PawFrameOutput::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(t),
+                ..Default::default()
+            },
+            |ctx| {
+                out = panel.render_top_fixed(
+                    ctx,
+                    TopFixedPawInput {
+                        now,
+                        settings: &settings,
+                        daily: &mut daily,
+                        pomo: Pomodoro::Idle,
+                        sedentary_secs: 0.0,
+                        weather: &weather,
+                        clip_svc: &clip_svc,
+                        recent_otps: &[],
+                        media: None,
+                        lyrics: None,
+                        calendar: None,
+                        unreads: &[],
+                        active_bubble_kind: None,
+                        gesture_owns_click: false,
+                        is_top_fixed_mode: true,
+                        top_presents: false,
+                        placement,
+                        cursor_in_window: cursor,
+                        pointer_pressed: matches!(
+                            button,
+                            Some((egui::PointerButton::Primary, true))
+                        ),
+                        pointer_down: matches!(button, Some((egui::PointerButton::Primary, true))),
+                        dt_anim: dt,
+                        life_time: t as f32,
+                    },
+                );
+            },
+        );
+        out
+    };
+
+    let init = run(&mut panel, None, None, 0.025, 0.0);
+    let cap = init.interactive_rects[0];
+    let orb_pt = Pos2::new(cap.left() + 23.0, cap.center().y);
+
+    // 1. 悬停猫爪球 210ms（< 320ms）不抢手弹开，保证快双击稳定命中并切换纯胶囊模式
+    for i in 1..=6 {
+        let _ = run(&mut panel, Some(orb_pt), None, 0.035, i as f64 * 0.035);
+    }
+    assert!(
+        !panel.open,
+        "briefly hovering collapsed paw orb (< 320ms) must keep capsule collapsed for double-click"
+    );
+
+    let _ = run(
+        &mut panel,
+        Some(orb_pt),
+        Some((egui::PointerButton::Primary, true)),
+        0.025,
+        0.24,
+    );
+    let r1 = run(
+        &mut panel,
+        Some(orb_pt),
+        Some((egui::PointerButton::Primary, false)),
+        0.025,
+        0.27,
+    );
+    assert!(
+        !r1.commands
+            .iter()
+            .any(|c| matches!(c, StageCommand::TogglePureCapsuleMode))
+    );
+    let _ = run(
+        &mut panel,
+        Some(orb_pt),
+        Some((egui::PointerButton::Primary, true)),
+        0.025,
+        0.33,
+    );
+    let r2 = run(
+        &mut panel,
+        Some(orb_pt),
+        Some((egui::PointerButton::Primary, false)),
+        0.025,
+        0.36,
+    );
+    assert!(
+        r2.commands
+            .iter()
+            .any(|c| matches!(c, StageCommand::TogglePureCapsuleMode)),
+        "fast double-click on collapsed paw orb must emit TogglePureCapsuleMode, got {:?}",
+        r2.commands
+    );
+
+    // 2. 持续悬停猫爪球 >= 320ms（无点击）平滑恢复自动展开面板
+    panel.hover_rearm_needed = false;
+    let mut t = 0.50;
+    for _ in 0..10 {
+        let _ = run(&mut panel, Some(orb_pt), None, 0.035, t);
+        t += 0.035;
+    }
+    assert!(
+        panel.open,
+        "resting cursor on collapsed paw orb for >= 320ms must still hover-expand panel"
+    );
+
+    // 3. 收起后移到胶囊右侧时钟/组件区悬停 210ms（>= 180ms）保持轻快展开
+    panel.close();
+    panel.panel_t = 0.0;
+    panel.hover_rearm_needed = false;
+    let clock_pt = Pos2::new(cap.right() - 20.0, cap.center().y);
+    for _ in 0..6 {
+        let _ = run(&mut panel, Some(clock_pt), None, 0.035, t);
+        t += 0.035;
+    }
+    assert!(
+        panel.open,
+        "hovering non-orb capsule body/clock area must still hover-expand swiftly at 180ms"
+    );
+}
+
+#[test]
+fn paw_orb_double_click_survives_delayed_wm_lbuttonup_after_gesture_release() {
+    use crate::shell::native_stage::{resolve_top_paw_canvas, MonitorWorkArea};
+    // 回归测试：真实 Windows 上 GetAsyncKeyState 往往比 WM_LBUTTONUP 早一帧松手，
+    // 外层 PawGestureState 会先调用 consume_paw_orb_double_click() 消费第一击并回到 Idle；
+    // 下一帧 WM_LBUTTONUP 到达 egui（此时 gesture_owns_click == false）时，
+    // 收起态/展开态的兜底释放路径绝不可因 last_press_was_paw_orb 已被取走而清空 last_paw_orb_click_at。
+    let ctx = egui::Context::default();
+    crate::ui::theme::install_fonts_and_theme(&ctx);
+    let mut panel = PawPanelState {
+        top_capsule_morph_t: Some(1.0),
+        ..Default::default()
+    };
+    let settings = Settings {
+        paw_anchor_mode: PawAnchorMode::TopFixed,
+        paw_capsule_hover_expand: true,
+        paw_visibility: PawVisibility::Always,
+        paw_reduce_motion: true,
+        paw_enabled_tabs: PawTab::ALL.to_vec(),
+        ..Default::default()
+    };
+    let mut daily = DailyState::default();
+    let weather = WeatherPairSnapshot::default();
+    let clip_svc = SafeClipboardService::start(false, || {});
+    let now = Local::now();
+    let placement = resolve_top_paw_canvas(
+        0.5,
+        Some(0),
+        &[MonitorWorkArea {
+            index: 0,
+            work_area: (0, 0, 1920, 1040),
+            scale_factor_x100: 100,
+            primary: true,
+        }],
+    );
+
+    let mut run = |panel: &mut PawPanelState,
+                   cursor: Option<Pos2>,
+                   button: Option<(egui::PointerButton, bool)>,
+                   gesture_owns: bool,
+                   t: f64| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(placement.win_w_pt, placement.win_h_pt),
+            )),
+            time: Some(t),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+        if let Some(pos) = cursor {
+            raw.events.push(egui::Event::PointerMoved(pos));
+            if let Some((btn, pressed)) = button {
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: btn,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let mut out = PawFrameOutput::default();
+        let _ = ctx.run(raw, |egui_ctx| {
+            out = panel.render_top_fixed(
+                egui_ctx,
+                TopFixedPawInput {
+                    now,
+                    settings: &settings,
+                    daily: &mut daily,
+                    pomo: Pomodoro::Idle,
+                    sedentary_secs: 0.0,
+                    weather: &weather,
+                    clip_svc: &clip_svc,
+                    recent_otps: &[],
+                    media: None,
+                    lyrics: None,
+                    calendar: None,
+                    unreads: &[],
+                    active_bubble_kind: None,
+                    gesture_owns_click: gesture_owns,
+                    is_top_fixed_mode: true,
+                    top_presents: false,
+                    placement,
+                    cursor_in_window: cursor,
+                    pointer_pressed: matches!(button, Some((egui::PointerButton::Primary, true))),
+                    pointer_down: matches!(button, Some((egui::PointerButton::Primary, true))),
+                    dt_anim: 1.0 / 60.0,
+                    life_time: t as f32,
+                },
+            );
+        });
+        out
+    };
+
+    // --- A. 收起态：模拟硬件早一帧松手 + 下一帧延迟 WM_LBUTTONUP ---
+    let init = run(&mut panel, None, None, false, 0.0);
+    let cap = init.interactive_rects[0];
+    let cap_orb_pt = Pos2::new(cap.left() + 23.0, cap.center().y);
+
+    let p1 = run(
+        &mut panel,
+        Some(cap_orb_pt),
+        Some((egui::PointerButton::Primary, true)),
+        false,
+        0.05,
+    );
+    assert!(p1.paw_pressed_center_win.is_some());
+    assert!(panel.last_press_was_paw_orb);
+
+    // 硬件按键先松手：外层 floating_paw 消费第一击，记录时间戳并回到 Idle
+    assert!(!panel.consume_paw_orb_double_click());
+    assert!(panel.last_paw_orb_click_at.is_some());
+
+    // 下一帧延迟 WM_LBUTTONUP 到达 egui（此时 gesture_owns_click == false）
+    let late_r1 = run(
+        &mut panel,
+        Some(cap_orb_pt),
+        Some((egui::PointerButton::Primary, false)),
+        false,
+        0.07,
+    );
+    assert!(
+        !late_r1
+            .commands
+            .iter()
+            .any(|c| matches!(c, StageCommand::TogglePureCapsuleMode))
+    );
+    assert!(
+        panel.last_paw_orb_click_at.is_some(),
+        "delayed WM_LBUTTONUP in collapsed state must NOT wipe armed first-click timestamp"
+    );
+
+    // 第二击按下并由外层硬件松手结算 -> 必须成功触发双击
+    let p2 = run(
+        &mut panel,
+        Some(cap_orb_pt),
+        Some((egui::PointerButton::Primary, true)),
+        false,
+        0.16,
+    );
+    assert!(p2.paw_pressed_center_win.is_some());
+    assert!(
+        panel.consume_paw_orb_double_click(),
+        "second click on collapsed paw orb must complete double-click after delayed WM_LBUTTONUP"
+    );
+
+    // --- B. 展开态：同样模拟硬件早一帧松手 + 下一帧延迟 WM_LBUTTONUP ---
+    panel.collapse_for_pure_mode();
+    panel.open_with_tab(Some(PawTab::Weather), PawTab::Music);
+    panel.panel_t = 1.0;
+    let exp_init = run(&mut panel, None, None, false, 0.30);
+    let panel_rect = exp_init.interactive_rects[0];
+    let exp_orb_pt = Pos2::new(panel_rect.left() + 24.0, panel_rect.top() + 21.0);
+
+    let ep1 = run(
+        &mut panel,
+        Some(exp_orb_pt),
+        Some((egui::PointerButton::Primary, true)),
+        false,
+        0.35,
+    );
+    assert!(ep1.paw_pressed_center_win.is_some());
+    assert!(panel.last_press_was_paw_orb);
+
+    assert!(!panel.consume_paw_orb_double_click());
+    assert!(panel.last_paw_orb_click_at.is_some());
+
+    let late_er1 = run(
+        &mut panel,
+        Some(exp_orb_pt),
+        Some((egui::PointerButton::Primary, false)),
+        false,
+        0.37,
+    );
+    assert!(
+        !late_er1
+            .commands
+            .iter()
+            .any(|c| matches!(c, StageCommand::TogglePureCapsuleMode))
+    );
+    assert!(
+        panel.last_paw_orb_click_at.is_some(),
+        "delayed WM_LBUTTONUP in expanded state must NOT wipe armed first-click timestamp"
+    );
+
+    let ep2 = run(
+        &mut panel,
+        Some(exp_orb_pt),
+        Some((egui::PointerButton::Primary, true)),
+        false,
+        0.46,
+    );
+    assert!(ep2.paw_pressed_center_win.is_some());
+    assert!(
+        panel.consume_paw_orb_double_click(),
+        "second click on expanded paw orb must complete double-click after delayed WM_LBUTTONUP"
     );
 }
